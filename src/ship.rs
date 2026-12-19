@@ -47,8 +47,20 @@ pub fn test(folder: &Path, config: Option<&str>) -> Result<Value> {
     Ok(done)
 }
 
-/// Generates, checks, commits and pushes all that is here, and waits for the CI.
+/// Publishes all that is here, and waits for the CI.
 pub fn ship(message: &str) -> Result<Value> {
+    let files = publish(message)?;
+    shipped(&files)
+}
+
+fn shipped(files: &[String]) -> Result<Value> {
+    let here = Path::new(".");
+    let (commit, ci) = (git(here, &["rev-parse", "HEAD"])?, watch(here)?);
+    Ok(json!({"ok": "ship", "repository": package(here)?, "commit": commit, "files": files, "ci": ci}))
+}
+
+/// Generates, checks, commits and pushes all that is here. Gives the changed files.
+fn publish(message: &str) -> Result<Vec<String>> {
     if message.trim().is_empty() {
         return Err("say what changed: cargo formal ship MESSAGE".into());
     }
@@ -69,8 +81,7 @@ pub fn ship(message: &str) -> Result<Value> {
         git(here, &["commit", "-q", "-m", message])?;
     }
     git(here, &["push", "-q", "origin", &format!("HEAD:{}", rules::BASE_BRANCH)])?;
-    let (commit, ci) = (git(here, &["rev-parse", "HEAD"])?, watch(here)?);
-    Ok(json!({"ok": "ship", "repository": package(here)?, "commit": commit, "files": files, "ci": ci}))
+    Ok(files)
 }
 
 fn check_here() -> Result<Value> {
@@ -107,10 +118,12 @@ fn ship_there(folder: &Path, message: &str) -> Result<Value> {
 /// The whole way of a change: the repositories that use this one work with it, it is on GitHub, and they have it.
 pub fn release(message: &str) -> Result<Value> {
     let tried = try_users()?;
-    let shipped = ship(message)?;
-    Ok(
-        json!({"ok": "release", "tried": tried["repositories"], "ship": shipped, "spread": spread(message)?["repositories"]}),
-    )
+    let files = publish(message)?;
+    // The users are tested already, so they don't wait for the CI of this one.
+    let works: [Box<dyn FnOnce() -> Result<Value> + Send>; 2] =
+        [Box::new(|| shipped(&files)), Box::new(|| Ok(spread(message)?["repositories"].take()))];
+    let done = side_by_side(works.into())?;
+    Ok(json!({"ok": "release", "tried": tried["repositories"], "ship": done[0], "spread": done[1]}))
 }
 
 /// Waits for what GitHub runs for the commit that is here.
