@@ -74,8 +74,9 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
         &[
             (
                 "ship MESSAGE [FOLDER..]",
-                "publish all that is here, and in those repositories; test and move all that use new code of them; wait for the CI",
+                "publish all that is here, and in those repositories; test and move all that use new code of them",
             ),
+            ("ci", "wait for the CI of what was pushed, here and next to this; run it in the background and go on"),
             (
                 "new NAME DESCRIPTION",
                 "make another repository next to this one, with the same setup; publishes nothing",
@@ -192,6 +193,7 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
         ["test"] => ship::test(Path::new("."), &[]),
         ["ship", "--push", message] => ship::push(message),
         ["ship", message, with @ ..] => ship::ship(message, &folders(with)?),
+        ["ci"] => ship::ci(),
         ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
         ["weaken", "-"] => attack::weaken(&std::io::read_to_string(std::io::stdin())?),
         ["weaken", file] => attack::weaken(&std::fs::read_to_string(here.join(file))?),

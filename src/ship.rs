@@ -2,7 +2,8 @@
 //!
 //! What is shipped are packages of one family, each in its own repository, and in folders next to each other. A change
 //! goes the whole way at once: every repository that uses changed code is tested with it before anything is pushed,
-//! and then moved to it. (No code uses this tool: a repository gets a new one when it is shipped.) Those that don't use each other go side by side, and no one waits for the CI of another.
+//! and then moved to it. (No code uses this tool: a repository gets a new one when it is shipped.) Those that don't use each other go side by side. Nothing
+//! waits for a CI but `ci`.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,6 +100,18 @@ fn once(errors: &str) -> String {
 
 /// A hash of the compiler and of every file that the tests can depend on. This tool isn't among them.
 fn code(folder: &Path) -> Result<String> {
+    let is_tool =
+        |package: &str| ["formal", "tools"].iter().any(|tool| package.starts_with(&format!("\nname = \"{tool}\"\n")));
+    hash(folder, &is_tool)
+}
+
+/// The same without the commits of other repositories: what it is when those are next to it.
+fn own_code(folder: &Path) -> Result<String> {
+    hash(folder, &|package| package.contains("\nsource = \"git+") || package.starts_with("\nname = \"tools\"\n"))
+}
+
+/// Leaves out some packages of `Cargo.lock`.
+fn hash(folder: &Path, is_left_out: &dyn Fn(&str) -> bool) -> Result<String> {
     let mut hasher = DefaultHasher::new();
     output(Command::new("rustc").current_dir(folder).arg("-vV"))?.hash(&mut hasher);
     let files = git(folder, &["ls-files", "--cached", "--others", "--exclude-standard"])?;
@@ -112,11 +125,10 @@ fn code(folder: &Path) -> Result<String> {
         }
         file.hash(&mut hasher);
         if file == "Cargo.lock" {
-            let is_tool = |package: &&str| {
-                ["formal", "tools"].iter().any(|tool| package.starts_with(&format!("\nname = \"{tool}\"\n")))
-            };
             let lock = fs::read_to_string(path)?;
-            lock.split("[[package]]").filter(|package| !is_tool(package)).for_each(|package| package.hash(&mut hasher));
+            lock.split("[[package]]")
+                .filter(|package| !is_left_out(package))
+                .for_each(|package| package.hash(&mut hasher));
         } else {
             fs::read(path)?.hash(&mut hasher);
         }
@@ -124,8 +136,8 @@ fn code(folder: &Path) -> Result<String> {
     Ok(format!("{:016x}", hasher.finish()))
 }
 
-/// Publishes this repository and these other ones, moves all that use one of them to what is new, and waits for the CI
-/// of all.
+/// Publishes this repository and these other ones, and moves all that use one of them to what is new. It doesn't wait
+/// for the CI, so that whoever calls it can go on.
 pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     if message.trim().is_empty() {
         return Err("say what changed: cargo formal ship MESSAGE".into());
@@ -141,34 +153,67 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
             return Err(format!("{}: it has uncommitted work\nnext: {next}", folder.display()).into());
         }
     }
-    // (one alone is tested while it is checked)
-    if all.len() > 1 {
-        side_by_side(all.iter().map(|folder| || near::test(folder, &all)).collect())?;
-    }
-    let mut shipped = BTreeMap::new();
-    thread::scope(|scope| {
-        let mut runs = Vec::new();
-        for wave in &waves {
-            let push = |folder: &PathBuf| {
-                let (folder, shipped) = (folder.clone(), &shipped);
-                move || push_there(&folder, shipped, message)
-            };
-            let pushed = side_by_side(wave.iter().map(push).collect());
-            if pushed.is_ok() {
-                for folder in wave {
-                    shipped.insert(package(folder)?, git(folder, &["rev-parse", "HEAD"])?);
-                    runs.push(scope.spawn(|| watched(folder).map_err(|e| e.to_string())));
-                }
-            }
-            if pushed.is_err() || shipped.len() == all.len() {
-                let mut ends: Vec<_> = runs.into_iter().map(|run| run.join().expect("no panic")).collect();
-                ends.extend(pushed.err().map(|e| Err(e.to_string())));
-                return Ok(together(ends)?.join("\n"));
-            }
+    let codes = || all.iter().map(|folder| own_code(folder)).collect::<Result<Vec<_>>>();
+    let tested = codes()?;
+    let mut works: Vec<Box<dyn FnOnce() -> Result<String> + Send>> = Vec::new();
+    for folder in &all {
+        // (nothing is put on top of what is broken, but what is given may be the repair)
+        if !given.contains(folder) {
+            works.push(Box::new(|| watch(folder)));
         }
-        Err("nothing to ship".into())
-    })
+        // (one alone is tested while it is checked)
+        if all.len() > 1 {
+            works.push(Box::new(|| near::test(folder, &all)));
+        }
+    }
+    side_by_side(works)?;
+    let mut shipped = BTreeMap::new();
+    for wave in &waves {
+        // What was tested next to the others is the same with their commits, unless somebody wrote meanwhile.
+        let is_tested = all.len() > 1 && codes()? == tested;
+        let push = |folder: &PathBuf| {
+            let (folder, shipped) = (folder.clone(), &shipped);
+            move || push_there(&folder, shipped, is_tested, message)
+        };
+        if let Err(error) = side_by_side(wave.iter().map(push).collect()) {
+            let done: Vec<&String> = shipped.keys().collect();
+            return Err(if done.is_empty() {
+                error
+            } else {
+                format!("{error}\nbut these are pushed: {done:?}").into()
+            });
+        }
+        for folder in wave {
+            shipped.insert(package(folder)?, (folder.clone(), git(folder, &["rev-parse", "HEAD"])?));
+        }
+    }
+    let names: Vec<&str> = shipped.keys().map(String::as_str).collect();
+    Ok(format!("pushed {}\nnext: cargo formal ci, which waits for the CI", names.join(" ")))
 }
+
+/// Waits until the CI of the pushed commits has ended, here and in all repositories next to this one.
+pub fn ci() -> Result<String> {
+    let here = Path::new(".").canonicalize()?;
+    let around = here.parent().ok_or("no folder around this one")?;
+    let mut all: Vec<PathBuf> = builds::known()?.into_iter().filter(|folder| folder.join(".git").is_dir()).collect();
+    all.retain(|folder| folder.parent() == Some(around) && *folder != here);
+    all.push(here.clone());
+    Ok(side_by_side(all.iter().map(|folder| || watched(folder)).collect())?.join("\n"))
+}
+
+/// Settings for Git that take these commits from the folders where they were made.
+fn from_here(command: &mut Command, shipped: &Shipped) -> Result<()> {
+    command.env("CARGO_NET_GIT_FETCH_WITH_CLI", "true").env("GIT_CONFIG_COUNT", shipped.len().to_string());
+    for (at, (folder, _)) in shipped.values().enumerate() {
+        let url = git(folder, &["remote", "get-url", "origin"])?;
+        command.env(format!("GIT_CONFIG_KEY_{at}"), format!("url.{}.insteadOf", folder.join(".git").display()));
+        command.env(format!("GIT_CONFIG_VALUE_{at}"), url.trim_end_matches(".git"));
+    }
+    Ok(())
+}
+
+/// What was pushed: the folder and the commit of each package.
+type Shipped = BTreeMap<String, (PathBuf, String)>;
 
 /// These repositories and all that use code that changed in them, in the order in which they have to be pushed.
 fn family(given: &[PathBuf]) -> Result<Vec<Vec<PathBuf>>> {
@@ -231,14 +276,20 @@ fn waves(mut left: Uses) -> Result<Vec<Vec<PathBuf>>> {
 }
 
 /// Moves a repository to what is shipped already, and pushes it with its own version of this tool.
-fn push_there(folder: &Path, shipped: &BTreeMap<String, String>, message: &str) -> Result<String> {
+fn push_there(folder: &Path, shipped: &Shipped, is_tested: bool, message: &str) -> Result<String> {
     git(folder, &["pull", "-q", "--ff-only", "origin", rules::BASE_BRANCH])?;
-    let mut moved = shipped.clone();
-    if let Some((address, _)) = sources(&fs::read_to_string(folder.join("Cargo.lock"))?).get(TOOL) {
+    let commit = |(name, (_, commit)): (&String, &(PathBuf, String))| (name.clone(), commit.clone());
+    let mut moved: BTreeMap<String, String> = shipped.iter().map(commit).collect();
+    let used = sources(&fs::read_to_string(folder.join("Cargo.lock"))?);
+    if let (Some((address, _)), None) = (used.get(TOOL), moved.get(TOOL)) {
         let newest = git(folder, &["ls-remote", address, &format!("refs/heads/{}", rules::BASE_BRANCH)])?;
         moved.extend(newest.split_whitespace().next().map(|commit| (TOOL.to_string(), commit.to_string())));
     }
-    update(folder, &moved)?;
+    update(folder, &moved, shipped)?;
+    if is_tested {
+        fs::create_dir_all(folder.join("target"))?;
+        fs::write(folder.join("target/tested"), code(folder)?)?;
+    }
     let push = ["formal", "ship", "--push", message];
     let output = Command::new("cargo").current_dir(folder).env_remove("FORMAL_ROOT").args(push).output()?;
     let said = String::from_utf8_lossy(&output.stdout);
@@ -355,7 +406,7 @@ pub fn package(folder: &Path) -> Result<String> {
 
 /// Moves packages in `Cargo.lock` to these commits, and no other ones. Cargo chooses anew for what the package uses, and
 /// may go back to a commit that it fetched long ago.
-pub fn update(folder: &Path, moved: &BTreeMap<String, String>) -> Result<()> {
+fn update(folder: &Path, moved: &BTreeMap<String, String>, shipped: &Shipped) -> Result<()> {
     let lock = || Ok::<_, Box<dyn Error>>(commits(&fs::read_to_string(folder.join("Cargo.lock"))?));
     let mut wanted = lock()?;
     wanted.extend(moved.clone());
@@ -365,7 +416,12 @@ pub fn update(folder: &Path, moved: &BTreeMap<String, String>) -> Result<()> {
         let wrong = |name: &&String| now.get(*name).is_some_and(|commit| *commit != wanted[*name]);
         let mut all = moved.keys().chain(wanted.keys());
         let Some(wrong) = all.find(wrong) else { return Ok(()) };
-        cargo(folder, &[], &["update", wrong, "--precise", &wanted[wrong]])?;
+        record::timed("update", folder, || {
+            let mut cargo = Command::new("cargo");
+            from_here(&mut cargo, shipped)?;
+            // (what was fetched is in Cargo's own copy then, also for the builds)
+            output(cargo.current_dir(folder).args(["update", wrong, "--precise", &wanted[wrong]]))
+        })?;
     }
     Err(format!("{}: Cargo.lock doesn't keep its commits", folder.display()).into())
 }
@@ -481,6 +537,35 @@ jobs:
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use super::{code, git, own_code};
+
+    #[test]
+    fn what_was_tested_is_known_by_its_content() {
+        let folder = std::env::temp_dir().join(format!("formal-code-{}", std::process::id()));
+        _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        git(&folder, &["init", "-q"]).unwrap();
+        let lock = |near: &str, far: &str, tool: &str| {
+            let near = format!("[[package]]\nname = \"near\"\nsource = \"git+https://x/near#{near}\"\n\n");
+            let far = format!("[[package]]\nname = \"far\"\nsource = \"registry+y\"\nchecksum = \"{far}\"\n\n");
+            let tool = format!("[[package]]\nname = \"formal\"\nsource = \"git+https://x/formal#{tool}\"\n");
+            fs::write(folder.join("Cargo.lock"), near + &far + &tool).unwrap();
+            (code(&folder).unwrap(), own_code(&folder).unwrap())
+        };
+        let (all, own) = lock("1", "1", "1");
+        assert_eq!(lock("1", "1", "2"), (all.clone(), own.clone()), "the tool changes nothing");
+        let moved = lock("2", "1", "1");
+        assert!(moved.0 != all && moved.1 == own, "the commit of a neighbour");
+        let other = lock("1", "2", "1");
+        assert!(other.0 != all && other.1 != own, "a package from elsewhere");
+        lock("1", "1", "1");
+        fs::write(folder.join("a.rs"), "new").unwrap();
+        assert!(code(&folder).unwrap() != all && own_code(&folder).unwrap() != own, "code that isn't committed yet");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn what_is_used_is_shipped_first() {
         let uses = |list: &[(&str, &str)]| {
