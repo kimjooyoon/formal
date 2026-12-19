@@ -20,6 +20,7 @@ mod setup;
 mod ship;
 mod switch;
 mod time;
+mod trial;
 mod worktree;
 
 use std::error::Error;
@@ -91,6 +92,8 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "weaken FILE",
                 "break copies of the code as FILE says, written like spec/attacks.txt, and see that the tests notice; - reads the input",
             ),
+            ("trial", "how agents that had never seen the program got on with it, and what they guessed wrong"),
+            ("trial new", "get the next one ready as spec/trial says; prints what to tell a new agent"),
             (
                 "measure [NAME [COMMIT]]",
                 "run the measurements here, or those with this name, next to the published version or COMMIT; they are ignored tests that print `measured NAME NUMBER UNIT`, less being better, or `answered QUESTION = ANSWER`, to see which answers are others now",
@@ -233,6 +236,8 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
         ["unused"] => map::unused(),
         ["tools"] => record::tools(names()),
         ["tools", "reset", name] => record::reset(name),
+        ["trial"] => trial::show(),
+        ["trial", "new"] => trial::new(),
         ["measure"] => measure::measure("", &published),
         ["measure", name] => measure::measure(name, &published),
         ["measure", name, commit] => measure::measure(name, commit),
