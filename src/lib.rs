@@ -10,6 +10,7 @@ mod docs;
 #[rustfmt::skip]
 mod rules;
 mod setup;
+mod ship;
 mod worktree;
 
 use std::error::Error;
@@ -28,6 +29,11 @@ cargo formal COMMAND
   setup [--build]       get the provers, AnTT and Z3, once for all repositories; --build makes them from source
   pack                  make the package that setup downloads
   clean [FOLDER]        delete large builds of all repositories that use this tool; FOLDER adds another Cargo project
+  test                  check the Rust code: format, clippy, tests
+  ship MESSAGE          do all of the above, commit, push to main, and wait for the CI
+  try                   test the repositories here that use this one with what is here now
+  spread MESSAGE        move those repositories to the commit that is here, and ship each
+  new NAME DESCRIPTION  make another repository next to this one, with the same setup
   worktree new NAME     start a branch in its own folder, with the shared provers
   worktree list         the open worktrees
   worktree remove NAME  remove a worktree without uncommitted work; keeps unmerged branches
@@ -70,6 +76,11 @@ fn dispatch(args: &[&str]) -> Result<()> {
         ["pack"] => setup::pack(),
         ["clean"] => setup::clean(),
         ["clean", folder] => builds::manage(&here.join(folder)).and_then(|()| setup::clean()),
+        ["test"] => ship::test(Path::new("."), None),
+        ["ship", message] => ship::ship(message),
+        ["try"] => ship::try_users(),
+        ["spread", message] => ship::spread(message),
+        ["new", name, description] => ship::new(name, description),
         ["worktree", "new", name] => worktree::new(name),
         ["worktree", "list"] => worktree::list(),
         ["worktree", "remove", name] => worktree::remove(name),

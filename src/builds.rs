@@ -16,7 +16,7 @@ fn list() -> Result<PathBuf> {
 }
 
 /// The folders on the list that are still there.
-fn known() -> Result<Vec<PathBuf>> {
+pub fn known() -> Result<Vec<PathBuf>> {
     let list = fs::read_to_string(list()?).unwrap_or_default();
     Ok(list.lines().map(PathBuf::from).filter(|folder| folder.exists()).collect())
 }

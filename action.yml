@@ -1,15 +1,36 @@
 name: formal
-description: Checks and attacks the specifications of a repository that uses the formal tool
+description: Checks and attacks the specifications of a repository that uses the formal tool, and tests its Rust code
 runs:
   using: composite
   steps:
-    # The tool itself, built by its repository for the commit in Cargo.lock; else built here.
+    - id: rust
+      shell: bash
+      run: echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
+    # What the dependencies compile to. It changes only with Cargo.lock and the compiler.
+    - uses: actions/cache@v4
+      with:
+        path: |
+          target
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: formal-1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
     - shell: bash
+      env:
+        CARGO_INCREMENTAL: 0
       run: |
+        # The tool itself, built by its repository for the commit in Cargo.lock; else built here.
         rev=$(sed -n 's|.*github.com/kimjooyoon/formal#\([0-9a-f]*\)"$|\1|p' Cargo.lock | head -1)
         tool=$RUNNER_TEMP/formal
         url=https://github.com/kimjooyoon/formal/releases/download/tools/formal-$rev-$RUNNER_OS-$RUNNER_ARCH
-        if [ -n "$rev" ] && curl -fsSL -o "$tool" "$url"; then chmod +x "$tool"; else tool="cargo formal"; fi
-        $tool setup
-        $tool check --fresh
-        $tool attack
+        if [ -n "$rev" ] && curl -fsSL -o "$tool" "$url"; then
+          chmod +x "$tool"
+        else
+          cargo build --release --bin formal && cp target/release/formal "$tool"
+        fi
+        # The Rust code and the specifications have nothing to do with each other.
+        "$tool" test & rust=$!
+        "$tool" setup
+        "$tool" check --fresh
+        "$tool" attack
+        wait $rust
