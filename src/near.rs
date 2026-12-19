@@ -17,11 +17,9 @@ fn near() -> Result<Vec<PathBuf>> {
     Ok(near.filter(|folder| folder.join("Cargo.toml").is_file()).collect())
 }
 
-/// Does this with settings for Cargo that take packages from these folders, and leaves `Cargo.lock` as it was.
-fn with<T>(folder: &Path, near: &[&PathBuf], work: impl FnOnce(&[String]) -> Result<T>) -> Result<T> {
-    let lock = folder.join("Cargo.lock");
-    let before = fs::read(&lock)?;
-    let used = ship::sources(&String::from_utf8_lossy(&before));
+/// Settings for Cargo that take the packages of this lock file from these folders.
+fn settings(lock: &[u8], near: &[&PathBuf]) -> Result<Vec<String>> {
+    let used = ship::sources(&String::from_utf8_lossy(lock));
     let mut settings = Vec::new();
     for near in near {
         let name = ship::package(near)?;
@@ -29,6 +27,19 @@ fn with<T>(folder: &Path, near: &[&PathBuf], work: impl FnOnce(&[String]) -> Res
             settings.push(format!("patch.{address:?}.{name}.path={:?}", near.display().to_string()));
         }
     }
+    Ok(settings)
+}
+
+/// The same for this repository and all its neighbours.
+pub fn all() -> Result<Vec<String>> {
+    settings(&fs::read("Cargo.lock")?, &near()?.iter().collect::<Vec<_>>())
+}
+
+/// Does this with such settings, and leaves `Cargo.lock` as it was.
+fn with<T>(folder: &Path, near: &[&PathBuf], work: impl FnOnce(&[String]) -> Result<T>) -> Result<T> {
+    let lock = folder.join("Cargo.lock");
+    let before = fs::read(&lock)?;
+    let settings = settings(&before, near)?;
     let done = work(&settings);
     fs::write(&lock, before)?;
     done

@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use std::{fs, iter, thread};
 
-use crate::{Result, output};
+use crate::{Result, near, output};
 
 const ATTACKS: &str = "spec/attacks.txt";
 
@@ -111,12 +111,15 @@ pub fn weaken(attacks: &str) -> Result<String> {
             put(file, &fs::read(file)?)?;
         }
     }
-    let said_at = copy.join("target/said");
+    let (near, said_at) = (near::all()?, copy.join("target/said"));
     fs::create_dir_all(copy.join("target"))?;
     let test = |most: Duration| -> Result<(bool, String)> {
         let (said, start) = (fs::File::create(&said_at)?, Instant::now());
         let mut command = Command::new("cargo");
-        command.args(["test", "--config", "profile.dev.debug=false"]).current_dir(&copy).process_group(0);
+        // (Cargo forgets settings before its command if there are others after it)
+        command.args(["test", "--config", "profile.dev.debug=false"]);
+        near.iter().for_each(|near| _ = command.args(["--config", near]));
+        command.current_dir(&copy).process_group(0);
         let mut running = command.stdout(said.try_clone()?).stderr(said).spawn()?;
         let status = loop {
             if let Some(status) = running.try_wait()? {
