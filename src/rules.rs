@@ -34,7 +34,7 @@ pub const PACKAGES: &str = "https://github.com/kimjooyoon/formal/releases/downlo
 pub const PACKAGE_LINUX: &str = "b163cfcd47ae07e837acf4a1b2362dbd77828d0a0a8edd105c4f6bcd559d0ed0";
 
 /// The SHA-256 of the package for macOS.
-pub const PACKAGE_MACOS: &str = "";
+pub const PACKAGE_MACOS: &str = "0acffee124aaf905f41b40d5ae1bce7b4b206e8b0dddc9249d90fccf02df9179";
 
 /// The SHA-256 of Z3 5.5.0 for Linux, as its GitHub release gives it.
 pub const Z3_LINUX: &str = "fd14a8733748c4e5a6f8aa458ab592753436c97ee0900a17bcfd6f618bc7d060";
