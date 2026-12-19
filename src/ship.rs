@@ -117,6 +117,7 @@ fn ship_there(folder: &Path, message: &str) -> Result<Value> {
 
 /// The whole way of a change: the repositories that use this one work with it, it is on GitHub, and they have it.
 pub fn release(message: &str) -> Result<Value> {
+    users()?.1.iter().try_for_each(|user| clean(user))?;
     let tried = try_users()?;
     let files = publish(message)?;
     // The users are tested already, so they don't wait for the CI of this one.
@@ -124,6 +125,14 @@ pub fn release(message: &str) -> Result<Value> {
         [Box::new(|| shipped(&files)), Box::new(|| Ok(spread(message)?["repositories"].take()))];
     let done = side_by_side(works.into())?;
     Ok(json!({"ok": "release", "tried": tried["repositories"], "ship": done[0], "spread": done[1]}))
+}
+
+fn clean(folder: &Path) -> Result<()> {
+    if git(folder, &["status", "--short"])?.is_empty() {
+        return Ok(());
+    }
+    Err(format!("{}: it has uncommitted work\nnext: cargo formal ship MESSAGE {}", folder.display(), folder.display())
+        .into())
 }
 
 /// Waits for what GitHub runs for the commit that is here.
@@ -217,9 +226,7 @@ pub fn spread(message: &str) -> Result<Value> {
     let update = |user: PathBuf| {
         let (name, commit) = (&name, &commit);
         move || {
-            if !git(&user, &["status", "--short"])?.is_empty() {
-                return Err(format!("{}: it has uncommitted work", user.display()).into());
-            }
+            clean(&user)?;
             git(&user, &["pull", "-q", "--ff-only"])?;
             cargo(&user, None, &["update", name, "--precise", commit])?;
             ship_there(&user, message)
