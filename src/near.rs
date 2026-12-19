@@ -3,6 +3,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde_json::json;
+
 use crate::{Result, cargo, ship, worktree};
 
 /// The packages of the `Cargo.lock` here whose repository is next to this one. This tool isn't among them.
@@ -25,6 +27,20 @@ fn settings(lock: &[u8], near: &[&PathBuf]) -> Result<Vec<String>> {
         }
     }
     Ok(settings)
+}
+
+/// Settings for rust-analyzer that do the same with those of these folders that a repository uses, and the state of the
+/// code that it sees then.
+pub fn seen(folder: &Path, near: &[PathBuf]) -> Result<(String, String)> {
+    let lock = fs::read(folder.join("Cargo.lock"))?;
+    let (mut args, mut state) = (Vec::new(), ship::own_code(folder)?);
+    for near in near {
+        for setting in settings(&lock, &[near])? {
+            args.extend(["--config".to_string(), setting]);
+            state += &ship::own_code(near)?;
+        }
+    }
+    Ok((json!({"cargo": {"extraArgs": args, "metadataExtraArgs": args}}).to_string(), state))
 }
 
 /// The same for this repository and all its neighbours.
@@ -70,4 +86,35 @@ pub fn said(folder: Option<&Path>, args: &[&str]) -> Result<String> {
 /// Tests a repository with those of these that it uses.
 pub fn test(folder: &Path, near: &[&PathBuf]) -> Result<String> {
     with(folder, near, |settings| ship::test(folder, settings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git;
+
+    /// What is known of code goes out of date when a repository that it uses changes, and not with any other.
+    #[test]
+    fn the_code_that_is_seen_is_that_of_the_neighbours() {
+        let around = std::env::temp_dir().join(format!("formal-near-{}", std::process::id()));
+        _ = fs::remove_dir_all(&around);
+        let [upper, lower, other] = ["upper", "lower", "other"].map(|name| around.join(name));
+        for folder in [&upper, &lower, &other] {
+            fs::create_dir_all(folder).unwrap();
+            git(folder, &["init", "-q"]).unwrap();
+            let address = format!("https://x/{}", folder.file_name().unwrap().display());
+            git(folder, &["remote", "add", "origin", &address]).unwrap();
+        }
+        let lock = "[[package]]\nname = \"lower\"\nsource = \"git+https://x/lower#1\"\n";
+        fs::write(upper.join("Cargo.lock"), lock).unwrap();
+        let seen = || seen(&upper, &[lower.clone(), other.clone()]).unwrap();
+        let (settings, before) = seen();
+        let path = format!("patch.\\\"https://x/lower\\\".lower.path=\\\"{}\\\"", lower.display());
+        assert!(settings.contains(&path) && !settings.contains("other"), "{settings}");
+        fs::write(other.join("a.rs"), "new").unwrap();
+        assert_eq!(seen().1, before);
+        fs::write(lower.join("a.rs"), "new").unwrap();
+        assert!(seen().1 != before);
+        fs::remove_dir_all(around).unwrap();
+    }
 }

@@ -10,7 +10,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{Result, builds, docs, files, git, measure, mutants, output, rules, ship};
+use crate::{Result, builds, docs, files, git, measure, mutants, near, output, rules, ship};
 
 /// What something is.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -127,7 +127,7 @@ impl Map {
         folders.retain(|folder| folder.join(".git").is_dir());
         folders.insert(here.clone());
         let folders: Vec<PathBuf> = folders.into_iter().collect();
-        ship::side_by_side(folders.iter().map(|folder| || index(folder)).collect())?;
+        ship::side_by_side(folders.iter().map(|folder| || index(folder, &folders)).collect())?;
         Self::read(&here, &folders)
     }
 
@@ -535,16 +535,19 @@ fn shown(symbol: &str) -> String {
 /// Where rust-analyzer writes what it knows, and of which code that is. `clean` deletes it with the build.
 const INDEX: &str = "target/map.scip";
 const INDEXED: &str = "target/map.state";
+const SETTINGS: &str = "target/map.json";
 
-/// Makes the index anew if the code changed.
-fn index(folder: &Path) -> Result<String> {
-    let state = ship::own_code(folder)?;
+/// Makes the index anew if the code changed, or that of a repository which it uses.
+fn index(folder: &Path, near: &[PathBuf]) -> Result<String> {
+    let (settings, state) = near::seen(folder, near)?;
     let indexed = folder.join(INDEXED);
     if fs::read_to_string(&indexed).is_ok_and(|old| old == state) && folder.join(INDEX).is_file() {
         return Ok(String::new());
     }
     fs::create_dir_all(folder.join("target"))?;
-    let run = output(Command::new("rust-analyzer").current_dir(folder).args(["scip", ".", "--output", INDEX]));
+    fs::write(folder.join(SETTINGS), settings)?;
+    let args = ["scip", ".", "--output", INDEX, "--config-path", SETTINGS];
+    let run = output(Command::new("rust-analyzer").current_dir(folder).args(args));
     run.map_err(|error| format!("{error}\nnext: rustup component add rust-analyzer"))?;
     fs::write(indexed, state)?;
     Ok(String::new())
