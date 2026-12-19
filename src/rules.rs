@@ -12,6 +12,9 @@ pub const BASE_BRANCH: &str = "main";
 /// The most worktrees at a time.
 pub const MAX_WORKTREES: u64 = 8;
 
+/// `clean` deletes a build folder that is larger than this.
+pub const MAX_TARGET_MIB: u64 = 200;
+
 /// `setup` needs this much free space.
 pub const MIN_FREE_MIB: u64 = 4000;
 

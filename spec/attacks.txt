@@ -15,3 +15,6 @@ attack spec/antt/src/Tooling.antt: assume anything by an axiom
 attack spec/antt/src/Tooling.antt: refer to a file that doesn't exist
 - {{file src/attack.rs}}
 + {{file src/defend.rs}}
+attack spec/antt/src/Tooling.antt: let builds fill the disk
+- max_target_mib = 200
++ max_target_mib = 2000

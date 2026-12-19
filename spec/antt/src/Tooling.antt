@@ -20,6 +20,10 @@ base_branch = "main"
 abbrev pub max_worktrees : ℕ
 max_worktrees = 8
 
+-- `clean` deletes a build folder that is larger than this.
+abbrev pub max_target_mib : ℕ
+max_target_mib = 200
+
 -- The space set aside for a worktree. They share one copy of the proof checker.
 abbrev worktree_mib : ℕ
 worktree_mib = 50
@@ -37,7 +41,7 @@ abbrev pub min_memory_mib : ℕ
 min_memory_mib = 9216
 
 -- If `setup` may start, then the checker and every worktree fit on the disk.
-everything_fits : tools_build_mib + max_worktrees * worktree_mib ≤ min_free_mib
+everything_fits : tools_build_mib + max_worktrees * (worktree_mib + max_target_mib) ≤ min_free_mib
 everything_fits = omega
 
 -- The commit of github.com/anthropics/rattle that AnTT comes from.
@@ -55,6 +59,7 @@ rattle_commit = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
 -- | `cargo formal attack` | 명세의 복사본을 일부러 망가뜨려 `check`가 알아채는지 봅니다 |
 -- | `cargo formal gen` | 명세의 주석과 정의에서 문서와 Rust 상수를 만듭니다 |
 -- | `cargo formal setup` | 증명 검사기를 설치합니다. 모든 레포가 하나를 함께 씁니다 |
+-- | `cargo formal clean` | 이 도구를 쓰는 모든 레포와 worktree에서 {{value Tooling.max_target_mib}}MiB를 넘는 빌드 폴더를 지웁니다. `clean FOLDER`로 다른 Cargo 프로젝트도 관리 목록에 넣습니다. 빌드 중인 폴더는 건드리지 않습니다 |
 -- | `cargo formal worktree` | 작업마다 폴더와 브랜치를 나눕니다. 동시에 {{value Tooling.max_worktrees}}개까지입니다 |
 -- | `cargo formal status` | 지금 상태와 다음에 할 일을 보여 줍니다 |
 --

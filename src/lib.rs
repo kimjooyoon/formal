@@ -4,6 +4,7 @@
 //! and the alias `cargo formal` for it. `cargo formal help` lists the commands.
 
 mod attack;
+mod builds;
 mod check;
 mod docs;
 #[rustfmt::skip]
@@ -25,7 +26,7 @@ cargo formal COMMAND
   attack                break copies of the specs as spec/attacks.txt says, and see that check notices
   gen                   write the documents and the Rust constants that the formal sources define
   setup                 get the proof checker, once for all repositories (10 to 15 min)
-  clean                 delete build leftovers; keeps the proof checker
+  clean [FOLDER]        delete large builds of all repositories that use this tool; FOLDER adds another Cargo project
   worktree new NAME     start a branch in its own folder, with the shared proof checker
   worktree list         the open worktrees
   worktree remove NAME  remove a worktree without uncommitted work; keeps unmerged branches
@@ -49,11 +50,14 @@ fn dispatch(args: &[&str]) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
+    let here = std::env::current_dir()?;
     // Every path below is relative to the root of this worktree.
-    std::env::set_current_dir(match std::env::var("FORMAL_ROOT") {
-        Ok(root) => root,
-        Err(_) => output(Command::new("git").args(["rev-parse", "--show-toplevel"]))?,
-    })?;
+    if let Ok(root) = std::env::var("FORMAL_ROOT") {
+        std::env::set_current_dir(root)?;
+    } else {
+        std::env::set_current_dir(output(Command::new("git").args(["rev-parse", "--show-toplevel"]))?)?;
+        builds::manage(Path::new("."))?;
+    }
     match args {
         ["status"] => status(),
         ["check"] => check::check(false),
@@ -62,6 +66,7 @@ fn dispatch(args: &[&str]) -> Result<()> {
         ["gen"] => docs::generate(),
         ["setup"] => setup::setup(),
         ["clean"] => setup::clean(),
+        ["clean", folder] => builds::manage(&here.join(folder)).and_then(|()| setup::clean()),
         ["worktree", "new", name] => worktree::new(name),
         ["worktree", "list"] => worktree::list(),
         ["worktree", "remove", name] => worktree::remove(name),
@@ -74,8 +79,13 @@ fn status() -> Result<()> {
     println!("uncommitted files: {}", output(Command::new("git").args(["status", "--short"]))?.lines().count());
     println!("free disk: {} MiB", setup::free_mib()?);
     worktree::list()?;
+    let large = builds::too_large()?;
+    for (target, mib) in &large {
+        println!("large build: {} ({mib} MiB, the limit is {})", target.display(), rules::MAX_TARGET_MIB);
+    }
+    let next = if large.is_empty() { "check" } else { "clean" };
     match setup::installed() {
-        Ok(()) => println!("proof checker: ready\nnext: cargo formal check"),
+        Ok(()) => println!("proof checker: ready\nnext: cargo formal {next}"),
         Err(error) => println!("proof checker: {error}"),
     }
     Ok(())

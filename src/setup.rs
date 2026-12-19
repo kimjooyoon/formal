@@ -7,17 +7,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{Result, output, rules, run};
+use crate::{Result, builds, output, rules, run};
 
 pub const ANTT: &str = ".tools/antt";
 
-/// The folder of the proof checker that this version of the tool wants.
-fn home() -> Result<PathBuf> {
+/// What this tool keeps for the user, outside the repositories.
+pub fn cache() -> Result<PathBuf> {
     let cache = match std::env::var_os("XDG_CACHE_HOME") {
         Some(cache) => PathBuf::from(cache),
         None => Path::new(&std::env::var_os("HOME").ok_or("no HOME")?).join(".cache"),
     };
-    Ok(cache.join("formal").join(rules::RATTLE_COMMIT))
+    Ok(cache.join("formal"))
+}
+
+/// The folder of the proof checker that this version of the tool wants.
+fn home() -> Result<PathBuf> {
+    Ok(cache()?.join(rules::RATTLE_COMMIT))
 }
 
 /// Links `.tools` in this repository or worktree to the proof checker.
@@ -84,9 +89,9 @@ pub fn setup() -> Result<()> {
     clean()
 }
 
-/// Deletes what only a rebuild of the proof checker would use.
+/// Deletes large builds, and what only a rebuild of the proof checker would use.
 pub fn clean() -> Result<()> {
-    let before = free_mib()?;
+    builds::clean()?;
     if installed().is_ok() {
         for leftover in ["antt/target", ".git"] {
             let leftover = home()?.join("rattle").join(leftover);
@@ -96,7 +101,7 @@ pub fn clean() -> Result<()> {
         }
     }
     run(Command::new("git").args(["worktree", "prune"]))?;
-    println!("ok: freed {} MiB", free_mib()?.saturating_sub(before));
+    println!("ok: {} MiB are free", free_mib()?);
     Ok(())
 }
 
