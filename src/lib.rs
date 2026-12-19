@@ -289,17 +289,30 @@ fn status() -> Result<String> {
     Ok(lines.join("\n"))
 }
 
+// Command's Debug output includes explicit environment variables, including credentials.
+fn command_error(command: &Command, error: impl std::fmt::Display) -> String {
+    let mut message = format!("{:?}: {error}", command.get_program());
+    for (key, value) in command.get_envs() {
+        if key == "GH_TOKEN"
+            && let Some(token) = value.and_then(|s| s.to_str()).filter(|s| !s.is_empty())
+        {
+            message = message.replace(token, "[redacted]");
+        }
+    }
+    message
+}
+
 /// Runs a command that has to succeed, and shows what it prints.
 fn run(command: &mut Command) -> Result<()> {
-    let status = command.status().map_err(|e| format!("{command:?}: {e}"))?;
-    if status.success() { Ok(()) } else { Err(format!("{command:?}: {status}").into()) }
+    let status = command.status().map_err(|e| command_error(command, e))?;
+    if status.success() { Ok(()) } else { Err(command_error(command, status).into()) }
 }
 
 /// What a command that has to succeed prints, without the last line break.
 fn output(command: &mut Command) -> Result<String> {
-    let output = command.output().map_err(|e| format!("{command:?}: {e}"))?;
+    let output = command.output().map_err(|e| command_error(command, e))?;
     if !output.status.success() {
-        return Err(format!("{command:?}: {}", String::from_utf8_lossy(&output.stderr).trim()).into());
+        return Err(command_error(command, String::from_utf8_lossy(&output.stderr).trim()).into());
     }
     Ok(String::from_utf8(output.stdout)?.trim_end().to_string())
 }
@@ -390,6 +403,21 @@ pub mod tests {
         _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         folder
+    }
+
+    #[test]
+    fn failed_commands_keep_credentials_out_of_diagnostics() {
+        let private = "private-test-value";
+        let mut missing = Command::new("formal-missing-test-command");
+        missing.env("GH_TOKEN", private).env("OTHER", private).arg(private);
+        for error in [run(&mut missing).unwrap_err(), output(&mut missing).unwrap_err()] {
+            assert!(!error.to_string().contains(private));
+            assert!(error.to_string().contains("formal-missing-test-command"));
+        }
+        let mut echo = Command::new("sh");
+        echo.env("GH_TOKEN", private).args(["-c", r#"echo "failed $GH_TOKEN" >&2; exit 1"#]);
+        let error = output(&mut echo).unwrap_err().to_string();
+        assert!(error.contains("failed [redacted]") && !error.contains(private));
     }
 
     #[test]

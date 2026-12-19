@@ -232,9 +232,14 @@ fn family(given: &[PathBuf]) -> Result<Vec<Vec<PathBuf>>> {
     let all: BTreeSet<PathBuf> = given.iter().cloned().chain(known).collect();
     let (mut addresses, mut locks) = (BTreeMap::new(), Vec::new());
     for folder in all {
+        // Build cleanup also tracks local review clones. Never publish to their filesystem remotes.
+        let remote = address(&folder).ok();
+        if !given.contains(&folder) && remote.as_deref().and_then(github_name).is_none() {
+            continue;
+        }
         // (as committed: a build with a local copy of a repository takes its address out)
         let lock = git(&folder, &["show", "HEAD:Cargo.lock"]).unwrap_or_default();
-        if let Ok(address) = address(&folder) {
+        if let Some(address) = remote {
             addresses.insert(address, folder.clone());
         }
         locks.push((folder, sources(&lock)));
@@ -366,10 +371,17 @@ pub fn in_turns<T: Send>(count: usize, at_once: usize, work: &(dyn Fn(usize) -> 
     Ok(done.into_values().collect())
 }
 
+fn github_name(url: &str) -> Option<&str> {
+    let name = url.strip_prefix("https://github.com/").or_else(|| url.strip_prefix("git@github.com:"))?;
+    let (owner, repo) = name.split_once('/')?;
+    let valid = |part: &str| !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+    (valid(owner) && valid(repo)).then_some(name)
+}
+
 /// Waits for what GitHub runs for the commit that is here, and gives the seconds that it took.
 fn watch(folder: &Path) -> Result<u64> {
     let (url, commit) = (address(folder)?, git(folder, &["rev-parse", "HEAD"])?);
-    let name = url.trim_start_matches("https://github.com/");
+    let name = github_name(&url).ok_or("CI requires a GitHub origin")?;
     let owner = name.split('/').next().unwrap_or_default();
     // The account that owns the repository, if it is logged in, and not whichever is active.
     let token = output(Command::new("gh").args(["auth", "token", "-u", owner]));
@@ -545,6 +557,18 @@ mod tests {
 
     use super::{code, own_code};
     use crate::git;
+
+    #[test]
+    fn only_github_remotes_identify_ci_repositories() {
+        for url in ["https://github.com/owner/repo", "git@github.com:owner/repo"] {
+            assert_eq!(super::github_name(url), Some("owner/repo"));
+        }
+        for url in
+            ["/tmp/owner/repo", "../repo", "file:///tmp/repo", "https://github.com//repo", "https://github.com/o/r/x"]
+        {
+            assert_eq!(super::github_name(url), None);
+        }
+    }
 
     #[test]
     fn what_was_tested_is_known_by_its_content() {
