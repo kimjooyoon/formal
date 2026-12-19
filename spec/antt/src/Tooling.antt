@@ -32,11 +32,11 @@ worktree_mib = 50
 abbrev tools_build_mib : ℕ
 tools_build_mib = 1500
 
--- `setup` needs this much free space.
+-- `setup --build` needs this much free space.
 abbrev pub min_free_mib : ℕ
 min_free_mib = 4000
 
--- `setup` needs a machine with this much memory, by AnTT's README.
+-- `setup --build` takes this much memory, by AnTT's README, and warns where there is less.
 abbrev pub min_memory_mib : ℕ
 min_memory_mib = 9216
 

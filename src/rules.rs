@@ -15,10 +15,10 @@ pub const MAX_WORKTREES: u64 = 8;
 /// `clean` deletes a build folder that is larger than this.
 pub const MAX_TARGET_MIB: u64 = 200;
 
-/// `setup` needs this much free space.
+/// `setup --build` needs this much free space.
 pub const MIN_FREE_MIB: u64 = 4000;
 
-/// `setup` needs a machine with this much memory, by AnTT's README.
+/// `setup --build` takes this much memory, by AnTT's README, and warns where there is less.
 pub const MIN_MEMORY_MIB: u64 = 9216;
 
 /// Where Rattle's sources come from: the fork with the macOS cache fix, anthropics/rattle#6.

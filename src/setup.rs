@@ -111,7 +111,7 @@ pub fn build() -> Result<()> {
         return Err(format!("{free} MiB of disk are free, and {} are needed", rules::MIN_FREE_MIB).into());
     }
     if memory < rules::MIN_MEMORY_MIB {
-        return Err(format!("{memory} MiB of memory, and {} are needed", rules::MIN_MEMORY_MIB).into());
+        eprintln!("warning: {memory} MiB of memory, and a build without swapping takes {}", rules::MIN_MEMORY_MIB);
     }
     let (_, _, z3, z3_sha256) = platform()?;
     let work = cache()?.join(format!("build-{}", std::process::id()));

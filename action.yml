@@ -1,29 +1,15 @@
 name: formal
-description: Checks the specifications of a repository that uses the formal tool
+description: Checks and attacks the specifications of a repository that uses the formal tool
 runs:
   using: composite
   steps:
-    # The proof checker, for this version of the tool. Only a new Rattle commit needs the slow build.
-    - id: key
-      shell: bash
-      run: echo "commit=$(sed -n 's/^pub const RATTLE_COMMIT.*"\(.*\)";/\1/p' "$GITHUB_ACTION_PATH/src/rules.rs")" >> "$GITHUB_OUTPUT"
-    - id: cache
-      uses: actions/cache/restore@v4
-      with:
-        path: ~/.cache/formal
-        key: formal-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.commit }}
-    - if: steps.cache.outputs.cache-hit != 'true'
-      shell: bash
-      run: cargo formal setup
-    # Saved right away, so that a failing check doesn't cost another build.
-    - if: steps.cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
-      with:
-        path: ~/.cache/formal
-        key: ${{ steps.cache.outputs.cache-primary-key }}
+    # The tool itself, built by its repository for the commit in Cargo.lock; else built here.
     - shell: bash
       run: |
-        install() { sudo apt-get install -y --no-install-recommends z3 > /dev/null; }
-        install || { sudo apt-get update && install; }
-    - shell: bash
-      run: cargo formal check --fresh && cargo formal attack
+        rev=$(sed -n 's|.*github.com/kimjooyoon/formal#\([0-9a-f]*\)"$|\1|p' Cargo.lock | head -1)
+        tool=$RUNNER_TEMP/formal
+        url=https://github.com/kimjooyoon/formal/releases/download/tools/formal-$rev-$RUNNER_OS-$RUNNER_ARCH
+        if [ -n "$rev" ] && curl -fsSL -o "$tool" "$url"; then chmod +x "$tool"; else tool="cargo formal"; fi
+        $tool setup
+        $tool check --fresh
+        $tool attack
