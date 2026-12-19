@@ -18,7 +18,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -163,7 +163,10 @@ pub fn weaken(attacks: &[Attack]) -> Result<String> {
             let is_noticed = said.contains(" ... FAILED\n");
             if is_noticed || start.elapsed() > most {
                 // (with the tests that it started)
-                Command::new("kill").args(["-KILL", "--", &format!("-{}", running.id())]).status()?;
+                Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{}", running.id())])
+                    .stderr(Stdio::null())
+                    .status()?;
                 let status = running.wait()?;
                 if is_noticed {
                     break status;
