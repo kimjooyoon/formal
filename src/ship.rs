@@ -1,5 +1,6 @@
 //! From a change to a green CI: `test`, `ship`, `try`, `spread`, `release` and `new`.
 
+use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -12,6 +13,9 @@ use crate::{Result, attack, builds, check, docs, output, record, rules};
 
 const CLIPPY: [&str; 8] =
     ["clippy", "--target-dir", "target/clippy", "--release", "--all-targets", "--", "-D", "warnings"];
+
+/// How many lines of what is wrong an agent gets: the first errors mostly cause the others.
+const SHOWN: usize = 24;
 
 fn git(folder: &Path, args: &[&str]) -> Result<String> {
     output(Command::new("git").arg("-C").arg(folder).args(args))
@@ -47,7 +51,7 @@ fn run_cargo(folder: &Path, config: Option<&str>, args: &[&str]) -> Result<Strin
         let seconds = start.elapsed().as_millis() as f64 / 1000.0;
         return Ok(format!("{} {seconds} s {}", args[0], compiled.join(" ")).trim_end().into());
     }
-    let news = news[..news.len().min(80)].join("\n");
+    let news = news[..news.len().min(SHOWN)].join("\n");
     Err(format!("cargo {} in {}\n{news}", args[0], folder.display()).into())
 }
 
@@ -66,11 +70,22 @@ pub fn test(folder: &Path, config: Option<&str>) -> Result<String> {
     }
     // (two builds in one folder would wait for each other)
     let works = [&CLIPPY[..], &["test", "--release"]].map(|args| move || cargo(folder, config, args));
-    let done = side_by_side(works.into())?;
+    let done = side_by_side(works.into()).map_err(|errors| once(&errors.to_string()))?;
     if config.is_none() {
         fs::write(tested, state)?;
     }
     Ok(format!("ok: {}", done.join(", ")))
+}
+
+/// Code that doesn't compile fails twice, for Clippy and for the tests. This leaves every error out but the first time.
+fn once(errors: &str) -> String {
+    let is_error = |line: &str| line.starts_with("error");
+    let (mut seen, mut is_new) = (BTreeSet::new(), true);
+    let new = errors.lines().filter(|line| {
+        is_new = if is_error(line) { seen.insert(*line) } else { is_new || line.starts_with("cargo ") };
+        is_new
+    });
+    new.collect::<Vec<_>>().join("\n")
 }
 
 /// A hash of the compiler and of every file that the tests can depend on. This tool isn't among them.
@@ -409,3 +424,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: kimjooyoon/formal@main
 ";
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_error_is_said_once() {
+        let errors = "cargo clippy in .\nerror: a\n --> x\nerror: b\n --> y\ncargo test in .\nerror: a\n --> x\nerror: c\n --> z";
+        let said = "cargo clippy in .\nerror: a\n --> x\nerror: b\n --> y\ncargo test in .\nerror: c\n --> z";
+        assert_eq!(super::once(errors), said);
+    }
+}
