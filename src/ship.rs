@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 use crate::{Result, attack, builds, check, docs, output, rules};
 
-const CLIPPY: [&str; 6] = ["clippy", "--release", "--all-targets", "--", "-D", "warnings"];
+const CLIPPY: [&str; 8] =
+    ["clippy", "--target-dir", "target/clippy", "--release", "--all-targets", "--", "-D", "warnings"];
 
 fn git(folder: &Path, args: &[&str]) -> Result<String> {
     output(Command::new("git").arg("-C").arg(folder).args(args))
@@ -42,8 +43,10 @@ pub fn test(folder: &Path, config: Option<&str>) -> Result<Value> {
     if config.is_none() {
         cargo(folder, None, &["fmt", "--check"])?;
     }
-    cargo(folder, config, &CLIPPY)?;
-    cargo(folder, config, &["test", "--release"])?;
+    // (two builds in one folder would wait for each other)
+    let works =
+        [&CLIPPY[..], &["test", "--release"]].map(|args| move || cargo(folder, config, args).map(|_| Value::Null));
+    side_by_side(works.into())?;
     Ok(done)
 }
 
@@ -105,7 +108,7 @@ pub fn ship_all(message: &str, folders: Vec<PathBuf>) -> Result<Value> {
 }
 
 fn ship_there(folder: &Path, message: &str) -> Result<Value> {
-    let ship = ["run", "--quiet", "--release", "--bin", "formal", "--", "ship", message];
+    let ship = ["formal", "ship", message];
     let output = Command::new("cargo").current_dir(folder).env_remove("FORMAL_ROOT").args(ship).output()?;
     let said = String::from_utf8_lossy(&output.stdout);
     match serde_json::from_str::<Value>(said.trim()) {
@@ -192,9 +195,8 @@ fn users() -> Result<(String, Vec<PathBuf>)> {
 }
 
 fn package(folder: &Path) -> Result<String> {
-    let toml = fs::read_to_string(folder.join("Cargo.toml"))?;
-    let name = toml.lines().find_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"'));
-    Ok(name.ok_or("Cargo.toml has no name")?.to_string())
+    let url = git(folder, &["remote", "get-url", "origin"])?;
+    Ok(url.rsplit('/').next().unwrap_or_default().trim_end_matches(".git").to_string())
 }
 
 /// Tests every repository that uses this one with what is here now, before it is pushed.
@@ -249,23 +251,24 @@ pub fn new(name: &str, description: &str) -> Result<Value> {
     let (owner, _) = url.rsplit_once('/').ok_or("the address of origin has no owner")?;
     let toml = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\
-         description = {description:?}\n\n[[bin]]\nname = \"formal\"\npath = \"tools/formal.rs\"\n\n\
-         [dependencies]\nformal = {{ git = \"https://github.com/kimjooyoon/formal\" }}\n\n\
+         description = {description:?}\n\n[workspace]\nmembers = [\"tools\"]\n\n[dependencies]\n\n\
          [profile.release]\noverflow-checks = true\n"
     );
     let project = fs::read_to_string("spec/antt/antt-project.json")?.replace(&package(Path::new("."))?, name);
     let lib = format!(
         "-- {description}.\n\n--@doc README.md 10\n-- # {name}\n--\n-- {description}\n\n--@doc AGENTS.md 10\n\
-         -- Run `cargo formal status`, and do what it says under `next`.\n--\n\
-         -- Files that say \"Generated\" on top come from the formal sources that they name. Write tools in Rust.\n\n\
+         -- `cargo formal help` gives the tools for work on this repository, as JSON. Files that say \"Generated\" \
+         come from the sources they name. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.\n\n\
          --@doc CLAUDE.md 10\n-- @AGENTS.md\n"
     );
     let attacks = format!("attack README.md: edit a generated document\n- # {name}\n+ # not {name}\n");
-    let alias = "[alias]\nformal = \"run --quiet --release --bin formal --\"\n";
+    let alias = "[alias]\nformal = \"run --quiet --release --package tools --\"\n";
     let main = "fn main() -> std::process::ExitCode {\n    formal::main()\n}\n";
     for (path, text) in [
         ("Cargo.toml", toml.as_str()),
         (".cargo/config.toml", alias),
+        ("src/lib.rs", &format!("//! {description}\n")),
+        ("tools/Cargo.toml", TOOLS),
         ("tools/formal.rs", main),
         ("spec/antt/antt-project.json", &project),
         ("spec/antt/src/Lib.antt", &lib),
@@ -285,11 +288,27 @@ pub fn new(name: &str, description: &str) -> Result<Value> {
         git(&folder, &["config", "--local", "--add", key, value])?;
     }
     git(&folder, &["remote", "add", "origin", &format!("{owner}/{name}")])?;
-    let formal = ["run", "--quiet", "--release", "--bin", "formal", "--", "gen"];
+    let formal = ["formal", "gen"];
     output(Command::new("cargo").current_dir(&folder).env_remove("FORMAL_ROOT").args(formal))?;
     let next = format!("make {owner}/{name} on GitHub, then cargo formal ship MESSAGE");
     Ok(json!({"ok": "new", "folder": folder.display().to_string(), "next": next}))
 }
+
+/// The tools are a package of their own, so that tests of the code don't compile them.
+const TOOLS: &str = "\
+[package]
+name = \"tools\"
+version = \"0.1.0\"
+edition = \"2024\"
+publish = false
+
+[[bin]]
+name = \"formal\"
+path = \"formal.rs\"
+
+[dependencies]
+formal = { git = \"https://github.com/kimjooyoon/formal\" }
+";
 
 const WORKFLOW: &str = "\
 name: check

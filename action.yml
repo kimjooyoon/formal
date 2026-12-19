@@ -15,8 +15,8 @@ runs:
           ~/.cargo/registry/index
           ~/.cargo/registry/cache
           ~/.cargo/git/db
-        key: formal-1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-        restore-keys: formal-1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
+        key: formal-2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: formal-2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
     - shell: bash
       env:
         CARGO_INCREMENTAL: 0
@@ -29,12 +29,13 @@ runs:
         if [ -n "$rev" ] && curl -fsSL -o "$tool" "$url"; then
           chmod +x "$tool"
         else
-          cargo build --release --bin formal && cp target/release/formal "$tool"
+          cargo build --release --bin formal $([ -d tools ] && echo "-p tools") && cp target/release/formal "$tool"
         fi
         # What another Cargo.lock left: keep what comes from crates.io, and not our own packages.
         ours=$(sed -n "s|.*github.com/kimjooyoon/\([a-z]*\)#.*|-p \1|p" Cargo.lock)
         if [ "$EXACT" != true ] && [ -d target/release ] && [ -n "$ours" ]; then
           cargo clean --release $ours
+          cargo clean --release --target-dir target/clippy $ours
         fi
         # The Rust code and the specifications have nothing to do with each other.
         "$tool" test & rust=$!
