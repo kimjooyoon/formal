@@ -129,7 +129,7 @@ fn status() -> Result<String> {
     if !changed.is_empty() {
         lines.push(format!("uncommitted:\n{changed}"));
     }
-    if !builds::too_large()?.is_empty() || setup::free_mib()? < rules::MIN_FREE_MIB {
+    if setup::free_mib()? < rules::MIN_FREE_MIB {
         lines.push("the disk fills up: cargo formal clean".to_string());
     }
     Ok(lines.join("\n"))
