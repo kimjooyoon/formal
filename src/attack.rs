@@ -27,15 +27,21 @@ use crate::{Result, near, output};
 const ATTACKS: &str = "spec/attacks.txt";
 
 #[derive(Default)]
-struct Attack {
-    file: String,
-    name: String,
-    old: Vec<String>,
-    new: Vec<String>,
+pub struct Attack {
+    pub file: String,
+    pub name: String,
+    pub old: Vec<String>,
+    pub new: Vec<String>,
+    /// The number of a line, from 0 on, and what stands there instead.
+    pub at: Option<(usize, String)>,
 }
 
 impl Attack {
-    fn apply(&self, text: &str) -> Result<String> {
+    pub fn apply(&self, text: &str) -> Result<String> {
+        if let Some((at, new)) = &self.at {
+            let lines = text.lines().enumerate().map(|(number, line)| if number == *at { new } else { line });
+            return Ok(lines.collect::<Vec<_>>().join("\n") + "\n");
+        }
         let (old, new) = (self.old.join("\n"), self.new.join("\n"));
         if old.is_empty() {
             return Ok(format!("{text}\n{new}\n"));
@@ -51,7 +57,7 @@ fn read() -> Result<Vec<Attack>> {
     parse(&fs::read_to_string(ATTACKS).map_err(|e| format!("{ATTACKS}: {e}"))?)
 }
 
-fn parse(text: &str) -> Result<Vec<Attack>> {
+pub fn parse(text: &str) -> Result<Vec<Attack>> {
     let mut attacks: Vec<Attack> = Vec::new();
     for line in text.lines() {
         if let Some((file, name)) = line.strip_prefix("attack ").and_then(|rest| rest.split_once(": ")) {
@@ -96,8 +102,8 @@ fn state(files: &[(String, Vec<u8>)]) -> Result<String> {
 
 /// Breaks the code in a copy under `target/`, one attack after another, and says which tests notice. The copy keeps its
 /// build, so that each takes only what it changes.
-pub fn weaken(attacks: &str) -> Result<String> {
-    let (copy, attacks) = (Path::new("target/weaken").to_path_buf(), parse(attacks)?);
+pub fn weaken(attacks: &[Attack]) -> Result<String> {
+    let copy = Path::new("target/weaken").to_path_buf();
     let put = |file: &str, text: &[u8]| -> Result<()> {
         let path = copy.join(file);
         if !fs::read(&path).is_ok_and(|now| now == text) {
@@ -145,30 +151,39 @@ pub fn weaken(attacks: &str) -> Result<String> {
     }
     // (the first run may have compiled everything, so this is long enough)
     let most = start.elapsed() * 3 + Duration::from_secs(20);
-    let (mut lines, mut missed) = (Vec::new(), 0);
-    for attack in &attacks {
+    let (mut lines, mut missed, mut skipped) = (Vec::new(), 0, 0);
+    for attack in attacks {
         let text = fs::read_to_string(&attack.file).map_err(|e| format!("{}: {e}", attack.file))?;
         put(&attack.file, attack.apply(&text)?.as_bytes())?;
         let result = test(most);
         put(&attack.file, text.as_bytes())?;
-        lines.push(match result? {
+        let result = result?;
+        // (a mistake that the compiler sees needs no test)
+        if attack.at.is_some() && result.1.starts_with("error") && !result.1.contains("test failed") {
+            skipped += 1;
+            continue;
+        }
+        lines.push(match result {
             (true, _) => format!("{}: NOT noticed", attack.name),
             // (code that isn't compiled says nothing about the tests)
             (false, why) if why.starts_with("error[") || why.starts_with("error:") && !why.contains("test failed") => {
                 format!("{}: NOT tested, {why}", attack.name)
             }
             (false, why) => {
-                lines.push(format!("{}: {why}", attack.name));
+                // (who wrote no attack needn't read what came of it)
+                if attack.at.is_none() {
+                    lines.push(format!("{}: {why}", attack.name));
+                }
                 continue;
             }
         });
         missed += 1;
     }
-    let lines = lines.join("\n");
+    let (lines, tried) = (lines.join("\n"), attacks.len() - skipped);
     if missed == 0 {
-        Ok(format!("ok: {} noticed\n{lines}", attacks.len()))
+        Ok(format!("ok: {tried} noticed\n{lines}"))
     } else {
-        Err(format!("{missed} of {}\n{lines}", attacks.len()).into())
+        Err(format!("{missed} of {tried}\n{lines}").into())
     }
 }
 

@@ -10,6 +10,7 @@ mod docs;
 mod fast;
 mod hook;
 mod measure;
+mod mutants;
 mod near;
 mod record;
 #[rustfmt::skip]
@@ -24,6 +25,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// How many mistakes `weaken` tries by itself.
+const MISTAKES: usize = 40;
 
 /// What the tools are for, and for each what to write and what it does.
 const TOOLS: [(&str, &[(&str, &str)]); 6] = [
@@ -58,6 +62,10 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
             (
                 "local CARGO..",
                 "run Cargo, as in `local test`, with the repositories next to this one as they are now, also unpublished",
+            ),
+            (
+                "weaken [since COMMIT]",
+                "make small mistakes in the code that changed since it was pushed, or since COMMIT, and show those that no test notices",
             ),
             (
                 "weaken FILE",
@@ -195,8 +203,12 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
         ["ship", message, with @ ..] => ship::ship(message, &folders(with)?),
         ["ci"] => ship::ci(),
         ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
-        ["weaken", "-"] => attack::weaken(&std::io::read_to_string(std::io::stdin())?),
-        ["weaken", file] => attack::weaken(&std::fs::read_to_string(here.join(file))?),
+        ["weaken"] => {
+            attack::weaken(&mutants::since(Path::new("."), &format!("origin/{}", rules::BASE_BRANCH), MISTAKES)?)
+        }
+        ["weaken", "since", commit] => attack::weaken(&mutants::since(Path::new("."), commit, MISTAKES)?),
+        ["weaken", "-"] => attack::weaken(&attack::parse(&std::io::read_to_string(std::io::stdin())?)?),
+        ["weaken", file] => attack::weaken(&attack::parse(&std::fs::read_to_string(here.join(file))?)?),
         ["new", name, description] => ship::new(name, description),
         ["setup"] => setup::setup(),
         ["setup", "--build"] => setup::build(),
