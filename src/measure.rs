@@ -4,7 +4,7 @@
 //! A measurement is a test with `#[ignore = "a measurement"]` that prints `measured NAME NUMBER UNIT`. Less is better.
 //! One that prints `answered QUESTION = ANSWER` shows whether both versions say the same.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -49,13 +49,15 @@ fn number(line: &str) -> Option<(&str, f32, &str)> {
 /// What both answered to the same questions: how many answers are others, and the first of these, from where they differ.
 fn answers(then: &str, now: &str) -> Vec<String> {
     let all = |said| str::lines(said).filter_map(|line| line.split_once("answered ")?.1.split_once(" = "));
-    let before: BTreeMap<&str, &str> = all(then).collect();
+    // (the answers to a question that is asked again, in their order)
+    let mut before: BTreeMap<&str, VecDeque<&str>> = BTreeMap::new();
+    all(then).for_each(|(question, answer)| before.entry(question).or_default().push_back(answer));
     let (mut same, mut new, mut others) = (0, 0, Vec::new());
     for (question, now) in all(now) {
-        match before.get(question) {
+        match before.get_mut(question).and_then(VecDeque::pop_front) {
             None => new += 1,
-            Some(then) if *then == now => same += 1,
-            Some(then) => others.push((question, *then, now)),
+            Some(then) if then == now => same += 1,
+            Some(then) => others.push((question, then, now)),
         }
     }
     if same + new + others.len() == 0 {
@@ -87,12 +89,14 @@ mod tests {
     #[test]
     fn other_answers_are_shown() {
         let same = "x".repeat(300);
-        let then = format!("test a ... answered audit = {same}5\nanswered next = a = b\nanswered gone = 1\n");
+        let then = format!(
+            "test a ... answered audit = {same}5\nanswered next = a = b\nanswered gone = 1\nanswered next = c\n"
+        );
         let now = format!(
-            "test a ... answered audit = {same}6\nanswered next = a = b\nanswered more = 1\nanswered most = 1\n"
+            "test a ... answered audit = {same}6\nanswered next = a = b\nanswered more = 1\nanswered most = 1\nanswered next = c\n"
         );
         let end = &same[..AROUND];
-        let shown = ["answers: 1 the same, 1 OTHERS, 2 new".into(), format!("audit\n  then: {end}5\n  now:  {end}6")];
+        let shown = ["answers: 2 the same, 1 OTHERS, 2 new".into(), format!("audit\n  then: {end}5\n  now:  {end}6")];
         assert_eq!((answers(&then, &now), answers(&then, "measured a 5 ms")), (shown.to_vec(), vec![]));
     }
 
