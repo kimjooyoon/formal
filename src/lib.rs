@@ -315,6 +315,10 @@ fn cargo(folder: &Path, config: &[String], args: &[&str]) -> Command {
     let mut command = Command::new("cargo");
     // (Cargo forgets settings before its command if there are others after it)
     command.current_dir(folder).arg(args[0]);
+    // (what tests know of their documents is of no use to anybody else)
+    if args[0] == "test" {
+        command.env("LINES_CACHE", std::path::absolute(folder).unwrap_or_default().join("target/cache"));
+    }
     config.iter().for_each(|config| _ = command.args(["--config", config]));
     command.args(&args[1..]);
     command
