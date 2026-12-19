@@ -9,6 +9,7 @@ mod check;
 mod docs;
 mod fast;
 mod hook;
+mod measure;
 mod near;
 mod record;
 #[rustfmt::skip]
@@ -24,35 +25,78 @@ use std::process::{Command, ExitCode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-/// One tool per line: what to write, and what it does.
-const TOOLS: [(&str, &str); 18] = [
-    ("status", "what isn't as usual here; a session starts with it"),
-    ("check [--fresh]", "prove the specs, run Z3, compare the generated files; --fresh ignores the last result"),
-    ("attack", "break copies of the specs as spec/attacks.txt says, and see that check notices"),
-    ("gen", "write the files that the formal sources define"),
-    ("test", "check the Rust code: format, clippy, tests"),
+/// What the tools are for, and for each what to write and what it does.
+const TOOLS: [(&str, &[(&str, &str)]); 6] = [
     (
-        "ship MESSAGE [FOLDER..]",
-        "publish all that is here, and in those repositories; test and move all that use new code of them; wait for the CI",
+        "know",
+        &[
+            ("status", "what isn't as usual here; a session starts with it"),
+            ("time [SESSION]", "where the time of an agent's session went, and that of these tools"),
+            (
+                "tools",
+                "these tools by purpose: how often each is used, fails and how long it takes, and which of them to improve",
+            ),
+            ("tools reset NAME", "count anew how a tool does, after it was improved"),
+            ("help", "this list"),
+        ],
     ),
     (
-        "local CARGO..",
-        "run Cargo, as in `local test`, with the repositories next to this one as they are now, also unpublished",
+        "prove",
+        &[
+            (
+                "check [--fresh]",
+                "prove the specs, run Z3, compare the generated files; --fresh ignores the last result",
+            ),
+            ("attack", "break copies of the specs as spec/attacks.txt says, and see that check notices"),
+            ("gen", "write the files that the formal sources define"),
+        ],
     ),
     (
-        "weaken FILE",
-        "break copies of the code as FILE says, written like spec/attacks.txt, and see that the tests notice; - reads the input",
+        "try",
+        &[
+            ("test", "check the Rust code: format, clippy, tests"),
+            (
+                "local CARGO..",
+                "run Cargo, as in `local test`, with the repositories next to this one as they are now, also unpublished",
+            ),
+            (
+                "weaken FILE",
+                "break copies of the code as FILE says, written like spec/attacks.txt, and see that the tests notice; - reads the input",
+            ),
+            (
+                "measure [NAME]",
+                "run the measurements here (or those with this name) and compare them with the last time and the first; they are ignored tests that print `measured NAME NUMBER UNIT`, less being better",
+            ),
+        ],
     ),
-    ("new NAME DESCRIPTION", "make another repository next to this one, with the same setup; publishes nothing"),
-    ("setup [--build]", "get the provers, once for all repositories; --build makes them from source"),
-    ("pack", "make the package that setup downloads"),
-    ("clean [FOLDER]", "delete large builds of all repositories that use this tool; FOLDER adds another Cargo project"),
-    ("worktree new NAME", "a branch in its own folder, with the shared provers"),
-    ("worktree list", "the open worktrees"),
-    ("worktree remove NAME", "remove a worktree without uncommitted work; keeps an unmerged branch"),
-    ("time [SESSION]", "where the time of an agent's session went, and that of these tools"),
-    ("hook", "for Claude Code, which runs it by itself"),
-    ("help", "this list"),
+    (
+        "publish",
+        &[
+            (
+                "ship MESSAGE [FOLDER..]",
+                "publish all that is here, and in those repositories; test and move all that use new code of them; wait for the CI",
+            ),
+            (
+                "new NAME DESCRIPTION",
+                "make another repository next to this one, with the same setup; publishes nothing",
+            ),
+            ("pack", "make the package that setup downloads"),
+        ],
+    ),
+    (
+        "keep",
+        &[
+            ("setup [--build]", "get the provers, once for all repositories; --build makes them from source"),
+            (
+                "clean [FOLDER]",
+                "delete large builds of all repositories that use this tool; FOLDER adds another Cargo project",
+            ),
+            ("worktree list", "the open worktrees"),
+            ("worktree new NAME", "a branch in its own folder, with the shared provers"),
+            ("worktree remove NAME", "remove a worktree without uncommitted work; keeps an unmerged branch"),
+        ],
+    ),
+    ("by itself", &[("hook", "for Claude Code, which runs it by itself")]),
 ];
 
 /// Prints a line of what the caller needs to go on, and nothing if that is nothing. What is wrong comes with the
@@ -83,7 +127,12 @@ pub fn main() -> ExitCode {
 
 fn dispatch(args: &[&str]) -> Result<String> {
     if matches!(args, [] | ["help"]) {
-        return Ok(TOOLS.map(|(call, does)| format!("{call}: {does}")).join("\n"));
+        return Ok(TOOLS
+            .map(|(purpose, tools)| {
+                let tools: Vec<String> = tools.iter().map(|(call, does)| format!("{call}: {does}")).collect();
+                format!("to {purpose}:\n{}", tools.join("\n"))
+            })
+            .join("\n"));
     }
     let here = std::env::current_dir()?;
     let folders = |list: &[&str]| -> Result<Vec<_>> {
@@ -94,12 +143,26 @@ fn dispatch(args: &[&str]) -> Result<String> {
     if args == ["hook"] {
         return hook::hook();
     }
-    if !TOOLS.iter().any(|(call, _)| call.split(' ').next() == Some(args[0])) {
+    if !names().any(|(_, name)| name == args[0]) {
         fast::run(args[0], &args[1..])?;
     }
     enter(&here)?;
     let work = || run_tool(args, &here, &folders);
-    if args[0] == "time" { work() } else { record::timed(args[0], Path::new("."), work) }
+    // (copies that were broken on purpose say nothing about the tool)
+    if matches!(args[0], "time" | "tools") || std::env::var_os("FORMAL_ROOT").is_some() {
+        work()
+    } else {
+        record::timed(args[0], Path::new("."), work)
+    }
+}
+
+/// The purpose and the name of each tool.
+fn names() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let first = |call: &'static str| call.split(' ').next().unwrap_or(call);
+    let mut names: Vec<_> =
+        TOOLS.iter().flat_map(|(purpose, tools)| tools.iter().map(move |(call, _)| (*purpose, first(call)))).collect();
+    names.dedup();
+    names.into_iter()
 }
 
 /// Goes to the root of the worktree that holds this folder. All paths are relative to it.
@@ -118,6 +181,10 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
         ["status"] => status(),
         ["time"] => time::time(None),
         ["time", file] => time::time(Some(&here.join(file))),
+        ["tools"] => record::tools(names()),
+        ["tools", "reset", name] => record::reset(name),
+        ["measure"] => measure::measure(""),
+        ["measure", name] => measure::measure(name),
         ["check"] => check::check(false),
         ["check", "--fresh"] => check::check(true),
         ["attack"] => attack::attack(),

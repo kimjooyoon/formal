@@ -15,6 +15,9 @@ const NAME: usize = 16;
 const PLACES: usize = rules::RECORD_BYTES as usize / PLACE;
 /// A time this new counts as one part of so many in `recent`.
 const RECENT: f32 = 8.0;
+/// A tool is judged after so many uses, and one that took more seconds than this in all is worth some work.
+const ENOUGH: u32 = 8;
+const LONG: f32 = 600.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Record {
@@ -155,6 +158,85 @@ pub fn most(shown: usize) -> Result<Vec<String>> {
     Ok(records.iter().take(shown).map(line).collect())
 }
 
+/// The tools by purpose, and then what should be done about them.
+pub fn tools(names: impl Iterator<Item = (&'static str, &'static str)>) -> Result<String> {
+    Ok(judged(names, &all()?).join("\n"))
+}
+
+fn judged(names: impl Iterator<Item = (&'static str, &'static str)>, records: &[Record]) -> Vec<String> {
+    let (mut lines, mut advice, mut last) = (Vec::<String>::new(), Vec::new(), "");
+    for (purpose, name) in names {
+        let mut sum = Record::new(name);
+        // (the same tool in all repositories)
+        records.iter().filter(|r| r.name().split(' ').next() == Some(name)).for_each(|r| sum.join(r));
+        let (all, failed) = (sum.worked + sum.failed, sum.failed);
+        if purpose != last {
+            lines.push(format!("{purpose}:"));
+            last = purpose;
+        }
+        lines.push(match all {
+            0 => format!("  {name}: no record"),
+            _ => format!("  {name}: {all} times, {failed} failed, {:.2} s each, {:.0} s in all", sum.mean, sum.total()),
+        });
+        // (a check that fails has done its work, but whoever runs it often pays for it)
+        if all >= ENOUGH && failed * 4 > all {
+            advice.push((sum.total(), format!("{name} fails {failed} of {all} times: say earlier what is wrong")));
+        }
+        if sum.total() > LONG {
+            advice.push((sum.total(), format!("{name} took {:.0} s in all: make it faster or rarer", sum.total())));
+        }
+    }
+    advice.sort_by(|a, b| b.0.total_cmp(&a.0));
+    lines.extend(advice.into_iter().map(|(_, advice)| format!("improve: {advice}")));
+    lines
+}
+
+/// Forgets how a tool did, in all repositories.
+pub fn reset(tool: &str) -> Result<String> {
+    let file = open(&setup::cache()?.join("times"))?;
+    match forget(&file, tool)? {
+        0 => Err(format!("there is no record of {tool}").into()),
+        _ => Ok(String::new()),
+    }
+}
+
+fn forget(file: &File, tool: &str) -> Result<usize> {
+    file.lock()?;
+    let records = read(file)?;
+    let is_it = |record: &Record| record.name().split(' ').next() == Some(tool);
+    let its = records.iter().enumerate().filter(|(_, record)| is_it(record));
+    its.map(|(at, record)| {
+        let new = Record { name: record.name, ..Record::default() };
+        Ok(file.write_all_at(&new.bytes(), (at * PLACE) as u64)?)
+    })
+    .collect::<Result<Vec<_>>>()
+    .map(|done| done.len())
+}
+
+/// Keeps a measured number, and gives the first one and the last one before it.
+pub fn measured(repository: &str, name: &str, value: f32) -> Result<Option<(f32, f32)>> {
+    if name.len() > NAME {
+        return Err(format!("{name} is longer than {NAME} bytes").into());
+    }
+    let cache = setup::cache()?;
+    fs::create_dir_all(&cache)?;
+    keep(&open(&cache.join(format!("measured-{repository}")))?, name, value)
+}
+
+/// (`mean` is the first one here, and `recent` the last one)
+fn keep(file: &File, name: &str, value: f32) -> Result<Option<(f32, f32)>> {
+    file.lock()?;
+    let (records, mut new) = (read(file)?, Record::new(name));
+    let at = records.iter().position(|record| record.name == new.name);
+    let before = at.map(|at| (records[at].mean, records[at].recent));
+    if at.is_none() && records.len() == PLACES {
+        return Err(format!("{PLACES} things are measured already").into());
+    }
+    (new.worked, new.mean, new.recent) = (1, before.map_or(value, |(first, _)| first), value);
+    file.write_all_at(&new.bytes(), (at.unwrap_or(records.len()) * PLACE) as u64)?;
+    Ok(before)
+}
+
 /// The tools that have become much slower.
 pub fn slower() -> Result<Vec<String>> {
     let is_slower = |r: &&Record| r.worked as f32 >= 2.0 * RECENT && r.recent > 1.0 && r.recent > 2.0 * r.mean;
@@ -187,6 +269,43 @@ mod tests {
     }
 
     #[test]
+    fn tools_are_judged_over_all_repositories() {
+        let record = |name: &str, worked, failed, mean| Record { worked, failed, mean, ..Record::new(name) };
+        let records = [record("ship a", 10, 0, 50.0), record("ship b", 10, 1, 30.0), record("check a", 5, 5, 0.1)];
+        let names = [("publish", "ship"), ("prove", "check"), ("prove", "gen")];
+        let lines = judged(names.into_iter(), &records);
+        let wanted = [
+            "publish:",
+            "  ship: 21 times, 1 failed, 40.00 s each, 800 s in all",
+            "prove:",
+            "  check: 10 times, 5 failed, 0.10 s each, 0 s in all",
+            "  gen: no record",
+            "improve: ship took 800 s in all: make it faster or rarer",
+            "improve: check fails 5 of 10 times: say earlier what is wrong",
+        ];
+        assert_eq!(lines, wanted);
+    }
+
+    #[test]
+    fn a_tool_is_counted_anew() {
+        let (path, file) = file("reset");
+        ["ship a", "ship b", "shipping a"].iter().for_each(|name| add(&file, name, Some(2.0)).unwrap());
+        assert_eq!((forget(&file, "ship").unwrap(), forget(&file, "none").unwrap()), (2, 0));
+        let worked: Vec<u32> = read(&file).unwrap().iter().map(|record| record.worked).collect();
+        assert_eq!(worked, [0, 0, 0, 1]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_first_and_the_last_number_are_kept() {
+        let (path, file) = file("measured");
+        let kept: Vec<_> = [9.0, 5.0, 7.0].map(|value| keep(&file, "calls", value).unwrap()).into();
+        assert_eq!(kept, [None, Some((9.0, 9.0)), Some((9.0, 5.0))]);
+        assert_eq!((keep(&file, "bytes", 1.0).unwrap(), read(&file).unwrap().len()), (None, 2));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn many_can_record_at_once() {
         let (path, _) = file("many");
         std::thread::scope(|scope| {
@@ -199,7 +318,7 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    /// `cargo test --release -- --ignored --nocapture speed`
+    /// `cargo formal measure speed`
     #[test]
     #[ignore = "a measurement"]
     fn speed() {
@@ -207,7 +326,8 @@ mod tests {
         (0..PLACES).for_each(|i| add(&open(&path).unwrap(), &format!("tool{i} here"), Some(1.0)).unwrap());
         let start = Instant::now();
         (0..10_000).for_each(|i| add(&open(&path).unwrap(), &format!("tool{} here", i % 200), Some(1.0)).unwrap());
-        println!("{:?} each, {} bytes", start.elapsed() / 10_000, path.metadata().unwrap().len());
+        println!("measured record.us {} us", start.elapsed().as_micros() as f32 / 10_000.0);
+        println!("measured record.bytes {} bytes", path.metadata().unwrap().len());
         fs::remove_file(path).unwrap();
     }
 }

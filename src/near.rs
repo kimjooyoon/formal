@@ -54,6 +54,23 @@ pub fn local(args: &[&str]) -> Result<String> {
     Ok(format!("ok: {done}, with {}", names.join(" ")))
 }
 
+/// What Cargo prints here with all neighbours, if it succeeds.
+pub fn said(args: &[&str]) -> Result<String> {
+    with(Path::new("."), &near()?.iter().collect::<Vec<_>>(), |settings| {
+        let mut cargo = Command::new("cargo");
+        cargo.arg(args[0]);
+        settings.iter().for_each(|setting| _ = cargo.args(["--config", setting]));
+        let done = cargo.args(&args[1..]).output()?;
+        let said = String::from_utf8_lossy(&done.stdout).into_owned();
+        if done.status.success() {
+            return Ok(said);
+        }
+        let all = said + &String::from_utf8_lossy(&done.stderr);
+        let wrong = all.lines().filter(|line| ["error", "panicked", "FAILED"].iter().any(|word| line.contains(word)));
+        Err(wrong.take(10).collect::<Vec<_>>().join("\n").into())
+    })
+}
+
 /// Tests a repository with those of these that it uses.
 pub fn test(folder: &Path, near: &[&PathBuf]) -> Result<String> {
     with(folder, near, |settings| ship::test(folder, settings))
