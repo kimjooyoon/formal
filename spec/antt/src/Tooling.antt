@@ -44,9 +44,33 @@ min_memory_mib = 9216
 everything_fits : tools_build_mib + max_worktrees * (worktree_mib + max_target_mib) ≤ min_free_mib
 everything_fits = omega
 
--- The commit of github.com/anthropics/rattle that AnTT comes from.
+-- Where Rattle's sources come from: the fork with the macOS cache fix, anthropics/rattle#6.
+abbrev pub rattle : String
+rattle = "https://github.com/kimjooyoon/rattle"
+
+-- The commit that AnTT is built from.
 abbrev pub rattle_commit : String
-rattle_commit = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+rattle_commit = "6175a6cc267e0bf38c6ef3e18d7ecf96ae8a7e7e"
+
+-- Where the packages of the provers are.
+abbrev pub packages : String
+packages = "https://github.com/kimjooyoon/formal/releases/download"
+
+-- The SHA-256 of the package for Linux.
+abbrev pub package_linux : String
+package_linux = ""
+
+-- The SHA-256 of the package for macOS.
+abbrev pub package_macos : String
+package_macos = ""
+
+-- The SHA-256 of Z3 5.5.0 for Linux, as its GitHub release gives it.
+abbrev pub z3_linux : String
+z3_linux = "fd14a8733748c4e5a6f8aa458ab592753436c97ee0900a17bcfd6f618bc7d060"
+
+-- The SHA-256 of Z3 5.5.0 for macOS, as its GitHub release gives it.
+abbrev pub z3_macos : String
+z3_macos = "e891d3a0e31f5899d3beed8345b4565787cb59d9e2bb205ec86a776674096e89"
 
 --@doc README.md 10
 -- # formal
@@ -58,7 +82,7 @@ rattle_commit = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
 -- | `cargo formal check` | [AnTT](https://github.com/anthropics/rattle/tree/main/antt) 증명, Z3 모델, 생성된 파일을 한꺼번에 검사합니다. 바뀐 것이 없으면 바로 끝납니다 |
 -- | `cargo formal attack` | 명세의 복사본을 일부러 망가뜨려 `check`가 알아채는지 봅니다 |
 -- | `cargo formal gen` | 명세의 주석과 정의에서 문서와 Rust 상수를 만듭니다 |
--- | `cargo formal setup` | 증명 검사기를 설치합니다. 모든 레포가 하나를 함께 씁니다 |
+-- | `cargo formal setup` | AnTT와 Z3를 해시로 고정한 꾸러미로 내려받습니다. 모든 레포가 하나를 함께 씁니다. `--build`는 소스에서 빌드합니다 |
 -- | `cargo formal clean` | 이 도구를 쓰는 모든 레포와 worktree에서 {{value Tooling.max_target_mib}}MiB를 넘는 빌드 폴더를 지웁니다. `clean FOLDER`로 다른 Cargo 프로젝트도 관리 목록에 넣습니다. 빌드 중인 폴더는 건드리지 않습니다 |
 -- | `cargo formal worktree` | 작업마다 폴더와 브랜치를 나눕니다. 동시에 {{value Tooling.max_worktrees}}개까지입니다 |
 -- | `cargo formal status` | 지금 상태와 다음에 할 일을 보여 줍니다 |

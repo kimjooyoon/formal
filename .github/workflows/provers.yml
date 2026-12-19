@@ -1,0 +1,24 @@
+# Builds the packages that `cargo formal setup` downloads, for a new Rattle commit.
+# The printed SHA-256 sums go into spec/antt/src/Tooling.antt.
+name: provers
+on:
+  push:
+    branches: [checker]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo formal setup --build && cargo formal pack
+      - run: |
+          tag="checker-$(sed -n 's/^pub const RATTLE_COMMIT.*"\(.*\)";/\1/p' src/rules.rs)"
+          gh release view "$tag" > /dev/null 2>&1 || gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes "AnTT (Apache-2.0) and Z3 5.5.0 (MIT), built by the provers workflow." || true
+          gh release upload "$tag" target/*.tar.gz

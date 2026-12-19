@@ -51,7 +51,7 @@ fn fingerprint() -> Result<String> {
             path.hash(&mut hasher);
         }
     }
-    for tool in [std::env::current_exe()?, setup::ANTT.into()] {
+    for tool in [std::env::current_exe()?, setup::ANTT.into(), setup::Z3.into()] {
         let tool = fs::metadata(tool)?;
         (tool.len(), tool.modified()?).hash(&mut hasher);
     }
@@ -102,12 +102,12 @@ fn ask(path: &str) -> Result<()> {
 
 /// What Z3 answers.
 fn z3(model: &str) -> Result<String> {
-    let mut z3 = Command::new("z3")
+    let mut z3 = Command::new(setup::Z3)
         .args(["-smt2", "-in"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("z3: {e}\nnext: install Z3"))?;
+        .map_err(|e| format!("z3: {e}"))?;
     z3.stdin.take().ok_or("z3: no input")?.write_all(model.as_bytes())?;
     Ok(String::from_utf8(z3.wait_with_output()?.stdout)?.trim().to_string())
 }

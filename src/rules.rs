@@ -21,5 +21,23 @@ pub const MIN_FREE_MIB: u64 = 4000;
 /// `setup` needs a machine with this much memory, by AnTT's README.
 pub const MIN_MEMORY_MIB: u64 = 9216;
 
-/// The commit of github.com/anthropics/rattle that AnTT comes from.
-pub const RATTLE_COMMIT: &str = "3237c1496bb7566637d2bacf51c67d8c984d4e56";
+/// Where Rattle's sources come from: the fork with the macOS cache fix, anthropics/rattle#6.
+pub const RATTLE: &str = "https://github.com/kimjooyoon/rattle";
+
+/// The commit that AnTT is built from.
+pub const RATTLE_COMMIT: &str = "6175a6cc267e0bf38c6ef3e18d7ecf96ae8a7e7e";
+
+/// Where the packages of the provers are.
+pub const PACKAGES: &str = "https://github.com/kimjooyoon/formal/releases/download";
+
+/// The SHA-256 of the package for Linux.
+pub const PACKAGE_LINUX: &str = "";
+
+/// The SHA-256 of the package for macOS.
+pub const PACKAGE_MACOS: &str = "";
+
+/// The SHA-256 of Z3 5.5.0 for Linux, as its GitHub release gives it.
+pub const Z3_LINUX: &str = "fd14a8733748c4e5a6f8aa458ab592753436c97ee0900a17bcfd6f618bc7d060";
+
+/// The SHA-256 of Z3 5.5.0 for macOS, as its GitHub release gives it.
+pub const Z3_MACOS: &str = "e891d3a0e31f5899d3beed8345b4565787cb59d9e2bb205ec86a776674096e89";

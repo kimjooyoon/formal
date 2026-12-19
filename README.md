@@ -9,7 +9,7 @@
 | `cargo formal check` | [AnTT](https://github.com/anthropics/rattle/tree/main/antt) 증명, Z3 모델, 생성된 파일을 한꺼번에 검사합니다. 바뀐 것이 없으면 바로 끝납니다 |
 | `cargo formal attack` | 명세의 복사본을 일부러 망가뜨려 `check`가 알아채는지 봅니다 |
 | `cargo formal gen` | 명세의 주석과 정의에서 문서와 Rust 상수를 만듭니다 |
-| `cargo formal setup` | 증명 검사기를 설치합니다. 모든 레포가 하나를 함께 씁니다 |
+| `cargo formal setup` | AnTT와 Z3를 해시로 고정한 꾸러미로 내려받습니다. 모든 레포가 하나를 함께 씁니다. `--build`는 소스에서 빌드합니다 |
 | `cargo formal clean` | 이 도구를 쓰는 모든 레포와 worktree에서 200MiB를 넘는 빌드 폴더를 지웁니다. `clean FOLDER`로 다른 Cargo 프로젝트도 관리 목록에 넣습니다. 빌드 중인 폴더는 건드리지 않습니다 |
 | `cargo formal worktree` | 작업마다 폴더와 브랜치를 나눕니다. 동시에 8개까지입니다 |
 | `cargo formal status` | 지금 상태와 다음에 할 일을 보여 줍니다 |

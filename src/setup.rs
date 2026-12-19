@@ -1,7 +1,10 @@
-//! `setup` and `clean`: the proof checker, and the space that it takes.
+//! `setup` and `clean`: the provers, and the space that they take.
 //!
 //! One folder for each Rattle commit, in the user's cache, holds AnTT's executable
-//! and its libraries. `.tools` in each repository and worktree links to it.
+//! and libraries, and Z3. `.tools` in each repository and worktree links to it.
+//!
+//! `setup` downloads that folder, as a package whose SHA-256 the specification gives.
+//! `setup --build` makes it from the sources, and `pack` makes the package.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,6 +13,47 @@ use std::process::Command;
 use crate::{Result, builds, output, rules, run};
 
 pub const ANTT: &str = ".tools/antt";
+pub const Z3: &str = ".tools/z3";
+
+/// What differs between the systems that have a package: the SHA-256 of the package,
+/// and the name and the SHA-256 of Z3's own release for it.
+const PLATFORMS: [(&str, &str, &str, &str); 2] = [
+    ("linux-x86_64", rules::PACKAGE_LINUX, "manylinux_2_27_x86_64", rules::Z3_LINUX),
+    ("macos-aarch64", rules::PACKAGE_MACOS, "macosx_13_0_arm64", rules::Z3_MACOS),
+];
+
+fn platform() -> Result<(&'static str, &'static str, &'static str, &'static str)> {
+    let this = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    PLATFORMS.into_iter().find(|platform| platform.0 == this).ok_or(format!("no package for {this}").into())
+}
+
+/// Downloads a file into the cache, and holds it against its SHA-256.
+fn download(url: &str, sha256: &str) -> Result<PathBuf> {
+    let file = cache()?.join(format!("download-{}", std::process::id()));
+    fs::create_dir_all(cache()?)?;
+    run(Command::new("curl").args(["-fsSL", "--retry", "3", "-o"]).arg(&file).arg(url))?;
+    let found = sum(&file)?;
+    if found != sha256 {
+        fs::remove_file(&file)?;
+        return Err(format!("{url}: the SHA-256 is {found}, and has to be {sha256}").into());
+    }
+    Ok(file)
+}
+
+fn sum(file: &Path) -> Result<String> {
+    let line = output(Command::new("shasum").args(["-a", "256"]).arg(file))?;
+    Ok(line.split_whitespace().next().ok_or("shasum: no answer")?.to_string())
+}
+
+/// Puts a finished folder in its place, at once, so that a setup cut short isn't taken for done.
+fn install(made: &Path) -> Result<()> {
+    let home = home()?;
+    if home.exists() {
+        fs::remove_dir_all(&home)?;
+    }
+    fs::rename(made, home)?;
+    link(Path::new("."))
+}
 
 /// What this tool keeps for the user, outside the repositories.
 pub fn cache() -> Result<PathBuf> {
@@ -37,19 +81,31 @@ pub fn link(folder: &Path) -> Result<()> {
     Ok(std::os::unix::fs::symlink(home, link)?)
 }
 
-/// Is the proof checker there? If it is, `.tools` leads to it.
+/// Are the provers there? If so, `.tools` leads to them.
 pub fn installed() -> Result<()> {
     if !home()?.join("antt").exists() {
-        return Err("the proof checker isn't installed\nnext: cargo formal setup".into());
+        return Err("the provers aren't installed\nnext: cargo formal setup".into());
     }
     link(Path::new("."))
 }
 
 pub fn setup() -> Result<()> {
-    if installed().is_ok() {
-        println!("ok: the proof checker is ready");
-        return Ok(());
+    if installed().is_err() {
+        let (name, sha256, ..) = platform().map_err(|e| format!("{e}\nnext: cargo formal setup --build"))?;
+        let url = format!("{}/checker-{}/{name}.tar.gz", rules::PACKAGES, rules::RATTLE_COMMIT);
+        let package = download(&url, sha256)?;
+        let made = package.with_extension("made");
+        fs::create_dir_all(&made)?;
+        run(Command::new("tar").arg("-xzf").arg(&package).arg("-C").arg(&made))?;
+        fs::remove_file(package)?;
+        install(&made)?;
     }
+    println!("ok: the provers are ready");
+    Ok(())
+}
+
+/// Makes the provers' folder from the sources.
+pub fn build() -> Result<()> {
     let (free, memory) = (free_mib()?, memory_mib()?);
     if free < rules::MIN_FREE_MIB {
         return Err(format!("{free} MiB of disk are free, and {} are needed", rules::MIN_FREE_MIB).into());
@@ -57,17 +113,15 @@ pub fn setup() -> Result<()> {
     if memory < rules::MIN_MEMORY_MIB {
         return Err(format!("{memory} MiB of memory, and {} are needed", rules::MIN_MEMORY_MIB).into());
     }
-    let home = home()?;
-    let rattle = home.join("rattle");
-    if rattle.exists() {
-        fs::remove_dir_all(&rattle)?;
-    }
+    let (_, _, z3, z3_sha256) = platform()?;
+    let work = cache()?.join(format!("build-{}", std::process::id()));
+    let (rattle, made) = (work.join("rattle"), work.join("made"));
     fs::create_dir_all(&rattle)?;
     let git = |args: &[&str]| run(Command::new("git").arg("-C").arg(&rattle).args(args));
     git(&["init", "-q"])?;
     // Mathlib is most of AnTT's folder, and we don't use it.
     git(&["sparse-checkout", "set", "--no-cone", "/antt/", "!/antt/mathlib/"])?;
-    git(&["remote", "add", "origin", "https://github.com/anthropics/rattle"])?;
+    git(&["remote", "add", "origin", rules::RATTLE])?;
     git(&["fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", rules::RATTLE_COMMIT])?;
     git(&["checkout", "-q", "FETCH_HEAD"])?;
 
@@ -82,22 +136,42 @@ pub fn setup() -> Result<()> {
         .args(["run", toolchain, "cargo", "build", "--release", "-p", "antt"])
         .env_remove("CARGO_TARGET_DIR")
         .current_dir(&source))?;
-    // Under its own name only once it is whole, so that a setup cut short isn't taken for done.
-    fs::copy(source.join("target/release/antt"), home.join("antt.new"))?;
-    fs::rename(home.join("antt.new"), home.join("antt"))?;
-    link(Path::new("."))?;
-    clean()
+
+    let url = "https://github.com/Z3Prover/z3/releases/download/z3-5.5.0/z3_solver-5.5.0.0";
+    let wheel = download(&format!("{url}-py3-none-{z3}.whl"), z3_sha256)?;
+    run(Command::new("unzip").args(["-q", "-d"]).arg(work.join("z3")).arg(&wheel))?;
+    fs::remove_file(wheel)?;
+    fs::create_dir_all(made.join("rattle/antt"))?;
+    fs::rename(source.join("target/release/antt"), made.join("antt"))?;
+    fs::rename(work.join("z3/z3_solver-5.5.0.0.data/data/bin/z3"), made.join("z3"))?;
+    run(Command::new("chmod").arg("+x").arg(made.join("z3")))?;
+    for kept in ["lib", "LICENSE", "NOTICE.md"] {
+        fs::rename(source.join(kept), made.join("rattle/antt").join(kept))?;
+    }
+    install(&made)?;
+    fs::remove_dir_all(work)?;
+    println!("ok: built the provers");
+    Ok(())
 }
 
-/// Deletes large builds, and what only a rebuild of the proof checker would use.
+/// Makes the package that `setup` downloads.
+pub fn pack() -> Result<()> {
+    installed()?;
+    let package = Path::new("target").join(format!("{}.tar.gz", platform()?.0));
+    run(Command::new("tar").arg("-czf").arg(&package).arg("-C").arg(home()?).arg("."))?;
+    println!("{} {}", sum(&package)?, package.display());
+    Ok(())
+}
+
+/// Deletes large builds, and the provers of other versions, which `setup` gets again in seconds.
 pub fn clean() -> Result<()> {
     builds::clean()?;
-    if installed().is_ok() {
-        for leftover in ["antt/target", ".git"] {
-            let leftover = home()?.join("rattle").join(leftover);
-            if leftover.exists() {
-                fs::remove_dir_all(leftover)?;
-            }
+    for entry in fs::read_dir(cache()?)? {
+        let path = entry?.path();
+        let version = path.file_name().is_some_and(|name| name.len() == rules::RATTLE_COMMIT.len());
+        if version && path != home()? {
+            fs::remove_dir_all(&path)?;
+            println!("deleted {}", path.display());
         }
     }
     run(Command::new("git").args(["worktree", "prune"]))?;

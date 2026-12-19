@@ -25,9 +25,10 @@ cargo formal COMMAND
   check [--fresh]       prove the specs, run Z3, compare the generated files; --fresh ignores the last result
   attack                break copies of the specs as spec/attacks.txt says, and see that check notices
   gen                   write the documents and the Rust constants that the formal sources define
-  setup                 get the proof checker, once for all repositories (10 to 15 min)
+  setup [--build]       get the provers, AnTT and Z3, once for all repositories; --build makes them from source
+  pack                  make the package that setup downloads
   clean [FOLDER]        delete large builds of all repositories that use this tool; FOLDER adds another Cargo project
-  worktree new NAME     start a branch in its own folder, with the shared proof checker
+  worktree new NAME     start a branch in its own folder, with the shared provers
   worktree list         the open worktrees
   worktree remove NAME  remove a worktree without uncommitted work; keeps unmerged branches
 
@@ -65,6 +66,8 @@ fn dispatch(args: &[&str]) -> Result<()> {
         ["attack"] => attack::attack(),
         ["gen"] => docs::generate(),
         ["setup"] => setup::setup(),
+        ["setup", "--build"] => setup::build(),
+        ["pack"] => setup::pack(),
         ["clean"] => setup::clean(),
         ["clean", folder] => builds::manage(&here.join(folder)).and_then(|()| setup::clean()),
         ["worktree", "new", name] => worktree::new(name),
@@ -85,8 +88,8 @@ fn status() -> Result<()> {
     }
     let next = if large.is_empty() { "check" } else { "clean" };
     match setup::installed() {
-        Ok(()) => println!("proof checker: ready\nnext: cargo formal {next}"),
-        Err(error) => println!("proof checker: {error}"),
+        Ok(()) => println!("provers: ready\nnext: cargo formal {next}"),
+        Err(error) => println!("provers: {error}"),
     }
     Ok(())
 }
