@@ -1,7 +1,8 @@
 //! From a change to a green CI: `test`, `ship`, `try`, `spread`, `release` and `new`.
 
-use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,9 @@ use std::time::{Duration, Instant};
 
 use crate::{Result, attack, builds, check, docs, output, record, rules};
 
+/// Compiling with all optimizations takes longer than most tests. A repository whose tests compute a lot says so in its
+/// `[profile.dev]`.
+const TEST: [&str; 3] = ["test", "--config", "profile.dev.debug=false"];
 const CLIPPY: [&str; 8] =
     ["clippy", "--target-dir", "target/clippy", "--release", "--all-targets", "--", "-D", "warnings"];
 
@@ -69,7 +73,7 @@ pub fn test(folder: &Path, config: Option<&str>) -> Result<String> {
         cargo(folder, None, &["fmt", "--check"])?;
     }
     // (two builds in one folder would wait for each other)
-    let works = [&CLIPPY[..], &["test", "--release"]].map(|args| move || cargo(folder, config, args));
+    let works = [&CLIPPY[..], &TEST].map(|args| move || cargo(folder, config, args));
     let done = side_by_side(works.into()).map_err(|errors| once(&errors.to_string()))?;
     if config.is_none() {
         fs::write(tested, state)?;
@@ -312,6 +316,34 @@ pub fn try_users() -> Result<String> {
     Ok(format!("ok: {}", side_by_side(users.into_iter().map(try_one).collect())?.join(" ")))
 }
 
+/// Moves a package in `Cargo.lock` to this commit, and no other one. Cargo chooses anew for what the package uses, and
+/// may go back to a commit that it fetched long ago.
+fn update(folder: &Path, name: &str, commit: &str) -> Result<()> {
+    let lock = || Ok::<_, Box<dyn Error>>(commits(&fs::read_to_string(folder.join("Cargo.lock"))?));
+    let mut wanted = lock()?;
+    wanted.insert(name.into(), commit.into());
+    for _ in 0..=wanted.len() {
+        let now = lock()?;
+        // (the package itself first, since it is what changes the others)
+        let wrong = |name: &&String| now.get(*name).is_some_and(|commit| *commit != wanted[*name]);
+        let mut all = wanted.keys().filter(|one| *one == name).chain(wanted.keys());
+        let Some(wrong) = all.find(wrong) else { return Ok(()) };
+        cargo(folder, None, &["update", wrong, "--precise", &wanted[wrong]])?;
+    }
+    Err(format!("{}: Cargo.lock doesn't keep its commits", folder.display()).into())
+}
+
+/// The packages of a `Cargo.lock` that come from Git, with their commits.
+fn commits(lock: &str) -> BTreeMap<String, String> {
+    let quoted = |line: &str| line.split('"').nth(1).map(str::to_string);
+    let package = |package: &str| {
+        let line = |start: &str| package.lines().find(|line| line.starts_with(start)).and_then(quoted);
+        let source = line("source = ")?;
+        Some((line("name = ")?, source.strip_prefix("git+")?.rsplit_once('#')?.1.to_string()))
+    };
+    lock.split("[[package]]").filter_map(package).collect()
+}
+
 /// Moves every repository that uses this one to the commit that is here, and ships it.
 pub fn spread(message: &str, with: &[PathBuf]) -> Result<String> {
     let here = Path::new(".").canonicalize()?;
@@ -320,17 +352,17 @@ pub fn spread(message: &str, with: &[PathBuf]) -> Result<String> {
         return Err("this commit isn't on GitHub\nnext: cargo formal ship MESSAGE".into());
     }
     let name = package(&here)?;
-    let update = |user: PathBuf| {
+    let move_one = |user: PathBuf| {
         let (name, commit) = (&name, &commit);
         move || {
             git(&user, &["pull", "-q", "--ff-only"])?;
-            cargo(&user, None, &["update", name, "--precise", commit])?;
+            update(&user, name, commit)?;
             ship_there(&user, message)
         }
     };
     let users = users()?.1;
     are_clean(&users, with)?;
-    Ok(side_by_side(users.into_iter().map(update).collect())?.join("\n"))
+    Ok(side_by_side(users.into_iter().map(move_one).collect())?.join("\n"))
 }
 
 /// Makes a repository next to this one, with the same setup. Nothing is published.
@@ -427,6 +459,12 @@ jobs:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_packages_from_git_have_commits() {
+        let lock = "[[package]]\nname = \"a\"\nsource = \"registry+x#1\"\n[[package]]\nname = \"b\"\nsource = \"git+https://y?rev=2#3f\"\n";
+        assert_eq!(super::commits(lock).into_iter().collect::<Vec<_>>(), [("b".to_string(), "3f".to_string())]);
+    }
+
     #[test]
     fn an_error_is_said_once() {
         let errors = "cargo clippy in .\nerror: a\n --> x\nerror: b\n --> y\ncargo test in .\nerror: a\n --> x\nerror: c\n --> z";
