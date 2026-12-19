@@ -75,8 +75,10 @@ pub fn attack() -> Result<()> {
     }
     let check = || Command::new(&tool).args(["check", "--fresh"]).env("FORMAL_ROOT", &copy).output();
 
-    if !check()?.status.success() {
-        return Err("the specifications don't hold as they are\nnext: cargo formal check".into());
+    let before = check()?;
+    if !before.status.success() {
+        let why = String::from_utf8_lossy(&before.stderr);
+        return Err(format!("the specifications don't hold as they are\n{}", why.trim_end()).into());
     }
     let attacks = read()?;
     let mut missed = Vec::new();

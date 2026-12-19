@@ -13,7 +13,7 @@ use crate::{Result, docs, files, setup};
 /// Holds the fingerprint of the last state that passed.
 const PASSED: &str = "target/passed";
 
-/// Unless `fresh`, a state that has passed on this machine passes again unread.
+/// Unless `fresh`, a state that has passed on this machine passes again unread, and AnTT uses its cache.
 pub fn check(fresh: bool) -> Result<()> {
     setup::installed()?;
     let state = fingerprint()?;
@@ -23,7 +23,7 @@ pub fn check(fresh: bool) -> Result<()> {
     }
     let models = files(Path::new("spec"), "smt2")?;
     let problems = thread::scope(|scope| {
-        let mut parts = vec![scope.spawn(|| text(prove())), scope.spawn(|| text(compare()))];
+        let mut parts = vec![scope.spawn(|| text(prove(fresh))), scope.spawn(|| text(compare()))];
         parts.extend(models.iter().map(|path| scope.spawn(move || text(ask(path)))));
         parts.into_iter().map(|part| part.join().expect("no panic")).collect::<Vec<_>>()
     });
@@ -60,13 +60,14 @@ fn fingerprint() -> Result<String> {
 
 /// The theorems. AnTT prints warnings also when it accepts. They count as
 /// problems here, so that a passing check prints nothing to read.
-fn prove() -> Result<()> {
-    let antt = Command::new(Path::new(setup::ANTT).canonicalize()?).args(["check", docs::SPECS]).output()?;
+fn prove(fresh: bool) -> Result<()> {
+    let antt = Command::new(Path::new(setup::ANTT).canonicalize()?)
+        .args(["check", docs::SPECS])
+        .args(fresh.then_some("--no-cache"))
+        .output()?;
     let report = String::from_utf8_lossy(&[antt.stdout, antt.stderr].concat()).into_owned();
-    let findings: Vec<&str> = report
-        .lines()
-        .filter(|l| !l.starts_with("antt: cache:") && !l.contains(" declaration(s) admitted, "))
-        .collect();
+    let findings: Vec<&str> =
+        report.lines().filter(|l| !l.starts_with("antt: cache:") && !l.contains(" declaration(s) admitted")).collect();
     if antt.status.success() && findings.is_empty() {
         return Ok(());
     }
