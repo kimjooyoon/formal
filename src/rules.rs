@@ -31,7 +31,7 @@ pub const RATTLE_COMMIT: &str = "6175a6cc267e0bf38c6ef3e18d7ecf96ae8a7e7e";
 pub const PACKAGES: &str = "https://github.com/kimjooyoon/formal/releases/download";
 
 /// The SHA-256 of the package for Linux.
-pub const PACKAGE_LINUX: &str = "";
+pub const PACKAGE_LINUX: &str = "b163cfcd47ae07e837acf4a1b2362dbd77828d0a0a8edd105c4f6bcd559d0ed0";
 
 /// The SHA-256 of the package for macOS.
 pub const PACKAGE_MACOS: &str = "";

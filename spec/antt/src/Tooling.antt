@@ -58,7 +58,7 @@ packages = "https://github.com/kimjooyoon/formal/releases/download"
 
 -- The SHA-256 of the package for Linux.
 abbrev pub package_linux : String
-package_linux = ""
+package_linux = "b163cfcd47ae07e837acf4a1b2362dbd77828d0a0a8edd105c4f6bcd559d0ed0"
 
 -- The SHA-256 of the package for macOS.
 abbrev pub package_macos : String
