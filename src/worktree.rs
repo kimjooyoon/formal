@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::{Result, output, rules, run, setup};
+use serde_json::{Value, json};
+
+use crate::{Result, output, rules, setup};
 
 /// The main checkout, also when this runs in a worktree.
 fn main_checkout() -> Result<PathBuf> {
@@ -21,7 +23,7 @@ fn worktrees() -> Result<Vec<(String, String)>> {
     Ok(entries.collect())
 }
 
-pub fn new(name: &str) -> Result<()> {
+pub fn new(name: &str) -> Result<Value> {
     if name.is_empty()
         || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || name.starts_with('-')
@@ -42,21 +44,15 @@ pub fn new(name: &str) -> Result<()> {
     let base = if fetched { format!("origin/{}", rules::BASE_BRANCH) } else { rules::BASE_BRANCH.to_string() };
     output(Command::new("git").args(["worktree", "add", "-q", "--no-track", "-b", &branch]).arg(&folder).arg(&base))?;
     setup::link(&folder)?;
-    println!("ok: branch {branch} from {base}\nnext: cd {}", folder.display());
-    Ok(())
+    Ok(json!({"ok": "worktree new", "branch": branch, "from": base, "folder": folder.display().to_string()}))
 }
 
-pub fn list() -> Result<()> {
-    let worktrees = worktrees()?;
-    println!("worktrees: {} of {}", worktrees.len(), rules::MAX_WORKTREES);
-    for (folder, branch) in worktrees {
-        let stray = if branch.starts_with(rules::BRANCH_PREFIX) { "" } else { " (not made by this tool)" };
-        println!("  {branch}  {folder}{stray}");
-    }
-    Ok(())
+pub fn list() -> Result<Value> {
+    let show = |(folder, branch): (String, String)| json!({"folder": folder, "branch": branch});
+    Ok(worktrees()?.into_iter().map(show).collect())
 }
 
-pub fn remove(name: &str) -> Result<()> {
+pub fn remove(name: &str) -> Result<Value> {
     let root = main_checkout()?;
     let folder = root.join(rules::WORKTREE_FOLDER).join(name);
     let branch = format!("{}{name}", rules::BRANCH_PREFIX);
@@ -64,10 +60,7 @@ pub fn remove(name: &str) -> Result<()> {
         return Err(format!("no worktree {name}\nnext: cargo formal worktree list").into());
     }
     // Without --force, git refuses to delete uncommitted work.
-    run(Command::new("git").arg("-C").arg(&root).args(["worktree", "remove"]).arg(&folder))?;
-    match output(Command::new("git").arg("-C").arg(&root).args(["branch", "-d", &branch])) {
-        Ok(_) => println!("ok: removed the worktree and its merged branch"),
-        Err(_) => println!("ok: removed the worktree; kept {branch}, which isn't merged"),
-    }
-    Ok(())
+    output(Command::new("git").arg("-C").arg(&root).args(["worktree", "remove"]).arg(&folder))?;
+    let merged = output(Command::new("git").arg("-C").arg(&root).args(["branch", "-d", &branch])).is_ok();
+    Ok(json!({"ok": "worktree remove", "branch": branch, "branch_kept": !merged}))
 }

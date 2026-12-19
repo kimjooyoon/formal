@@ -1,12 +1,14 @@
-//! From a change to a green CI: `test`, `ship`, `try`, `spread` and `new`.
+//! From a change to a green CI: `test`, `ship`, `try`, `spread`, `release` and `new`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::thread::sleep;
+use std::thread::{self, sleep};
 use std::time::Duration;
 
-use crate::{Result, attack, builds, check, docs, output, rules, run};
+use serde_json::{Value, json};
+
+use crate::{Result, attack, builds, check, docs, output, rules};
 
 const CLIPPY: [&str; 6] = ["clippy", "--release", "--all-targets", "--", "-D", "warnings"];
 
@@ -32,21 +34,21 @@ fn cargo(folder: &Path, config: Option<&str>, args: &[&str]) -> Result<()> {
 }
 
 /// Checks the Rust code here, if there is more than this tool.
-pub fn test(folder: &Path, config: Option<&str>) -> Result<()> {
+pub fn test(folder: &Path, config: Option<&str>) -> Result<Value> {
+    let done = json!({"ok": "test", "folder": folder.canonicalize()?.display().to_string()});
     if !folder.join("src").exists() {
-        return Ok(());
+        return Ok(done);
     }
     if config.is_none() {
         cargo(folder, None, &["fmt", "--check"])?;
     }
     cargo(folder, config, &CLIPPY)?;
     cargo(folder, config, &["test", "--release"])?;
-    println!("ok: the Rust code of {}", folder.canonicalize()?.display());
-    Ok(())
+    Ok(done)
 }
 
 /// Generates, checks, commits and pushes all that is here, and waits for the CI.
-pub fn ship(message: &str) -> Result<()> {
+pub fn ship(message: &str) -> Result<Value> {
     if message.trim().is_empty() {
         return Err("say what changed: cargo formal ship MESSAGE".into());
     }
@@ -58,20 +60,61 @@ pub fn ship(message: &str) -> Result<()> {
     }
     docs::generate()?;
     cargo(here, None, &["fmt"])?;
-    check::check(false)?;
-    attack::attack()?;
-    test(here, None)?;
+    let works = [check_here, attack::attack, || test(Path::new("."), None)];
+    side_by_side(works.map(|work| move || work()).into())?;
     git(here, &["add", "-A"])?;
+    let mut files: Vec<String> = Vec::new();
     if git(here, &["diff", "--cached", "--quiet"]).is_err() {
-        println!("{}", git(here, &["diff", "--cached", "--stat"])?);
+        files = git(here, &["diff", "--cached", "--name-only"])?.lines().map(String::from).collect();
         git(here, &["commit", "-q", "-m", message])?;
     }
     git(here, &["push", "-q", "origin", &format!("HEAD:{}", rules::BASE_BRANCH)])?;
-    watch(here)
+    let (commit, ci) = (git(here, &["rev-parse", "HEAD"])?, watch(here)?);
+    Ok(json!({"ok": "ship", "repository": package(here)?, "commit": commit, "files": files, "ci": ci}))
+}
+
+fn check_here() -> Result<Value> {
+    check::check(false)
+}
+
+/// Does all of these at once, and gives what they did, or else every error.
+fn side_by_side<W: FnOnce() -> Result<Value> + Send>(works: Vec<W>) -> Result<Vec<Value>> {
+    let results: Vec<std::result::Result<Value, String>> = thread::scope(|scope| {
+        let running: Vec<_> = works.into_iter().map(|work| scope.spawn(|| work().map_err(|e| e.to_string()))).collect();
+        running.into_iter().map(|work| work.join().expect("no panic")).collect()
+    });
+    let errors: Vec<String> = results.iter().filter_map(|result| result.as_ref().err().cloned()).collect();
+    if errors.is_empty() { Ok(results.into_iter().flatten().collect()) } else { Err(errors.join("\n").into()) }
+}
+
+/// Ships other repositories, each with its own version of this tool.
+pub fn ship_all(message: &str, folders: Vec<PathBuf>) -> Result<Value> {
+    let ship = |folder: PathBuf| move || ship_there(&folder, message);
+    Ok(json!({"ok": "ship", "repositories": side_by_side(folders.into_iter().map(ship).collect())?}))
+}
+
+fn ship_there(folder: &Path, message: &str) -> Result<Value> {
+    let ship = ["run", "--quiet", "--release", "--bin", "formal", "--", "ship", message];
+    let output = Command::new("cargo").current_dir(folder).env_remove("FORMAL_ROOT").args(ship).output()?;
+    let said = String::from_utf8_lossy(&output.stdout);
+    match serde_json::from_str::<Value>(said.trim()) {
+        Ok(done) if output.status.success() => Ok(done),
+        Ok(failed) => Err(format!("{}: {}", folder.display(), failed["error"].as_str().unwrap_or_default()).into()),
+        Err(_) => Err(format!("{}: {said}{}", folder.display(), String::from_utf8_lossy(&output.stderr)).into()),
+    }
+}
+
+/// The whole way of a change: the repositories that use this one work with it, it is on GitHub, and they have it.
+pub fn release(message: &str) -> Result<Value> {
+    let tried = try_users()?;
+    let shipped = ship(message)?;
+    Ok(
+        json!({"ok": "release", "tried": tried["repositories"], "ship": shipped, "spread": spread(message)?["repositories"]}),
+    )
 }
 
 /// Waits for what GitHub runs for the commit that is here.
-fn watch(folder: &Path) -> Result<()> {
+fn watch(folder: &Path) -> Result<Value> {
     let (url, commit) = (git(folder, &["remote", "get-url", "origin"])?, git(folder, &["rev-parse", "HEAD"])?);
     let name = url.trim_start_matches("https://github.com/").trim_end_matches(".git").to_string();
     let owner = name.split('/').next().unwrap_or_default();
@@ -97,8 +140,12 @@ fn watch(folder: &Path) -> Result<()> {
             if runs.is_empty() {
                 return Err(format!("{name}: no CI started for {commit}").into());
             }
-            runs.iter().for_each(|run| println!("{name}: {} {} in {} s", run[3], run[1], run[4]));
-            let Some(failed) = runs.iter().find(|run| !["success", "skipped"].contains(&run[1])) else { return Ok(()) };
+            let shown = runs
+                .iter()
+                .map(|run| json!({"workflow": run[3], "result": run[1], "seconds": run[4].parse::<u64>().ok()}));
+            let Some(failed) = runs.iter().find(|run| !["success", "skipped"].contains(&run[1])) else {
+                return Ok(shown.collect());
+            };
             let log = gh(&["run", "view", failed[2], "--log-failed"])?;
             let lines: Vec<&str> = log.lines().map(|line| line.rsplit('\t').next().unwrap_or(line)).collect();
             return Err(format!("{name}: {}\n{}", failed[3], lines[lines.len().saturating_sub(40)..].join("\n")).into());
@@ -129,50 +176,48 @@ fn package(folder: &Path) -> Result<String> {
 }
 
 /// Tests every repository that uses this one with what is here now, before it is pushed.
-pub fn try_users() -> Result<()> {
+pub fn try_users() -> Result<Value> {
     let (url, users) = users()?;
     let here = Path::new(".").canonicalize()?;
     let config = format!("patch.\"{url}\".{}.path={:?}", package(&here)?, here.display().to_string());
-    for user in &users {
-        let lock = user.join("Cargo.lock");
-        let before = fs::read(&lock)?;
-        let result = test(user, Some(&config));
-        fs::write(&lock, before)?;
-        result?;
-    }
-    println!("ok: {} repositories work with this", users.len());
-    Ok(())
+    let try_one = |user: PathBuf| {
+        let config = config.clone();
+        move || {
+            let lock = user.join("Cargo.lock");
+            let before = fs::read(&lock)?;
+            let result = test(&user, Some(&config));
+            fs::write(&lock, before)?;
+            result.map(|_| json!(user.display().to_string()))
+        }
+    };
+    Ok(json!({"ok": "try", "repositories": side_by_side(users.into_iter().map(try_one).collect())?}))
 }
 
 /// Moves every repository that uses this one to the commit that is here, and ships it.
-pub fn spread(message: &str) -> Result<()> {
+pub fn spread(message: &str) -> Result<Value> {
     let here = Path::new(".").canonicalize()?;
     let commit = git(&here, &["rev-parse", "HEAD"])?;
     if git(&here, &["branch", "-r", "--contains", &commit])?.is_empty() {
         return Err("this commit isn't on GitHub\nnext: cargo formal ship MESSAGE".into());
     }
-    let (name, mut failed) = (package(&here)?, Vec::new());
-    for user in users()?.1 {
-        let update = || -> Result<()> {
+    let name = package(&here)?;
+    let update = |user: PathBuf| {
+        let (name, commit) = (&name, &commit);
+        move || {
             if !git(&user, &["status", "--short"])?.is_empty() {
-                return Err("it has uncommitted work".into());
+                return Err(format!("{}: it has uncommitted work", user.display()).into());
             }
             git(&user, &["pull", "-q", "--ff-only"])?;
-            cargo(&user, None, &["update", &name, "--precise", &commit])?;
-            // (its own version of this tool, which may be the one that was just updated)
-            let formal = ["run", "--quiet", "--release", "--bin", "formal", "--", "ship", message];
-            run(Command::new("cargo").current_dir(&user).env_remove("FORMAL_ROOT").args(formal))
-        };
-        if let Err(error) = update() {
-            println!("failed: {}: {error}", user.display());
-            failed.push(user.display().to_string());
+            cargo(&user, None, &["update", name, "--precise", commit])?;
+            ship_there(&user, message)
         }
-    }
-    if failed.is_empty() { Ok(()) } else { Err(format!("not updated: {}", failed.join(", ")).into()) }
+    };
+    let users = users()?.1;
+    Ok(json!({"ok": "spread", "repositories": side_by_side(users.into_iter().map(update).collect())?}))
 }
 
 /// Makes a repository next to this one, with the same setup. Nothing is published.
-pub fn new(name: &str, description: &str) -> Result<()> {
+pub fn new(name: &str, description: &str) -> Result<Value> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
         return Err(format!("{name}: use lowercase letters, digits and dashes").into());
     }
@@ -221,9 +266,9 @@ pub fn new(name: &str, description: &str) -> Result<()> {
     }
     git(&folder, &["remote", "add", "origin", &format!("{owner}/{name}")])?;
     let formal = ["run", "--quiet", "--release", "--bin", "formal", "--", "gen"];
-    run(Command::new("cargo").current_dir(&folder).env_remove("FORMAL_ROOT").args(formal))?;
-    println!("ok: {}\nnext: make {owner}/{name} on GitHub, then cargo formal ship MESSAGE", folder.display());
-    Ok(())
+    output(Command::new("cargo").current_dir(&folder).env_remove("FORMAL_ROOT").args(formal))?;
+    let next = format!("make {owner}/{name} on GitHub, then cargo formal ship MESSAGE");
+    Ok(json!({"ok": "new", "folder": folder.display().to_string(), "next": next}))
 }
 
 const WORKFLOW: &str = "\

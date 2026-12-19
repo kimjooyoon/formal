@@ -2,34 +2,6 @@
 
 # formal
 
-형식 명세를 검사하고, 명세에서 문서와 Rust 상수를 생성하는 도구입니다. [WTN](https://github.com/kimjooyoon/wtn) 레포들이 함께 씁니다.
+Checks AnTT proofs, Z3 models and generated files, attacks them, and ships repositories. For agents: `cargo formal help` gives the tools as JSON, and each answers with one JSON object.
 
-| 명령 | 하는 일 |
-|---|---|
-| `cargo formal check` | [AnTT](https://github.com/anthropics/rattle/tree/main/antt) 증명, Z3 모델, 생성된 파일을 한꺼번에 검사합니다. 바뀐 것이 없으면 바로 끝납니다 |
-| `cargo formal attack` | 명세의 복사본을 일부러 망가뜨려 `check`가 알아채는지 봅니다 |
-| `cargo formal gen` | 명세의 주석과 정의에서 문서와 Rust 상수를 만듭니다 |
-| `cargo formal setup` | AnTT와 Z3를 해시로 고정한 꾸러미로 내려받습니다. 모든 레포가 하나를 함께 씁니다. `--build`는 소스에서 빌드합니다 |
-| `cargo formal clean` | 이 도구를 쓰는 모든 레포와 worktree에서 200MiB를 넘는 빌드 폴더를 지웁니다. `clean FOLDER`로 다른 Cargo 프로젝트도 관리 목록에 넣습니다. 빌드 중인 폴더는 건드리지 않습니다 |
-| `cargo formal ship MESSAGE` | 생성, 명세 검사, 공격, Rust 시험을 거쳐 커밋하고 main에 올린 뒤, CI 결과까지 기다립니다 |
-| `cargo formal try` | 이 레포를 쓰는 다른 레포들을 아직 올리지 않은 지금 코드로 시험합니다 |
-| `cargo formal spread MESSAGE` | 그 레포들을 지금 커밋으로 맞추고 하나씩 `ship`합니다 |
-| `cargo formal new NAME DESCRIPTION` | 같은 설정의 새 레포를 옆 폴더에 만듭니다. 공개하지는 않습니다 |
-| `cargo formal worktree` | 작업마다 폴더와 브랜치를 나눕니다. 동시에 8개까지입니다 |
-| `cargo formal status` | 지금 상태와 다음에 할 일을 보여 줍니다 |
-
-## 새 레포에서 쓰기
-
-실행 파일은 한 줄이고, 설정 파일은 없습니다. 버전은 `Cargo.lock`이 고정합니다.
-
-```rust
-fn main() -> std::process::ExitCode {
-    formal::main()
-}
-```
-
-명세는 `spec/antt/src`, Z3 모델은 `spec/smt`, 공격 목록은 `spec/attacks.txt`에 둡니다. 문서 쓰는 법은 [src/docs.rs](src/docs.rs), 공격 쓰는 법은 [src/attack.rs](src/attack.rs) 첫머리에 있습니다.
-
-## 믿어야 하는 것
-
-`check`의 결과는 AnTT와 Z3, 그리고 이 도구를 믿을 때 성립합니다. AnTT는 연구용 공개판입니다. 설명 문장의 뜻이 정리와 같은지는 기계가 확인하지 않습니다.
+A verdict holds as far as AnTT (a research release), Z3 and this tool can be trusted. Whether a comment says what its theorem says isn't checked. How documents are made: [src/docs.rs](src/docs.rs). How attacks are written: [src/attack.rs](src/attack.rs).

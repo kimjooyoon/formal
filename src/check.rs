@@ -8,18 +8,19 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 
+use serde_json::{Value, json};
+
 use crate::{Result, docs, files, setup};
 
 /// Holds the fingerprint of the last state that passed.
 const PASSED: &str = "target/passed";
 
 /// Unless `fresh`, a state that has passed on this machine passes again unread, and AnTT uses its cache.
-pub fn check(fresh: bool) -> Result<()> {
+pub fn check(fresh: bool) -> Result<Value> {
     setup::installed()?;
     let state = fingerprint()?;
     if !fresh && fs::read_to_string(PASSED).is_ok_and(|passed| passed == state) {
-        println!("ok: nothing changed since the last check");
-        return Ok(());
+        return Ok(json!({"ok": "check", "unchanged": true}));
     }
     let models = files(Path::new("spec"), "smt2")?;
     let problems = thread::scope(|scope| {
@@ -29,12 +30,11 @@ pub fn check(fresh: bool) -> Result<()> {
     });
     let problems: Vec<String> = problems.into_iter().filter_map(|problem| problem.err()).collect();
     if !problems.is_empty() {
-        return Err(problems.join("\nerror: ").into());
+        return Err(problems.join("\n").into());
     }
     fs::create_dir_all("target")?;
     fs::write(PASSED, state)?;
-    println!("ok: specs proved, {} Z3 models, generated files fit", models.len());
-    Ok(())
+    Ok(json!({"ok": "check", "models": models.len()}))
 }
 
 /// Errors as text, which can pass between threads.

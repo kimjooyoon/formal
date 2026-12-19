@@ -18,6 +18,8 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::{fs, iter, thread};
 
+use serde_json::{Value, json};
+
 use crate::{Result, output};
 
 const ATTACKS: &str = "spec/attacks.txt";
@@ -69,7 +71,7 @@ fn check(folder: &Path, files: &[(String, Vec<u8>)]) -> Result<Output> {
     Ok(Command::new(std::env::current_exe()?).arg("check").env("FORMAL_ROOT", folder).output()?)
 }
 
-pub fn attack() -> Result<()> {
+pub fn attack() -> Result<Value> {
     let copies = std::env::current_dir()?.join("target/attack");
     if copies.exists() {
         fs::remove_dir_all(&copies)?;
@@ -80,7 +82,7 @@ pub fn attack() -> Result<()> {
 
     let before = check(&copies.join("none"), &files)?;
     if !before.status.success() {
-        let why = String::from_utf8_lossy(&before.stderr);
+        let why = String::from_utf8_lossy(&before.stdout);
         return Err(format!("the specifications don't hold as they are\n{}", why.trim_end()).into());
     }
     let attacks = read()?;
@@ -105,14 +107,12 @@ pub fn attack() -> Result<()> {
     let mut missed = Vec::new();
     for (at, caught) in results {
         let (name, caught) = (attacks[at].name.as_str(), caught?);
-        println!("{} {name}", if caught { "caught" } else { "MISSED" });
         if !caught {
             missed.push(name);
         }
     }
     if missed.is_empty() {
-        println!("ok: {} attacks caught", attacks.len());
-        return Ok(());
+        return Ok(json!({"ok": "attack", "caught": attacks.len()}));
     }
     Err(format!("{} attacks got through: {}", missed.len(), missed.join(", ")).into())
 }

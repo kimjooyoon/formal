@@ -9,6 +9,8 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use serde_json::{Value, json};
+
 use crate::{Result, rules, setup};
 
 fn list() -> Result<PathBuf> {
@@ -42,14 +44,12 @@ pub fn too_large() -> Result<Vec<(PathBuf, u64)>> {
     Ok(sizes.filter(|(mib, _)| *mib > rules::MAX_TARGET_MIB).map(|(mib, target)| (target, mib)).collect())
 }
 
-pub fn clean() -> Result<()> {
-    for (target, mib) in too_large()? {
-        match delete(&target) {
-            Ok(()) => println!("deleted {} ({mib} MiB)", target.display()),
-            Err(why) => println!("kept {} ({mib} MiB): {why}", target.display()),
-        }
-    }
-    Ok(())
+pub fn clean() -> Result<Vec<Value>> {
+    let delete = |(target, mib): (PathBuf, u64)| {
+        let kept = delete(&target).err().map(|why| why.to_string());
+        json!({"folder": target.display().to_string(), "mib": mib, "kept": kept})
+    };
+    Ok(too_large()?.into_iter().map(delete).collect())
 }
 
 /// Deletes a folder if Cargo made it and isn't using it.
