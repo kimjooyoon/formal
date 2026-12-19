@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread::{self, sleep};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -17,26 +17,39 @@ fn git(folder: &Path, args: &[&str]) -> Result<String> {
     output(Command::new("git").arg("-C").arg(folder).args(args))
 }
 
-/// Runs Cargo, and shows what it prints only if it fails.
-fn cargo(folder: &Path, config: Option<&str>, args: &[&str]) -> Result<()> {
+/// Runs Cargo, and gives its time and what it compiled, or else what is wrong.
+fn cargo(folder: &Path, config: Option<&str>, args: &[&str]) -> Result<Value> {
     let mut command = Command::new("cargo");
     command.current_dir(folder).args(args.first());
     if let Some(config) = config {
         command.args(["--config", config]);
     }
+    let start = Instant::now();
     let output = command.args(&args[1..]).output()?;
-    if output.status.success() {
-        return Ok(());
-    }
     let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
-    let lines: Vec<&str> = text.lines().collect();
-    Err(format!("cargo {} in {}\n{}", args[0], folder.display(), lines[lines.len().saturating_sub(60)..].join("\n"))
-        .into())
+    let mut compiled = Vec::new();
+    let is_news = |line: &&str| {
+        let mut words = line.split_whitespace();
+        let first = words.next().unwrap_or_default();
+        if ["Compiling", "Checking"].contains(&first) {
+            compiled.extend(words.next().map(str::to_string));
+        }
+        let usual =
+            ["Compiling", "Checking", "Finished", "Running", "Updating", "Downloading", "Downloaded", "Locking"];
+        !usual.contains(&first) && !line.ends_with("... ok") && !line.is_empty()
+    };
+    let news: Vec<&str> = text.lines().filter(is_news).collect();
+    if output.status.success() {
+        let seconds = start.elapsed().as_millis() as f64 / 1000.0;
+        return Ok(json!({"cargo": args[0], "seconds": seconds, "compiled": compiled}));
+    }
+    let news = news[..news.len().min(80)].join("\n");
+    Err(format!("cargo {} in {}\n{news}", args[0], folder.display()).into())
 }
 
 /// Checks the Rust code here, if there is more than this tool.
 pub fn test(folder: &Path, config: Option<&str>) -> Result<Value> {
-    let done = json!({"ok": "test", "folder": folder.canonicalize()?.display().to_string()});
+    let mut done = json!({"ok": "test", "folder": folder.canonicalize()?.display().to_string()});
     if !folder.join("src").exists() {
         return Ok(done);
     }
@@ -44,9 +57,8 @@ pub fn test(folder: &Path, config: Option<&str>) -> Result<Value> {
         cargo(folder, None, &["fmt", "--check"])?;
     }
     // (two builds in one folder would wait for each other)
-    let works =
-        [&CLIPPY[..], &["test", "--release"]].map(|args| move || cargo(folder, config, args).map(|_| Value::Null));
-    side_by_side(works.into())?;
+    let works = [&CLIPPY[..], &["test", "--release"]].map(|args| move || cargo(folder, config, args));
+    done["builds"] = side_by_side(works.into())?.into();
     Ok(done)
 }
 
@@ -150,6 +162,9 @@ pub fn release(message: &str, with: &[PathBuf]) -> Result<Value> {
 
 /// Repositories with uncommitted work, unless they are among those whose work belongs to this change.
 fn are_clean(folders: &[PathBuf], with: &[PathBuf]) -> Result<()> {
+    if let Some(other) = with.iter().find(|folder| !folders.contains(folder)) {
+        return Err(format!("{} doesn't use this repository", other.display()).into());
+    }
     for folder in folders.iter().filter(|folder| !with.contains(folder)) {
         if !git(folder, &["status", "--short"])?.is_empty() {
             let next = "if it belongs to this, add the folder after the message";
@@ -209,7 +224,8 @@ fn users() -> Result<(String, Vec<PathBuf>)> {
         // (in a worktree, `.git` is a file; its main checkout is enough)
         *folder != here
             && folder.join(".git").is_dir()
-            && fs::read_to_string(folder.join("Cargo.lock")).is_ok_and(|lock| lock.contains(&format!("git+{url}#")))
+            // (as committed: a build with a local copy of this repository takes the address out)
+            && git(folder, &["show", "HEAD:Cargo.lock"]).is_ok_and(|lock| lock.contains(&format!("git+{url}#")))
     };
     let users = builds::known()?.into_iter().filter(uses).collect();
     Ok((url, users))
