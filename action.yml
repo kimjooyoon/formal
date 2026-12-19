@@ -7,7 +7,8 @@ runs:
       shell: bash
       run: echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
     # What the dependencies compile to. It changes only with Cargo.lock and the compiler.
-    - uses: actions/cache@v4
+    - id: cache
+      uses: actions/cache@v4
       with:
         path: |
           target
@@ -15,9 +16,11 @@ runs:
           ~/.cargo/registry/cache
           ~/.cargo/git/db
         key: formal-1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: formal-1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
     - shell: bash
       env:
         CARGO_INCREMENTAL: 0
+        EXACT: ${{ steps.cache.outputs.cache-hit }}
       run: |
         # The tool itself, built by its repository for the commit in Cargo.lock; else built here.
         rev=$(sed -n 's|.*github.com/kimjooyoon/formal#\([0-9a-f]*\)"$|\1|p' Cargo.lock | head -1)
@@ -27,6 +30,11 @@ runs:
           chmod +x "$tool"
         else
           cargo build --release --bin formal && cp target/release/formal "$tool"
+        fi
+        # What another Cargo.lock left: keep what comes from crates.io, and not our own packages.
+        ours=$(sed -n "s|.*github.com/kimjooyoon/\([a-z]*\)#.*|-p \1|p" Cargo.lock)
+        if [ "$EXACT" != true ] && [ -d target/release ] && [ -n "$ours" ]; then
+          cargo clean --release $ours
         fi
         # The Rust code and the specifications have nothing to do with each other.
         "$tool" test & rust=$!
