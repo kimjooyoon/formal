@@ -73,7 +73,7 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
             ),
             (
                 "measure [NAME [COMMIT]]",
-                "run the measurements here, or those with this name, next to the published version or COMMIT; they are ignored tests that print `measured NAME NUMBER UNIT`, less being better",
+                "run the measurements here, or those with this name, next to the published version or COMMIT; they are ignored tests that print `measured NAME NUMBER UNIT`, less being better, or `answered QUESTION = ANSWER`, to see which answers are others now",
             ),
         ],
     ),

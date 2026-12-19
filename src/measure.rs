@@ -2,6 +2,7 @@
 //! the other: a number from another day says as much about the computer as about the code.
 //!
 //! A measurement is a test with `#[ignore = "a measurement"]` that prints `measured NAME NUMBER UNIT`. Less is better.
+//! One that prints `answered QUESTION = ANSWER` shows whether both versions say the same.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,6 +13,11 @@ use crate::{Result, near, output};
 
 /// A change smaller than this part of the number is noise.
 const NOISE: f32 = 0.25;
+
+/// How many different answers are shown, how much of each, and how much of that is still the same.
+const SHOWN: usize = 3;
+const LONG: usize = 200;
+const AROUND: usize = 50;
 
 /// Runs those whose name has this in it, with the neighbours as they are, and at this commit with those that it wants.
 pub fn measure(name: &str, commit: &str) -> Result<String> {
@@ -26,11 +32,11 @@ pub fn measure(name: &str, commit: &str) -> Result<String> {
     git(&["-C", "target/measured", "checkout", "-q", "--force", &commit])?;
     // (one after the other, so that none slows another one down)
     let args = ["test", "--release", name, "--", "--ignored", "--nocapture", "--test-threads=1"];
-    let before: BTreeMap<String, f32> =
-        near::said(Some(old), &args)?.lines().filter_map(number).map(|(name, value, _)| (name.into(), value)).collect();
+    let then = near::said(Some(old), &args)?;
+    let before: BTreeMap<&str, f32> = then.lines().filter_map(number).map(|(name, value, _)| (name, value)).collect();
     let now = near::said(None, &args)?;
     let lines = now.lines().filter_map(number).map(|(name, value, unit)| compare(name, value, unit, before.get(name)));
-    let lines: Vec<String> = lines.collect();
+    let lines: Vec<String> = lines.chain(answers(&then, &now)).collect();
     if lines.is_empty() { Err("nothing is measured here by that name".into()) } else { Ok(lines.join("\n")) }
 }
 
@@ -38,6 +44,30 @@ pub fn measure(name: &str, commit: &str) -> Result<String> {
 fn number(line: &str) -> Option<(&str, f32, &str)> {
     let mut words = line.split_once("measured ")?.1.split(' ');
     Some((words.next()?, words.next()?.parse().ok()?, words.next()?))
+}
+
+/// What both answered to the same questions: how many answers are others, and the first of these, from where they differ.
+fn answers(then: &str, now: &str) -> Vec<String> {
+    let all = |said| str::lines(said).filter_map(|line| line.split_once("answered ")?.1.split_once(" = "));
+    let before: BTreeMap<&str, &str> = all(then).collect();
+    let (mut same, mut new, mut others) = (0, 0, Vec::new());
+    for (question, now) in all(now) {
+        match before.get(question) {
+            None => new += 1,
+            Some(then) if *then == now => same += 1,
+            Some(then) => others.push((question, *then, now)),
+        }
+    }
+    if same + new + others.len() == 0 {
+        return Vec::new();
+    }
+    let show = |(question, then, now): &(&str, &str, &str)| {
+        let start = then.chars().zip(now.chars()).take_while(|(then, now)| then == now).count().saturating_sub(AROUND);
+        let part = |answer: &str| answer.chars().skip(start).take(LONG).collect::<String>();
+        format!("{question}\n  then: {}\n  now:  {}", part(then), part(now))
+    };
+    let count = format!("answers: {same} the same, {} OTHERS, {new} new", others.len());
+    std::iter::once(count).chain(others.iter().take(SHOWN).map(show)).collect()
 }
 
 fn compare(name: &str, value: f32, unit: &str, before: Option<&f32>) -> String {
@@ -53,6 +83,18 @@ fn compare(name: &str, value: f32, unit: &str, before: Option<&f32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_answers_are_shown() {
+        let same = "x".repeat(300);
+        let then = format!("test a ... answered audit = {same}5\nanswered next = a = b\nanswered gone = 1\n");
+        let now = format!(
+            "test a ... answered audit = {same}6\nanswered next = a = b\nanswered more = 1\nanswered most = 1\n"
+        );
+        let end = &same[..AROUND];
+        let shown = ["answers: 1 the same, 1 OTHERS, 2 new".into(), format!("audit\n  then: {end}5\n  now:  {end}6")];
+        assert_eq!((answers(&then, &now), answers(&then, "measured a 5 ms")), (shown.to_vec(), vec![]));
+    }
 
     #[test]
     fn numbers_are_found_and_compared() {
