@@ -109,8 +109,7 @@ pub fn too_long(input: &Value) -> Option<String> {
         return None;
     }
     let command = input["command"].as_str().unwrap_or_default();
-    let ours = ["ship", "release", "spread", "try"].map(|name| format!("formal {name} "));
-    let waits = ours.iter().map(String::as_str).chain(["gh run watch", "gh pr checks --watch"]);
+    let waits = ["formal ship ", "gh run watch", "gh pr checks --watch"];
     let reason = match waits.into_iter().find(|wait| command.contains(wait)) {
         Some(wait) => format!("`{}` waits for a CI", wait.trim()),
         None if input["timeout"].as_f64().is_some_and(|limit| limit > 1000.0 * rules::PATIENCE_SECONDS as f64) => {

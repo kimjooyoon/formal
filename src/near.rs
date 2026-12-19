@@ -1,48 +1,49 @@
-//! Work on several repositories at once: `local` and `latest` take what this one uses from the folders next to it.
+//! Cargo with the packages that a repository uses as they are in the folders next to it, also unpublished.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::{Result, output, ship};
 
-/// The packages of `Cargo.lock` whose repository is next to this one, with their addresses. This tool isn't among them.
-fn near() -> Result<BTreeMap<String, (String, PathBuf)>> {
+/// The packages of the `Cargo.lock` here whose repository is next to this one. This tool isn't among them.
+fn near() -> Result<Vec<PathBuf>> {
     let mut git = Command::new("git");
     let shared = output(git.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]))?;
     // (in a worktree too, this is the folder of the main checkout)
     let around = Path::new(&shared).parent().and_then(Path::parent).ok_or("no folder around this one")?;
-    let lock = fs::read_to_string("Cargo.lock")?;
-    let is_near = |(name, (address, _)): (String, (String, String))| {
-        let folder = around.join(&name);
-        (name != env!("CARGO_PKG_NAME") && folder.join("Cargo.toml").is_file()).then_some((name, (address, folder)))
-    };
-    Ok(ship::sources(&lock).into_iter().filter_map(is_near).collect())
+    let packages = ship::sources(&fs::read_to_string("Cargo.lock")?).into_keys();
+    let near = packages.filter(|name| name != env!("CARGO_PKG_NAME")).map(|name| around.join(name));
+    Ok(near.filter(|folder| folder.join("Cargo.toml").is_file()).collect())
 }
 
-/// Runs Cargo with the neighbours as they are on this computer, and leaves `Cargo.lock` as it was.
-pub fn local(args: &[&str]) -> Result<String> {
-    let patch = |(name, (address, folder)): (&String, &(String, PathBuf))| {
-        format!("patch.{address:?}.{name}.path={:?}", folder.display().to_string())
-    };
-    let near = near()?;
-    let before = fs::read("Cargo.lock")?;
-    let result = ship::cargo(Path::new("."), &near.iter().map(patch).collect::<Vec<_>>(), args);
-    fs::write("Cargo.lock", before)?;
-    result.map(|done| format!("ok: {done}, with {}", near.into_keys().collect::<Vec<_>>().join(" ")))
-}
-
-/// Moves this repository to what its neighbours have published.
-pub fn latest() -> Result<String> {
-    let mut wanted = BTreeMap::new();
-    for (name, (_, folder)) in near()? {
-        ship::git(&folder, &["fetch", "-q", "origin"])?;
-        wanted.insert(name, ship::git(&folder, &["rev-parse", "origin/HEAD"])?);
+/// Does this with settings for Cargo that take packages from these folders, and leaves `Cargo.lock` as it was.
+fn with<T>(folder: &Path, near: &[&PathBuf], work: impl FnOnce(&[String]) -> Result<T>) -> Result<T> {
+    let lock = folder.join("Cargo.lock");
+    let before = fs::read(&lock)?;
+    let used = ship::sources(&String::from_utf8_lossy(&before));
+    let mut settings = Vec::new();
+    for near in near {
+        let name = ship::package(near)?;
+        if let Some((address, _)) = used.get(&name) {
+            settings.push(format!("patch.{address:?}.{name}.path={:?}", near.display().to_string()));
+        }
     }
-    ship::update(Path::new("."), &wanted)?;
-    Ok(format!(
-        "ok: {}",
-        wanted.iter().map(|(name, commit)| format!("{name} {}", &commit[..7])).collect::<Vec<_>>().join(", ")
-    ))
+    let done = work(&settings);
+    fs::write(&lock, before)?;
+    done
+}
+
+/// Runs Cargo here with all neighbours.
+pub fn local(args: &[&str]) -> Result<String> {
+    let near = near()?;
+    let done =
+        with(Path::new("."), &near.iter().collect::<Vec<_>>(), |settings| ship::cargo(Path::new("."), settings, args))?;
+    let names = near.iter().map(|folder| ship::package(folder)).collect::<Result<Vec<_>>>()?;
+    Ok(format!("ok: {done}, with {}", names.join(" ")))
+}
+
+/// Tests a repository with those of these that it uses.
+pub fn test(folder: &Path, near: &[&PathBuf]) -> Result<String> {
+    with(folder, near, |settings| ship::test(folder, settings))
 }

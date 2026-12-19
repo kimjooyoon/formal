@@ -25,7 +25,7 @@ use std::process::{Command, ExitCode};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// One tool per line: what to write, and what it does.
-const TOOLS: [(&str, &str); 22] = [
+const TOOLS: [(&str, &str); 18] = [
     ("status", "what isn't as usual here; a session starts with it"),
     ("check [--fresh]", "prove the specs, run Z3, compare the generated files; --fresh ignores the last result"),
     ("attack", "break copies of the specs as spec/attacks.txt says, and see that check notices"),
@@ -33,23 +33,16 @@ const TOOLS: [(&str, &str); 22] = [
     ("test", "check the Rust code: format, clippy, tests"),
     (
         "ship MESSAGE [FOLDER..]",
-        "gen, check, attack, test, commit all, push to main, wait for the CI; here or in those repositories, side by side",
+        "publish all that is here, and in those repositories; test and move all that use them; wait for the CI",
     ),
     (
         "local CARGO..",
         "run Cargo, as in `local test`, with the repositories next to this one as they are now, also unpublished",
     ),
-    ("latest", "use what the repositories next to this one have published"),
     (
         "weaken FILE",
         "break copies of the code as FILE says, written like spec/attacks.txt, and see that the tests notice; - reads the input",
     ),
-    ("try", "test the repositories here that use this one with what is here now"),
-    (
-        "spread MESSAGE [FOLDER..]",
-        "move those repositories to the commit that is here, and ship them side by side; uncommitted work only in FOLDER.. goes along",
-    ),
-    ("release MESSAGE [FOLDER..]", "try, ship and spread"),
     ("new NAME DESCRIPTION", "make another repository next to this one, with the same setup; publishes nothing"),
     ("setup [--build]", "get the provers, once for all repositories; --build makes them from source"),
     ("pack", "make the package that setup downloads"),
@@ -114,8 +107,9 @@ fn enter(folder: &Path) -> Result<()> {
     if let Ok(root) = std::env::var("FORMAL_ROOT") {
         return Ok(std::env::set_current_dir(root)?);
     }
-    let mut root = Command::new("git");
-    std::env::set_current_dir(output(root.arg("-C").arg(folder).args(["rev-parse", "--show-toplevel"]))?)?;
+    let is_root = |folder: &&Path| folder.join(".git").exists();
+    let root = folder.ancestors().find(is_root).ok_or_else(|| format!("{}: no repository", folder.display()))?;
+    std::env::set_current_dir(root)?;
     builds::manage(Path::new("."))
 }
 
@@ -129,15 +123,11 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
         ["attack"] => attack::attack(),
         ["gen"] => docs::generate(),
         ["test"] => ship::test(Path::new("."), &[]),
-        ["ship", message] => ship::ship(message),
-        ["ship", message, list @ ..] => ship::ship_all(message, folders(list)?),
+        ["ship", "--push", message] => ship::push(message),
+        ["ship", message, with @ ..] => ship::ship(message, &folders(with)?),
         ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
-        ["latest"] => near::latest(),
         ["weaken", "-"] => attack::weaken(&std::io::read_to_string(std::io::stdin())?),
         ["weaken", file] => attack::weaken(&std::fs::read_to_string(here.join(file))?),
-        ["try"] => ship::try_users(),
-        ["spread", message, with @ ..] => ship::spread(message, &folders(with)?),
-        ["release", message, with @ ..] => ship::release(message, &folders(with)?),
         ["new", name, description] => ship::new(name, description),
         ["setup"] => setup::setup(),
         ["setup", "--build"] => setup::build(),
