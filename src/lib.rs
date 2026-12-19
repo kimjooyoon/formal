@@ -7,6 +7,7 @@ mod attack;
 mod builds;
 mod check;
 mod docs;
+mod fast;
 mod hook;
 mod near;
 mod record;
@@ -96,6 +97,9 @@ fn dispatch(args: &[&str]) -> Result<String> {
     };
     if args == ["hook"] {
         return hook::hook();
+    }
+    if !TOOLS.iter().any(|(call, _)| call.split(' ').next() == Some(args[0])) {
+        fast::run(args[0], &args[1..])?;
     }
     enter(&here)?;
     let work = || run_tool(args, &here, &folders);
