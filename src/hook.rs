@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{Read, stdin};
 use std::path::Path;
 use std::process::Command;
+use std::time::SystemTime;
 
 use serde_json::Value;
 
@@ -70,5 +71,13 @@ fn work(event: &str) -> Result<String> {
 fn keep() -> Result<()> {
     let (new, kept) = (cache()?.join(format!("agent-{}", std::process::id())), cache()?.join("agent"));
     fs::copy(std::env::current_exe()?, &new)?;
+    // (a copy can have the time of the original)
+    fs::File::options().append(true).open(&new)?.set_modified(SystemTime::now())?;
     Ok(fs::rename(new, kept)?)
+}
+
+/// Keeps this program instead, if it was built after the kept one. Where no session ever started, nothing is kept.
+pub fn renew() -> Result<()> {
+    let Ok(kept) = fs::metadata(cache()?.join("agent")) else { return Ok(()) };
+    if fs::metadata(std::env::current_exe()?)?.modified()? > kept.modified()? { keep() } else { Ok(()) }
 }

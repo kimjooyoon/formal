@@ -67,6 +67,9 @@ const TOOLS: [(&str, &str); 22] = [
 pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Err(error) = hook::renew() {
+        eprintln!("the hooks stay as they are: {error}");
+    }
     match dispatch(&args) {
         Ok(done) => {
             if !done.is_empty() {
