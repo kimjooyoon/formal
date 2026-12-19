@@ -54,11 +54,13 @@ pub fn local(args: &[&str]) -> Result<String> {
     Ok(format!("ok: {done}, with {}", names.join(" ")))
 }
 
-/// What Cargo prints here with all neighbours, if it succeeds.
-pub fn said(args: &[&str]) -> Result<String> {
-    with(Path::new("."), &near()?.iter().collect::<Vec<_>>(), |settings| {
+/// What Cargo prints here with all neighbours, or as it is in another folder, if it succeeds.
+pub fn said(folder: Option<&Path>, args: &[&str]) -> Result<String> {
+    let near = if folder.is_some() { Vec::new() } else { near()? };
+    let folder = folder.unwrap_or(Path::new("."));
+    with(folder, &near.iter().collect::<Vec<_>>(), |settings| {
         let mut cargo = Command::new("cargo");
-        cargo.arg(args[0]);
+        cargo.current_dir(folder).arg(args[0]);
         settings.iter().for_each(|setting| _ = cargo.args(["--config", setting]));
         let done = cargo.args(&args[1..]).output()?;
         let said = String::from_utf8_lossy(&done.stdout).into_owned();

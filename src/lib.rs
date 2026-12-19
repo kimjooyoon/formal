@@ -72,8 +72,8 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "break copies of the code as FILE says, written like spec/attacks.txt, and see that the tests notice; - reads the input",
             ),
             (
-                "measure [NAME]",
-                "run the measurements here (or those with this name) and compare them with the last time and the first; they are ignored tests that print `measured NAME NUMBER UNIT`, less being better",
+                "measure [NAME [COMMIT]]",
+                "run the measurements here, or those with this name, next to the published version or COMMIT; they are ignored tests that print `measured NAME NUMBER UNIT`, less being better",
             ),
         ],
     ),
@@ -201,14 +201,16 @@ fn enter(folder: &Path) -> Result<()> {
 }
 
 fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<PathBuf>>) -> Result<String> {
+    let published = format!("origin/{}", rules::BASE_BRANCH);
     match args {
         ["status"] => status(),
         ["time"] => time::time(None),
         ["time", file] => time::time(Some(&here.join(file))),
         ["tools"] => record::tools(names()),
         ["tools", "reset", name] => record::reset(name),
-        ["measure"] => measure::measure(""),
-        ["measure", name] => measure::measure(name),
+        ["measure"] => measure::measure("", &published),
+        ["measure", name] => measure::measure(name, &published),
+        ["measure", name, commit] => measure::measure(name, commit),
         ["check"] => check::check(false),
         ["check", "--fresh"] => check::check(true),
         ["attack"] => attack::attack(),
@@ -218,9 +220,7 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
         ["ship", message, with @ ..] => ship::ship(message, &folders(with)?),
         ["ci"] => ship::ci(),
         ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
-        ["weaken"] => {
-            attack::weaken(&mutants::since(Path::new("."), &format!("origin/{}", rules::BASE_BRANCH), MISTAKES)?)
-        }
+        ["weaken"] => attack::weaken(&mutants::since(Path::new("."), &published, MISTAKES)?),
         ["weaken", "since", commit] => attack::weaken(&mutants::since(Path::new("."), commit, MISTAKES)?),
         ["weaken", "-"] => attack::weaken(&attack::parse(&std::io::read_to_string(std::io::stdin())?)?),
         ["weaken", file] => attack::weaken(&attack::parse(&std::fs::read_to_string(here.join(file))?)?),

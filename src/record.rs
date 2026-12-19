@@ -213,30 +213,6 @@ fn forget(file: &File, tool: &str) -> Result<usize> {
     .map(|done| done.len())
 }
 
-/// Keeps a measured number, and gives the first one and the last one before it.
-pub fn measured(repository: &str, name: &str, value: f32) -> Result<Option<(f32, f32)>> {
-    if name.len() > NAME {
-        return Err(format!("{name} is longer than {NAME} bytes").into());
-    }
-    let cache = setup::cache()?;
-    fs::create_dir_all(&cache)?;
-    keep(&open(&cache.join(format!("measured-{repository}")))?, name, value)
-}
-
-/// (`mean` is the first one here, and `recent` the last one)
-fn keep(file: &File, name: &str, value: f32) -> Result<Option<(f32, f32)>> {
-    file.lock()?;
-    let (records, mut new) = (read(file)?, Record::new(name));
-    let at = records.iter().position(|record| record.name == new.name);
-    let before = at.map(|at| (records[at].mean, records[at].recent));
-    if at.is_none() && records.len() == PLACES {
-        return Err(format!("{PLACES} things are measured already").into());
-    }
-    (new.worked, new.mean, new.recent) = (1, before.map_or(value, |(first, _)| first), value);
-    file.write_all_at(&new.bytes(), (at.unwrap_or(records.len()) * PLACE) as u64)?;
-    Ok(before)
-}
-
 /// The tools that have become much slower.
 pub fn slower() -> Result<Vec<String>> {
     let is_slower = |r: &&Record| r.worked as f32 >= 2.0 * RECENT && r.recent > 1.0 && r.recent > 2.0 * r.mean;
@@ -293,15 +269,6 @@ mod tests {
         assert_eq!((forget(&file, "ship").unwrap(), forget(&file, "none").unwrap()), (2, 0));
         let worked: Vec<u32> = read(&file).unwrap().iter().map(|record| record.worked).collect();
         assert_eq!(worked, [0, 0, 0, 1]);
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn the_first_and_the_last_number_are_kept() {
-        let (path, file) = file("measured");
-        let kept: Vec<_> = [9.0, 5.0, 7.0].map(|value| keep(&file, "calls", value).unwrap()).into();
-        assert_eq!(kept, [None, Some((9.0, 9.0)), Some((9.0, 5.0))]);
-        assert_eq!((keep(&file, "bytes", 1.0).unwrap(), read(&file).unwrap().len()), (None, 2));
         fs::remove_file(path).unwrap();
     }
 
