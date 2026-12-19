@@ -6,7 +6,7 @@ runs:
     - id: rust
       shell: bash
       run: echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
-    # What the dependencies compile to. It changes only with Cargo.lock and the compiler.
+    # What was compiled, and which code passed its tests. If only the code changed, all else is taken from here.
     - id: cache
       uses: actions/cache@v4
       with:
@@ -15,12 +15,15 @@ runs:
           ~/.cargo/registry/index
           ~/.cargo/registry/cache
           ~/.cargo/git/db
-        key: formal-2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-        restore-keys: formal-2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
+        key: formal-3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('**/*.rs', '**/*.toml', '*.needs', 'examples/**') }}
+        restore-keys: |
+          formal-3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-
+          formal-3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
     - shell: bash
       env:
         CARGO_INCREMENTAL: 0
-        EXACT: ${{ steps.cache.outputs.cache-hit }}
+        FOUND: ${{ steps.cache.outputs.cache-matched-key }}
+        LOCK: ${{ hashFiles('Cargo.lock') }}
       run: |
         # The tool itself, built by its repository for the commit in Cargo.lock; else built here.
         rev=$(sed -n 's|.*github.com/kimjooyoon/formal#\([0-9a-f]*\)"$|\1|p' Cargo.lock | head -1)
@@ -33,7 +36,7 @@ runs:
         fi
         # What another Cargo.lock left: keep what comes from crates.io, and not our own packages.
         ours=$(sed -n "s|.*github.com/kimjooyoon/\([a-z]*\)#.*|-p \1|p" Cargo.lock)
-        if [ "$EXACT" != true ] && [ -d target/release ] && [ -n "$ours" ]; then
+        if [[ "$FOUND" != *"$LOCK"* ]] && [ -d target/release ] && [ -n "$ours" ]; then
           cargo clean --release $ours
           cargo clean --release --target-dir target/clippy $ours
         fi

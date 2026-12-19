@@ -1,6 +1,8 @@
 //! From a change to a green CI: `test`, `ship`, `try`, `spread`, `release` and `new`.
 
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread::{self, sleep};
@@ -53,13 +55,52 @@ pub fn test(folder: &Path, config: Option<&str>) -> Result<Value> {
     if !folder.join("src").exists() {
         return Ok(done);
     }
+    // What passed on this machine, or in an earlier run of the CI, passes again.
+    let (state, tested) = (code(folder)?, folder.join("target/tested"));
     if config.is_none() {
+        if fs::read_to_string(&tested).is_ok_and(|tested| tested == state) {
+            done["unchanged"] = true.into();
+            return Ok(done);
+        }
         cargo(folder, None, &["fmt", "--check"])?;
     }
     // (two builds in one folder would wait for each other)
     let works = [&CLIPPY[..], &["test", "--release"]].map(|args| move || cargo(folder, config, args));
     done["builds"] = side_by_side(works.into())?.into();
+    if config.is_none() {
+        fs::write(tested, state)?;
+    }
     Ok(done)
+}
+
+/// A hash of the compiler and of every file that the tests can depend on. This tool isn't among them.
+fn code(folder: &Path) -> Result<String> {
+    let mut hasher = DefaultHasher::new();
+    output(Command::new("rustc").current_dir(folder).arg("-vV"))?.hash(&mut hasher);
+    let files = git(folder, &["ls-files", "--cached", "--others", "--exclude-standard"])?;
+    let mut files: Vec<&str> = files.lines().collect();
+    files.sort();
+    files.dedup();
+    for file in files {
+        let path = folder.join(file);
+        if ["spec/", "tools/", ".github/"].iter().any(|other| file.starts_with(other))
+            || file.ends_with(".md")
+            || !path.is_file()
+        {
+            continue;
+        }
+        file.hash(&mut hasher);
+        if file == "Cargo.lock" {
+            let is_tool = |package: &&str| {
+                ["formal", "tools"].iter().any(|tool| package.starts_with(&format!("\nname = \"{tool}\"\n")))
+            };
+            let lock = fs::read_to_string(path)?;
+            lock.split("[[package]]").filter(|package| !is_tool(package)).for_each(|package| package.hash(&mut hasher));
+        } else {
+            fs::read(path)?.hash(&mut hasher);
+        }
+    }
+    Ok(format!("{:016x}", hasher.finish()))
 }
 
 /// Publishes all that is here, and waits for the CI.
