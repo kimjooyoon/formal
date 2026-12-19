@@ -1,14 +1,11 @@
 //! `check`: do the specifications hold, and do the generated files follow from them?
 
-use std::collections::hash_map::DefaultHasher;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::thread;
 
-use crate::{Result, docs, files, setup};
+use crate::{Result, digest, docs, files, setup, ship};
 
 /// Holds the fingerprint of the last state that passed.
 const PASSED: &str = "target/passed";
@@ -21,39 +18,28 @@ pub fn check(fresh: bool) -> Result<String> {
         return Ok("ok".into());
     }
     let models = files(Path::new("spec"), "smt2")?;
-    let problems = thread::scope(|scope| {
-        let mut parts = vec![scope.spawn(|| text(prove(fresh))), scope.spawn(|| text(compare()))];
-        parts.extend(models.iter().map(|path| scope.spawn(move || text(ask(path)))));
-        parts.into_iter().map(|part| part.join().expect("no panic")).collect::<Vec<_>>()
-    });
-    let problems: Vec<String> = problems.into_iter().filter_map(|problem| problem.err()).collect();
-    if !problems.is_empty() {
-        return Err(problems.join("\n").into());
-    }
+    let mut parts: Vec<Box<dyn FnOnce() -> Result<()> + Send>> =
+        vec![Box::new(move || prove(fresh)), Box::new(compare)];
+    parts.extend(models.iter().map(|path| Box::new(move || ask(path)) as _));
+    ship::side_by_side(parts)?;
     fs::create_dir_all("target")?;
     fs::write(PASSED, state)?;
     Ok("ok".into())
 }
 
-/// Errors as text, which can pass between threads.
-fn text(result: Result<()>) -> std::result::Result<(), String> {
-    result.map_err(|error| error.to_string())
-}
-
 /// A hash of every file that a verdict depends on, and of the tools that give it.
 fn fingerprint() -> Result<String> {
-    let mut hasher = DefaultHasher::new();
+    let (mut texts, mut tools) = (Vec::new(), Vec::new());
     for extension in ["antt", "json", "smt2", "rt", "rs", "md", "txt"] {
         for path in files(Path::new("."), extension)? {
-            fs::read(&path)?.hash(&mut hasher);
-            path.hash(&mut hasher);
+            texts.push((fs::read(&path)?, path));
         }
     }
     for tool in [std::env::current_exe()?, setup::ANTT.into(), setup::Z3.into()] {
         let tool = fs::metadata(tool)?;
-        (tool.len(), tool.modified()?).hash(&mut hasher);
+        tools.push((tool.len(), tool.modified()?));
     }
-    Ok(format!("{:016x}", hasher.finish()))
+    Ok(digest((texts, tools)))
 }
 
 /// The theorems. AnTT prints warnings also when it accepts. They count as

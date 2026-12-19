@@ -1,15 +1,13 @@
 //! Runs what `cargo NAME` runs, for the aliases of a repository, without the time that Cargo takes to find out that
 //! there is nothing to build. That is most of a short call.
 
-use std::collections::hash_map::DefaultHasher;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::SystemTime;
 
-use crate::Result;
+use crate::{Result, digest};
 
 /// What Cargo looks at, but for the code.
 const SETUP: [&str; 5] = ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml", "tools/Cargo.toml"];
@@ -45,7 +43,7 @@ pub fn run(name: &str, args: &[&str]) -> Result<()> {
 
 /// The sizes and times of the program and of all files that it was built from, if none changed after `start`.
 fn state(root: &Path, program: &Path, start: SystemTime) -> Option<String> {
-    let mut hasher = DefaultHasher::new();
+    let mut seen = Vec::new();
     let built_from = fs::read_to_string(program.with_extension("d")).ok()?;
     let code = built_from.lines().next()?.split_once(": ").map_or("", |(_, files)| files);
     // (a name with a space is written with `\ `)
@@ -54,13 +52,12 @@ fn state(root: &Path, program: &Path, start: SystemTime) -> Option<String> {
     for file in files.chain(SETUP.map(|file| root.join(file))) {
         match fs::metadata(&file) {
             Ok(about) if about.modified().ok()? > start => return None,
-            Ok(about) => (&file, about.len(), about.modified().ok()?).hash(&mut hasher),
-            Err(_) => (&file, "none").hash(&mut hasher),
+            Ok(about) => seen.push((file, Some((about.len(), about.modified().ok()?)))),
+            Err(_) => seen.push((file, None)),
         }
     }
     let about = fs::metadata(program).ok()?;
-    (about.len(), about.modified().ok()?).hash(&mut hasher);
-    Some(format!("{:016x}", hasher.finish()))
+    Some(digest((seen, about.len(), about.modified().ok()?)))
 }
 
 #[cfg(test)]

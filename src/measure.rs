@@ -7,9 +7,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
-use crate::{Result, near, output};
+use crate::{Result, git, near};
 
 /// A change smaller than this part of the number is noise.
 const NOISE: f32 = 0.25;
@@ -23,7 +22,7 @@ const AROUND: usize = 50;
 pub fn measure(name: &str, commit: &str) -> Result<String> {
     let old = Path::new("target/measured");
     fs::create_dir_all(old)?;
-    let git = |args: &[&str]| output(Command::new("git").args(args));
+    let git = |args: &[&str]| git(Path::new("."), args);
     // (the folder keeps its build, so that only what is new in this commit is compiled)
     if fs::read_dir(old)?.next().is_none() {
         git(&["clone", "-q", "--shared", "--no-checkout", ".", "target/measured"])?;

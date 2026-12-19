@@ -3,10 +3,9 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use crate::attack::Attack;
-use crate::{Result, output};
+use crate::{Result, git};
 
 /// What can be mistaken for what. (With spaces around it, so that types and arrows stay what they are.)
 const MISTAKES: [(&str, &str); 16] = [
@@ -51,7 +50,7 @@ type Changed = (String, Vec<(usize, usize)>);
 
 /// What changed in these files since this commit: for each, the first line of every place and how many lines it has now.
 pub fn changed(folder: &Path, commit: &str, paths: &[&str]) -> Result<Vec<Changed>> {
-    let git = |args: &[&str]| output(Command::new("git").arg("-C").arg(folder).args(args));
+    let git = |args: &[&str]| git(folder, args);
     let diff = git(&[&["diff", "-U0", "--no-color", "--no-ext-diff", commit, "--"], paths].concat())?;
     let (mut file, mut changed) = (String::new(), Vec::<Changed>::new());
     for line in diff.lines() {
@@ -129,7 +128,7 @@ mod tests {
         _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(folder.join("src")).unwrap();
         let write = |file: &str, text: &str| fs::write(folder.join("src").join(file), text).unwrap();
-        let git = |args: &[&str]| output(Command::new("git").arg("-C").arg(&folder).args(args)).unwrap();
+        let git = |args: &[&str]| git(&folder, args).unwrap();
         write("a.rs", "a < b\nx\ny\nc < d\n");
         git(&["init", "-q"]);
         git(&["add", "."]);

@@ -5,13 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Mutex;
 use std::thread;
 
-use crate::Result;
 use crate::attack::Attack;
 use crate::map::Map;
+use crate::{Result, cargo};
 
 /// The setting with the number of the mistake that is on.
 pub const SWITCH: &str = "FORMAL_MISTAKE";
@@ -177,10 +176,8 @@ fn switched<'a>(
 
 /// The places of the errors if the tests in this folder don't compile.
 pub fn errors(folder: &Path, near: &[String]) -> Result<BTreeSet<(String, usize)>> {
-    let mut command = Command::new("cargo");
-    command.args(["test", "--no-run", "--message-format", "short", "--config", "profile.dev.debug=false"]);
-    near.iter().for_each(|near| _ = command.args(["--config", near]));
-    let done = command.current_dir(folder).output()?;
+    let args = ["test", "--no-run", "--message-format", "short", "--config", "profile.dev.debug=false"];
+    let done = cargo(folder, near, &args).output()?;
     if done.status.success() {
         return Ok(BTreeSet::new());
     }

@@ -2,16 +2,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use crate::{Result, output, ship};
+use crate::{Result, cargo, ship, worktree};
 
 /// The packages of the `Cargo.lock` here whose repository is next to this one. This tool isn't among them.
 fn near() -> Result<Vec<PathBuf>> {
-    let mut git = Command::new("git");
-    let shared = output(git.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]))?;
-    // (in a worktree too, this is the folder of the main checkout)
-    let around = Path::new(&shared).parent().and_then(Path::parent).ok_or("no folder around this one")?;
+    let main = worktree::main_checkout()?;
+    let around = main.parent().ok_or("no folder around this one")?;
     let packages = ship::sources(&fs::read_to_string("Cargo.lock")?).into_keys();
     let near = packages.filter(|name| name != ship::TOOL).map(|name| around.join(name));
     Ok(near.filter(|folder| folder.join("Cargo.toml").is_file()).collect())
@@ -59,10 +56,7 @@ pub fn said(folder: Option<&Path>, args: &[&str]) -> Result<String> {
     let near = if folder.is_some() { Vec::new() } else { near()? };
     let folder = folder.unwrap_or(Path::new("."));
     with(folder, &near.iter().collect::<Vec<_>>(), |settings| {
-        let mut cargo = Command::new("cargo");
-        cargo.current_dir(folder).arg(args[0]);
-        settings.iter().for_each(|setting| _ = cargo.args(["--config", setting]));
-        let done = cargo.args(&args[1..]).output()?;
+        let done = cargo(folder, settings, args).output()?;
         let said = String::from_utf8_lossy(&done.stdout).into_owned();
         if done.status.success() {
             return Ok(said);

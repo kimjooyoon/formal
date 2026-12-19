@@ -5,17 +5,15 @@
 //! and then moved to it. (No code uses this tool: a repository gets a new one when it is shipped.) Those that don't use each other go side by side. Nothing
 //! waits for a CI but `ci`.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
-use crate::{Result, attack, builds, check, docs, near, output, record, rules};
+use crate::{Result, attack, builds, check, digest, docs, git, near, output, record, rules, tracked};
 
 /// Compiling with all optimizations takes longer than most tests. A repository whose tests compute a lot says so in its
 /// `[profile.dev]`.
@@ -29,21 +27,14 @@ pub const TOOL: &str = env!("CARGO_PKG_NAME");
 /// How many lines of what is wrong an agent gets: the first errors mostly cause the others.
 const SHOWN: usize = 24;
 
-pub fn git(folder: &Path, args: &[&str]) -> Result<String> {
-    output(Command::new("git").arg("-C").arg(folder).args(args))
-}
-
 /// Runs Cargo, and gives its time and what it compiled, or else what is wrong.
 pub fn cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> {
     record::timed(args[0], folder, || run_cargo(folder, config, args))
 }
 
 fn run_cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> {
-    let mut command = Command::new("cargo");
-    command.current_dir(folder).args(args.first());
-    config.iter().for_each(|config| _ = command.args(["--config", config]));
     let start = Instant::now();
-    let output = command.args(&args[1..]).output()?;
+    let output = crate::cargo(folder, config, args).output()?;
     let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
     let mut compiled = Vec::new();
     let is_news = |line: &&str| {
@@ -52,8 +43,18 @@ fn run_cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> 
         if ["Compiling", "Checking"].contains(&first) {
             compiled.extend(words.next().map(str::to_string));
         }
-        let usual =
-            ["Compiling", "Checking", "Finished", "Running", "Updating", "Downloading", "Downloaded", "Locking"];
+        let usual = [
+            "Compiling",
+            "Checking",
+            "Finished",
+            "Running",
+            "Updating",
+            "Downloading",
+            "Downloaded",
+            "Locking",
+            "Adding",
+            "Blocking",
+        ];
         !usual.contains(&first) && !line.ends_with("... ok") && !line.is_empty()
     };
     let news: Vec<&str> = text.lines().filter(is_news).collect();
@@ -112,28 +113,16 @@ pub fn own_code(folder: &Path) -> Result<String> {
 
 /// Leaves out some packages of `Cargo.lock`.
 fn hash(folder: &Path, is_left_out: &dyn Fn(&str) -> bool) -> Result<String> {
-    let mut hasher = DefaultHasher::new();
-    output(Command::new("rustc").current_dir(folder).arg("-vV"))?.hash(&mut hasher);
-    let files = git(folder, &["ls-files", "--cached", "--others", "--exclude-standard"])?;
-    let mut files: Vec<&str> = files.lines().collect();
-    files.sort();
-    files.dedup();
-    for file in files {
-        let path = folder.join(file);
-        if !is_code(file) || !path.is_file() {
-            continue;
-        }
-        file.hash(&mut hasher);
+    let mut state = vec![output(Command::new("rustc").current_dir(folder).arg("-vV"))?.into_bytes()];
+    for file in tracked(folder)?.into_iter().filter(|file| is_code(file)) {
+        let mut text = fs::read(folder.join(&file))?;
         if file == "Cargo.lock" {
-            let lock = fs::read_to_string(path)?;
-            lock.split("[[package]]")
-                .filter(|package| !is_left_out(package))
-                .for_each(|package| package.hash(&mut hasher));
-        } else {
-            fs::read(path)?.hash(&mut hasher);
+            let lock = String::from_utf8(text)?;
+            text = lock.split("[[package]]").filter(|package| !is_left_out(package)).collect::<String>().into();
         }
+        state.extend([file.into_bytes(), text]);
     }
-    Ok(format!("{:016x}", hasher.finish()))
+    Ok(digest(state))
 }
 
 /// Publishes this repository and these other ones, and moves all that use one of them to what is new. It doesn't wait
@@ -346,22 +335,14 @@ fn attack_here() -> Result<String> {
     record::timed("attack", Path::new("."), attack::attack)
 }
 
-/// Does all of these at once, and gives what they did, or else every error.
-pub fn side_by_side<W: FnOnce() -> Result<String> + Send>(works: Vec<W>) -> Result<Vec<String>> {
-    together(thread::scope(|scope| {
+/// Does all of these at once, and gives what came of them, or else every error.
+pub fn side_by_side<T: Send, W: FnOnce() -> Result<T> + Send>(works: Vec<W>) -> Result<Vec<T>> {
+    let results: Vec<_> = thread::scope(|scope| {
         let running: Vec<_> = works.into_iter().map(|work| scope.spawn(|| work().map_err(|e| e.to_string()))).collect();
         running.into_iter().map(|work| work.join().expect("no panic")).collect()
-    }))
-}
-
-fn together(results: Vec<std::result::Result<String, String>>) -> Result<Vec<String>> {
-    let errors: Vec<String> = results.iter().filter_map(|result| result.as_ref().err().cloned()).collect();
-    let done: Vec<String> = results.into_iter().flatten().collect();
-    match errors.join("\n") {
-        none if none.is_empty() => Ok(done),
-        errors if done.is_empty() => Err(errors.into()),
-        errors => Err(format!("{errors}\nbut this worked: {}", done.join(", ")).into()),
-    }
+    });
+    let errors: Vec<&str> = results.iter().filter_map(|result| result.as_ref().err().map(String::as_str)).collect();
+    if errors.is_empty() { Ok(results.into_iter().flatten().collect()) } else { Err(errors.join("\n").into()) }
 }
 
 /// Waits for what GitHub runs for the commit that is here.
@@ -544,7 +525,8 @@ jobs:
 mod tests {
     use std::fs;
 
-    use super::{code, git, own_code};
+    use super::{code, own_code};
+    use crate::git;
 
     #[test]
     fn what_was_tested_is_known_by_its_content() {
@@ -597,6 +579,15 @@ mod tests {
     fn only_packages_from_git_have_commits() {
         let lock = "[[package]]\nname = \"a\"\nsource = \"registry+x#1\"\n[[package]]\nname = \"b\"\nsource = \"git+https://y?rev=2#3f\"\n";
         assert_eq!(super::commits(lock).into_iter().collect::<Vec<_>>(), [("b".to_string(), "3f".to_string())]);
+    }
+
+    #[test]
+    fn every_error_is_told() {
+        let works = |works: [std::result::Result<u8, &'static str>; 3]| {
+            super::side_by_side(works.map(|work| move || Ok(work?)).into()).map_err(|error| error.to_string())
+        };
+        assert_eq!(works([Ok(1), Ok(2), Ok(3)]), Ok(vec![1, 2, 3]));
+        assert_eq!(works([Err("a"), Ok(2), Err("b")]), Err("a\nb".into()));
     }
 
     #[test]

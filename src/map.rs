@@ -10,7 +10,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{Result, builds, docs, files, mutants, output, rules, ship};
+use crate::{Result, builds, docs, files, git, mutants, output, rules, ship};
 
 /// What something is.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -35,6 +35,13 @@ struct Node {
 impl Node {
     fn is_function(&self) -> bool {
         self.kind == Kind::Code && self.text.lines().any(|line| function(line).is_some())
+    }
+
+    /// (a text in a test can have such a line as well)
+    fn is_promise(&self) -> bool {
+        let mut start =
+            self.text.lines().map(str::trim).take_while(|line| line.starts_with("//") || line.starts_with("#["));
+        start.any(|line| line == "#[test]")
     }
 }
 
@@ -365,7 +372,7 @@ impl Map {
                 });
                 changed.extend(here);
             }
-            let diff = ship::git(folder, &["diff", "-U0", "--no-ext-diff", published, "--", "src", "tests"])?;
+            let diff = git(folder, &["diff", "-U0", "--no-ext-diff", published, "--", "src", "tests"])?;
             let names = |sign: &str| -> BTreeSet<String> {
                 diff.lines().filter_map(|line| line.strip_prefix(sign).and_then(function)).map(str::to_string).collect()
             };
@@ -390,7 +397,7 @@ impl Map {
         if code.is_empty() && tests.is_empty() && gone.is_empty() {
             return Ok(String::new());
         }
-        let tests: Vec<usize> = tests.into_iter().filter(|at| self.nodes[*at].text.contains("#[test]")).collect();
+        let tests: Vec<usize> = tests.into_iter().filter(|at| self.nodes[*at].is_promise()).collect();
         let names = |list: &[usize]| few(&list.iter().map(|at| &*self.nodes[*at].name).collect::<Vec<_>>());
         let mut lines = vec![format!("changed: {}", names(&code))];
         lines.extend(self.reach(&code));
@@ -801,7 +808,7 @@ it_is_small = omega
         let (around, map) = example("changes");
         let folders = ["lower", "upper"].map(|name| around.join(name));
         let git = |folder: &Path, args: &[&str]| {
-            ship::git(folder, &[&["-c", "user.name=test", "-c", "user.email=test@localhost"], args].concat()).unwrap()
+            git(folder, &[&["-c", "user.name=test", "-c", "user.email=test@localhost"], args].concat()).unwrap()
         };
         // (it was committed with another fee, and with a function that isn't there any more)
         let older = LOWER.replace("n * RATE", "n") + "\nfn gone() {}\n";

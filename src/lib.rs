@@ -23,6 +23,7 @@ mod time;
 mod worktree;
 
 use std::error::Error;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -46,7 +47,7 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "what uses this, also through others, in all these repositories; without a name, what the unpublished changes reach, which of them no test reaches, and which promises of tests are others now",
             ),
             ("unused", "what no code in any of these repositories uses"),
-            ("time [SESSION]", "where the time of an agent's session went, and that of these tools"),
+            ("time [SESSION]", "where the time of an agent's session went"),
             (
                 "tools",
                 "these tools by purpose: how often each is used, fails and how long it takes, and which of them to improve",
@@ -258,7 +259,7 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
 
 /// What isn't as usual. Nothing, if all is.
 fn status() -> Result<String> {
-    let git = |args: &[&str]| output(Command::new("git").args(args));
+    let git = |args: &[&str]| git(Path::new("."), args);
     let mut lines = Vec::new();
     if setup::installed().is_err() {
         lines.push("the provers are missing: cargo formal setup".to_string());
@@ -291,6 +292,34 @@ fn output(command: &mut Command) -> Result<String> {
         return Err(format!("{command:?}: {}", String::from_utf8_lossy(&output.stderr).trim()).into());
     }
     Ok(String::from_utf8(output.stdout)?.trim_end().to_string())
+}
+
+fn git(folder: &Path, args: &[&str]) -> Result<String> {
+    output(Command::new("git").arg("-C").arg(folder).args(args))
+}
+
+/// Cargo in this folder, with these settings.
+fn cargo(folder: &Path, config: &[String], args: &[&str]) -> Command {
+    let mut command = Command::new("cargo");
+    // (Cargo forgets settings before its command if there are others after it)
+    command.current_dir(folder).arg(args[0]);
+    config.iter().for_each(|config| _ = command.args(["--config", config]));
+    command.args(&args[1..]);
+    command
+}
+
+/// The files of a repository, also those that are new, sorted.
+fn tracked(folder: &Path) -> Result<Vec<String>> {
+    let listing = git(folder, &["ls-files", "--cached", "--others", "--exclude-standard"])?;
+    let files: std::collections::BTreeSet<&str> = listing.lines().collect();
+    Ok(files.into_iter().filter(|file| folder.join(file).is_file()).map(str::to_string).collect())
+}
+
+/// What tells one state of something from another.
+fn digest(what: impl Hash) -> String {
+    let mut hasher = DefaultHasher::new();
+    what.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 /// The files below a folder with this extension, sorted.

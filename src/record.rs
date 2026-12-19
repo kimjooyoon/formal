@@ -146,18 +146,6 @@ fn all() -> Result<Vec<Record>> {
     if path.exists() { read(&open(&path)?) } else { Ok(Vec::new()) }
 }
 
-/// The tools that took the most time, all together.
-pub fn most(shown: usize) -> Result<Vec<String>> {
-    let mut records = all()?;
-    records.retain(|record| record.worked + record.failed > 0);
-    records.sort_by(|a, b| b.total().total_cmp(&a.total()));
-    let line = |r: &Record| {
-        let failed = if r.failed > 0 { format!(", {} failed", r.failed) } else { String::new() };
-        format!("{}: {} times {:.3} s, lately {:.3} s{failed}", r.name(), r.worked, r.mean, r.recent)
-    };
-    Ok(records.iter().take(shown).map(line).collect())
-}
-
 /// The tools by purpose, and then what should be done about them.
 pub fn tools(names: impl Iterator<Item = (&'static str, &'static str)>) -> Result<String> {
     Ok(judged(names, &all()?).join("\n"))

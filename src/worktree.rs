@@ -1,19 +1,19 @@
 //! `worktree`: one folder and one branch for each piece of work.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{Result, output, rules, setup};
+use crate::{Result, git, output, rules, setup};
 
 /// The main checkout, also when this runs in a worktree.
-fn main_checkout() -> Result<PathBuf> {
-    let git = output(Command::new("git").args(["rev-parse", "--path-format=absolute", "--git-common-dir"]))?;
+pub fn main_checkout() -> Result<PathBuf> {
+    let git = git(Path::new("."), &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
     Ok(PathBuf::from(git).parent().ok_or("no main checkout")?.to_path_buf())
 }
 
 /// The folder and the branch of each worktree but the main checkout.
 fn worktrees() -> Result<Vec<(String, String)>> {
-    let listing = output(Command::new("git").args(["worktree", "list", "--porcelain"]))?;
+    let listing = git(Path::new("."), &["worktree", "list", "--porcelain"])?;
     let entries = listing.split("\n\n").skip(1).map(|entry| {
         let field = |name| entry.lines().find_map(|l| l.strip_prefix(name)).unwrap_or("(detached)").to_string();
         (field("worktree "), field("branch refs/heads/"))
@@ -38,7 +38,7 @@ pub fn new(name: &str) -> Result<String> {
     let folder = root.join(rules::WORKTREE_FOLDER).join(name);
     let branch = format!("{}{name}", rules::BRANCH_PREFIX);
     // Start from what is on GitHub, or from the local branch without a network.
-    let fetched = output(Command::new("git").args(["fetch", "-q", "origin", rules::BASE_BRANCH])).is_ok();
+    let fetched = git(Path::new("."), &["fetch", "-q", "origin", rules::BASE_BRANCH]).is_ok();
     let base = if fetched { format!("origin/{}", rules::BASE_BRANCH) } else { rules::BASE_BRANCH.to_string() };
     output(Command::new("git").args(["worktree", "add", "-q", "--no-track", "-b", &branch]).arg(&folder).arg(&base))?;
     setup::link(&folder)?;
@@ -59,6 +59,6 @@ pub fn remove(name: &str) -> Result<String> {
     }
     // Without --force, git refuses to delete uncommitted work.
     output(Command::new("git").arg("-C").arg(&root).args(["worktree", "remove"]).arg(&folder))?;
-    let merged = output(Command::new("git").arg("-C").arg(&root).args(["branch", "-d", &branch])).is_ok();
+    let merged = git(&root, &["branch", "-d", &branch]).is_ok();
     Ok(if merged { "ok".into() } else { format!("ok, and kept {branch}, which isn't merged") })
 }

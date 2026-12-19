@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::{Result, record, rules};
+use crate::{Result, rules};
 
 struct Call {
     start: f64,
@@ -18,8 +18,7 @@ struct Call {
 /// Reads this session file, or else the newest one of this folder or of one above it.
 pub fn time(file: Option<&Path>) -> Result<String> {
     let file = file.map_or_else(newest, |file| Ok(file.to_path_buf()))?;
-    let session = report(&fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?)?;
-    Ok(format!("{session}\nthe tools:\n{}", record::most(8)?.join("\n")))
+    report(&fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?)
 }
 
 fn newest() -> Result<PathBuf> {

@@ -27,7 +27,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use crate::{Result, files, hook, output, setup};
+use crate::{Result, files, hook, output, setup, ship};
 
 pub const SPECS: &str = "spec/antt/src";
 /// Marks a module that becomes a Rust file.
@@ -134,11 +134,8 @@ fn values(modules: &[Module], blocks: &Blocks) -> Result<Values> {
     }
     names.sort();
     names.dedup();
-    let values: Vec<std::result::Result<String, String>> = std::thread::scope(|scope| {
-        let runs: Vec<_> = names.iter().map(|name| scope.spawn(|| value(name).map_err(|e| e.to_string()))).collect();
-        runs.into_iter().map(|run| run.join().expect("no panic")).collect()
-    });
-    names.into_iter().zip(values).map(|(name, value)| Ok((name, value?))).collect()
+    let values = ship::side_by_side(names.iter().map(|name| || value(name)).collect())?;
+    Ok(names.into_iter().zip(values).collect())
 }
 
 /// Replaces the references in a block of the document at `path`.
