@@ -33,8 +33,11 @@ const TOOLS: [(&str, &str); 17] = [
         "gen, check, attack, test, commit all, push to main, wait for the CI; here or in those repositories, side by side",
     ),
     ("try", "test the repositories here that use this one with what is here now"),
-    ("spread MESSAGE", "move those repositories to the commit that is here, and ship them side by side"),
-    ("release MESSAGE", "try, ship and spread"),
+    (
+        "spread MESSAGE [FOLDER..]",
+        "move those repositories to the commit that is here, and ship them side by side; uncommitted work only in FOLDER.. goes along",
+    ),
+    ("release MESSAGE [FOLDER..]", "try, ship and spread"),
     ("new NAME DESCRIPTION", "make another repository next to this one, with the same setup; publishes nothing"),
     ("setup [--build]", "get the provers, once for all repositories; --build makes them from source"),
     ("pack", "make the package that setup downloads"),
@@ -71,6 +74,11 @@ fn dispatch(args: &[&str]) -> Result<Value> {
         return Ok(TOOLS.iter().map(|(call, does)| (call.to_string(), json!(does))).collect());
     }
     let here = std::env::current_dir()?;
+    let folders = |list: &[&str]| -> Result<Vec<_>> {
+        list.iter()
+            .map(|folder| here.join(folder).canonicalize().map_err(|e| format!("{folder}: {e}").into()))
+            .collect()
+    };
     // Every path below is relative to the root of this worktree.
     if let Ok(root) = std::env::var("FORMAL_ROOT") {
         std::env::set_current_dir(root)?;
@@ -86,10 +94,10 @@ fn dispatch(args: &[&str]) -> Result<Value> {
         ["gen"] => docs::generate(),
         ["test"] => ship::test(Path::new("."), None),
         ["ship", message] => ship::ship(message),
-        ["ship", message, folders @ ..] => ship::ship_all(message, folders.iter().map(|f| here.join(f)).collect()),
+        ["ship", message, list @ ..] => ship::ship_all(message, folders(list)?),
         ["try"] => ship::try_users(),
-        ["spread", message] => ship::spread(message),
-        ["release", message] => ship::release(message),
+        ["spread", message, with @ ..] => ship::spread(message, &folders(with)?),
+        ["release", message, with @ ..] => ship::release(message, &folders(with)?),
         ["new", name, description] => ship::new(name, description),
         ["setup"] => setup::setup(),
         ["setup", "--build"] => setup::build(),

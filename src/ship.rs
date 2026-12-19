@@ -62,11 +62,14 @@ fn shipped(files: &[String]) -> Result<Value> {
     Ok(json!({"ok": "ship", "repository": package(here)?, "commit": commit, "files": files, "ci": ci}))
 }
 
-/// Generates, checks, commits and pushes all that is here. Gives the changed files.
+/// Commits and pushes all that is here. Gives the changed files.
 fn publish(message: &str) -> Result<Vec<String>> {
-    if message.trim().is_empty() {
-        return Err("say what changed: cargo formal ship MESSAGE".into());
-    }
+    prepare()?;
+    push(message)
+}
+
+/// Generates and checks all that is here.
+fn prepare() -> Result<Value> {
     let here = Path::new(".");
     git(here, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
     let base = format!("origin/{}", rules::BASE_BRANCH);
@@ -77,6 +80,14 @@ fn publish(message: &str) -> Result<Vec<String>> {
     cargo(here, None, &["fmt"])?;
     let works = [check_here, attack::attack, || test(Path::new("."), None)];
     side_by_side(works.map(|work| move || work()).into())?;
+    Ok(json!({"ok": "checks"}))
+}
+
+fn push(message: &str) -> Result<Vec<String>> {
+    if message.trim().is_empty() {
+        return Err("say what changed: cargo formal ship MESSAGE".into());
+    }
+    let here = Path::new(".");
     git(here, &["add", "-A"])?;
     let mut files: Vec<String> = Vec::new();
     if git(here, &["diff", "--cached", "--quiet"]).is_err() {
@@ -124,23 +135,28 @@ fn ship_there(folder: &Path, message: &str) -> Result<Value> {
 }
 
 /// The whole way of a change: the repositories that use this one work with it, it is on GitHub, and they have it.
-pub fn release(message: &str) -> Result<Value> {
-    users()?.1.iter().try_for_each(|user| clean(user))?;
-    let tried = try_users()?;
-    let files = publish(message)?;
+pub fn release(message: &str, with: &[PathBuf]) -> Result<Value> {
+    are_clean(&users()?.1, with)?;
+    let mut done = side_by_side(vec![try_users as fn() -> Result<Value>, prepare])?;
+    let tried = done.swap_remove(0);
+    let files = push(message)?;
+
     // The users are tested already, so they don't wait for the CI of this one.
     let works: [Box<dyn FnOnce() -> Result<Value> + Send>; 2] =
-        [Box::new(|| shipped(&files)), Box::new(|| Ok(spread(message)?["repositories"].take()))];
+        [Box::new(|| shipped(&files)), Box::new(|| Ok(spread(message, with)?["repositories"].take()))];
     let done = side_by_side(works.into())?;
     Ok(json!({"ok": "release", "tried": tried["repositories"], "ship": done[0], "spread": done[1]}))
 }
 
-fn clean(folder: &Path) -> Result<()> {
-    if git(folder, &["status", "--short"])?.is_empty() {
-        return Ok(());
+/// Repositories with uncommitted work, unless they are among those whose work belongs to this change.
+fn are_clean(folders: &[PathBuf], with: &[PathBuf]) -> Result<()> {
+    for folder in folders.iter().filter(|folder| !with.contains(folder)) {
+        if !git(folder, &["status", "--short"])?.is_empty() {
+            let next = "if it belongs to this, add the folder after the message";
+            return Err(format!("{}: it has uncommitted work\nnext: {next}", folder.display()).into());
+        }
     }
-    Err(format!("{}: it has uncommitted work\nnext: cargo formal ship MESSAGE {}", folder.display(), folder.display())
-        .into())
+    Ok(())
 }
 
 /// Waits for what GitHub runs for the commit that is here.
@@ -223,7 +239,7 @@ pub fn try_users() -> Result<Value> {
 }
 
 /// Moves every repository that uses this one to the commit that is here, and ships it.
-pub fn spread(message: &str) -> Result<Value> {
+pub fn spread(message: &str, with: &[PathBuf]) -> Result<Value> {
     let here = Path::new(".").canonicalize()?;
     let commit = git(&here, &["rev-parse", "HEAD"])?;
     if git(&here, &["branch", "-r", "--contains", &commit])?.is_empty() {
@@ -233,13 +249,13 @@ pub fn spread(message: &str) -> Result<Value> {
     let update = |user: PathBuf| {
         let (name, commit) = (&name, &commit);
         move || {
-            clean(&user)?;
             git(&user, &["pull", "-q", "--ff-only"])?;
             cargo(&user, None, &["update", name, "--precise", commit])?;
             ship_there(&user, message)
         }
     };
     let users = users()?.1;
+    are_clean(&users, with)?;
     Ok(json!({"ok": "spread", "repositories": side_by_side(users.into_iter().map(update).collect())?}))
 }
 
