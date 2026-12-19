@@ -799,7 +799,7 @@ it_is_small = omega
     /// From a number in a specification to a test in another repository, through a trait.
     #[test]
     fn a_number_reaches_a_test_of_another_repository() {
-        let (around, map) = example("reach");
+        let (around, mut map) = example("reach");
         let names = |from: &str| -> Vec<(&str, usize)> {
             let from = map.nodes.iter().position(|node| node.name == from).unwrap();
             map.all_users(&[from]).into_iter().map(|(at, far)| (&*map.nodes[at].name, far)).collect()
@@ -820,6 +820,10 @@ it_is_small = omega
         let fee = map.nodes.iter().position(|node| node.name == "fee").unwrap();
         assert_eq!(map.line(fee), "lower/src/lib.rs:1 fee: What is kept.");
         assert_eq!(map.reach(&[fee])[0], "code that it reaches: lower 1, upper 2; next to it: Shop::Shown::show");
+        assert!(!map.reach(&[fee]).iter().any(|line| line.contains("`measure")));
+        let page = map.nodes.iter().position(|node| node.name == "a_page_shows_the_fee").unwrap();
+        map.nodes[page].text.insert_str(0, measure::MARK);
+        assert!(map.reach(&[fee]).pop().unwrap().ends_with("with before: upper a_page_shows_the_fee"));
         let rate = map.nodes.iter().position(|node| node.name == "Money.rate").unwrap();
         assert_eq!(map.line(rate), "lower/spec/antt/src/Money.antt:4 Money.rate: Of every token.");
         assert_eq!(map.around("src/lib.rs", 5), Some((4..=6, vec!["a_page_shows_the_fee"])));
