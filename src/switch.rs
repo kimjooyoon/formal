@@ -30,7 +30,7 @@ pub fn formal_mistake(number: usize) -> bool {
     *ON == Some(number)
 }
 ";
-const ROOT: &str = "src/lib.rs";
+const ROOTS: [&str; 2] = ["src/lib.rs", "src/main.rs"];
 
 /// A run of the tests: whether all passed, and else which didn't.
 type Outcome = (bool, String);
@@ -44,8 +44,9 @@ pub fn together(
     errors: &dyn Fn() -> Result<BTreeSet<(String, usize)>>,
     test: &(dyn Fn(usize) -> std::result::Result<Outcome, String> + Sync),
 ) -> Result<BTreeMap<usize, Outcome>> {
-    let mut texts = BTreeMap::from([(ROOT.to_string(), String::new())]);
-    for file in attacks.iter().map(|attack| &attack.file).chain([&ROOT.to_string()]) {
+    let Some(root) = ROOTS.into_iter().find(|root| folder.join(root).is_file()) else { return Ok(BTreeMap::new()) };
+    let mut texts = BTreeMap::new();
+    for file in attacks.iter().map(|attack| &attack.file).chain([&root.to_string()]) {
         match fs::read_to_string(folder.join(file)) {
             Ok(text) => _ = texts.insert(file.clone(), text),
             Err(_) => return Ok(BTreeMap::new()),
@@ -73,7 +74,7 @@ pub fn together(
         for (file, text) in &texts {
             let here = places.iter().filter(|((of, ..), _)| of == file);
             let (new, whose) = switched(text, here.map(|((_, start, end), numbers)| (*start..*end, numbers)), attacks);
-            put(file, (new + if file == ROOT { ASKED } else { "" }).as_bytes())?;
+            put(file, (new + if file == root { ASKED } else { "" }).as_bytes())?;
             made.insert(file.clone(), whose);
         }
         let wrong = errors()?;
@@ -239,7 +240,7 @@ const fn fixed() -> u32 {
     fn what_cant_be_switched_is_left_for_later() {
         let (around, map) = crate::map::tests::example("switch");
         let folder = around.join("upper");
-        let wrong = |at, new: &str| Attack { file: ROOT.into(), at: Some((at, new.into())), ..Attack::default() };
+        let wrong = |at, new: &str| Attack { file: ROOTS[0].into(), at: Some((at, new.into())), ..Attack::default() };
         let attacks = [wrong(4, "        wrong"), wrong(9, "    String::new()"), wrong(0, "struct Shop();")];
         let built = std::cell::RefCell::new(Vec::new());
         let put = |_: &str, text: &[u8]| {
@@ -249,12 +250,12 @@ const fn fixed() -> u32 {
         let errors = || {
             let text = built.borrow().last().cloned().unwrap_or_default();
             let wrong = text.lines().position(|line| line.trim() == "wrong");
-            Ok(wrong.into_iter().map(|at| (ROOT.to_string(), at + 1)).collect())
+            Ok(wrong.into_iter().map(|at| (ROOTS[0].to_string(), at + 1)).collect())
         };
         let test = |mistake: usize| Ok((mistake == 0, format!("{mistake}")));
         let done = together(&attacks, &map, &folder, &put, &errors, &test).unwrap();
         assert_eq!(done, BTreeMap::from([(1, (false, "2".to_string()))]));
-        let before = fs::read_to_string(folder.join(ROOT)).unwrap();
+        let before = fs::read_to_string(folder.join(ROOTS[0])).unwrap();
         assert_eq!((built.borrow().len(), built.borrow().last()), (3, Some(&before)), "twice built, and put back");
         // If the tests fail with all switched off, nothing is known.
         let test = |_: usize| Ok((false, String::new()));

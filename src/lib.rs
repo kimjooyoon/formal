@@ -29,6 +29,8 @@ use std::process::{Command, ExitCode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+/// The folder without a file, as Git names it.
+const NOTHING: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// How many mistakes `weaken` tries by itself.
 const MISTAKES: usize = 160;
 
@@ -84,6 +86,7 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "weaken [since COMMIT]",
                 "make small mistakes in the code that changed since it was pushed, or since COMMIT, and show those that no test notices",
             ),
+            ("weaken tests", "which tests only notice mistakes anywhere in the code that others notice too"),
             (
                 "weaken FILE",
                 "break copies of the code as FILE says, written like spec/attacks.txt, and see that the tests notice; - reads the input",
@@ -247,10 +250,12 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
         ["ci"] => ship::ci(),
         ["local"] => ship::local(),
         ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
-        ["weaken"] => attack::weaken(&mutants::since(Path::new("."), &published, MISTAKES)?),
-        ["weaken", "since", commit] => attack::weaken(&mutants::since(Path::new("."), commit, MISTAKES)?),
-        ["weaken", "-"] => attack::weaken(&attack::parse(&std::io::read_to_string(std::io::stdin())?)?),
-        ["weaken", file] => attack::weaken(&attack::parse(&std::fs::read_to_string(here.join(file))?)?),
+        ["weaken"] => attack::weaken(&mutants::since(Path::new("."), &published, MISTAKES)?, false),
+        // (that tree is empty in every repository)
+        ["weaken", "tests"] => attack::weaken(&mutants::since(Path::new("."), NOTHING, MISTAKES)?, true),
+        ["weaken", "since", commit] => attack::weaken(&mutants::since(Path::new("."), commit, MISTAKES)?, false),
+        ["weaken", "-"] => attack::weaken(&attack::parse(&std::io::read_to_string(std::io::stdin())?)?, false),
+        ["weaken", file] => attack::weaken(&attack::parse(&std::fs::read_to_string(here.join(file))?)?, false),
         ["new", name, description] => ship::new(name, description),
         ["setup"] => setup::setup(),
         ["setup", "--build"] => setup::build(),
