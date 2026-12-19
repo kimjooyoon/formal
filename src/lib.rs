@@ -9,6 +9,7 @@ mod check;
 mod docs;
 mod fast;
 mod hook;
+mod map;
 mod measure;
 mod mutants;
 mod near;
@@ -17,6 +18,7 @@ mod record;
 mod rules;
 mod setup;
 mod ship;
+mod switch;
 mod time;
 mod worktree;
 
@@ -35,6 +37,15 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
         "know",
         &[
             ("status", "what isn't as usual here; a session starts with it"),
+            (
+                "find WORDS",
+                "what the code, the tests, the specs and the plans of all repositories next to this one say about that",
+            ),
+            (
+                "impact [NAME]",
+                "what uses this, also through others, in all these repositories; without a name, what the unpublished changes reach, which of them no test reaches, and which promises of tests are others now",
+            ),
+            ("unused", "what no code in any of these repositories uses"),
             ("time [SESSION]", "where the time of an agent's session went, and that of these tools"),
             (
                 "tools",
@@ -82,7 +93,7 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
         &[
             (
                 "ship MESSAGE [FOLDER..]",
-                "publish all that is here, and in those repositories; test and move all that use new code of them",
+                "publish all that is here, and in those repositories; test and move all that use new code of them; says what `impact` does",
             ),
             ("ci", "wait for the CI of what was pushed, here and next to this; run it in the background and go on"),
             (
@@ -206,6 +217,10 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
         ["status"] => status(),
         ["time"] => time::time(None),
         ["time", file] => time::time(Some(&here.join(file))),
+        ["find", words @ ..] if !words.is_empty() => map::find(words),
+        ["impact"] => map::impact(None),
+        ["impact", name] => map::impact(Some(name)),
+        ["unused"] => map::unused(),
         ["tools"] => record::tools(names()),
         ["tools", "reset", name] => record::reset(name),
         ["measure"] => measure::measure("", &published),
@@ -217,7 +232,11 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
         ["gen"] => docs::generate(),
         ["test"] => ship::test(Path::new("."), &[]),
         ["ship", "--push", message] => ship::push(message),
-        ["ship", message, with @ ..] => ship::ship(message, &folders(with)?),
+        ["ship", message, with @ ..] => {
+            // (afterwards nothing is unpublished)
+            let reached = map::impact(None).unwrap_or_default();
+            Ok(format!("{}\n{reached}", ship::ship(message, &folders(with)?)?).trim_end().into())
+        }
         ["ci"] => ship::ci(),
         ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
         ["weaken"] => attack::weaken(&mutants::since(Path::new("."), &published, MISTAKES)?),

@@ -106,7 +106,7 @@ fn code(folder: &Path) -> Result<String> {
 }
 
 /// The same without the commits of other repositories: what it is when those are next to it.
-fn own_code(folder: &Path) -> Result<String> {
+pub fn own_code(folder: &Path) -> Result<String> {
     hash(folder, &|package| package.contains("\nsource = \"git+") || package.starts_with("\nname = \"tools\"\n"))
 }
 
@@ -347,7 +347,7 @@ fn attack_here() -> Result<String> {
 }
 
 /// Does all of these at once, and gives what they did, or else every error.
-fn side_by_side<W: FnOnce() -> Result<String> + Send>(works: Vec<W>) -> Result<Vec<String>> {
+pub fn side_by_side<W: FnOnce() -> Result<String> + Send>(works: Vec<W>) -> Result<Vec<String>> {
     together(thread::scope(|scope| {
         let running: Vec<_> = works.into_iter().map(|work| scope.spawn(|| work().map_err(|e| e.to_string()))).collect();
         running.into_iter().map(|work| work.join().expect("no panic")).collect()
@@ -467,7 +467,7 @@ pub fn new(name: &str, description: &str) -> Result<String> {
     let project = fs::read_to_string("spec/antt/antt-project.json")?.replace(&package(Path::new("."))?, name);
     let lib = format!(
         "-- {description}.\n\n--@doc README.md 10\n-- # {name}\n--\n-- {description}\n\n--@doc AGENTS.md 10\n\
-         -- `cargo formal help` lists the tools for work on this repository. Files that say \"Generated\" \
+         -- `cargo formal find WORDS` finds code, tests, specs and plans, `impact NAME` what uses it, `help` all tools. Files that say \"Generated\" \
          come from the sources they name. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.\n\n\
          --@doc CLAUDE.md 10\n-- @AGENTS.md\n"
     );

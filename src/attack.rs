@@ -13,16 +13,19 @@
 //! The first place that has the text after `-` gets the text after `+`. Without
 //! `-`, the text goes to the end of the file.
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use std::{fs, iter, thread};
 
-use crate::{Result, near, output};
+use crate::map::Map;
+use crate::{Result, near, output, switch};
 
 const ATTACKS: &str = "spec/attacks.txt";
 
@@ -133,24 +136,38 @@ pub fn weaken(attacks: &[Attack]) -> Result<String> {
             put(file, &fs::read(file)?)?;
         }
     }
-    let (near, said_at) = (near::all()?, copy.join("target/said"));
+    let near = near::all()?;
     fs::create_dir_all(copy.join("target"))?;
-    let test = |most: Duration| -> Result<(bool, String)> {
+    // (without a mistake it takes as long as it takes, and then no other may take much longer)
+    let limit = OnceLock::new();
+    let test = |mistake: usize| -> Result<(bool, String)> {
+        let most = if mistake == 0 { Duration::MAX } else { *limit.get().unwrap_or(&Duration::MAX) };
+        let said_at = copy.join(format!("target/said-{mistake}"));
         let (said, start) = (fs::File::create(&said_at)?, Instant::now());
         let mut command = Command::new("cargo");
         // (Cargo forgets settings before its command if there are others after it)
         command.args(["test", "--config", "profile.dev.debug=false"]);
         near.iter().for_each(|near| _ = command.args(["--config", near]));
+        // (nothing that one mistake leaves behind may hide another)
+        let cache = std::path::absolute(copy.join(format!("target/cache-{mistake}")))?;
+        _ = fs::remove_dir_all(&cache);
+        command.env(switch::SWITCH, mistake.to_string()).env("LINES_CACHE", &cache);
         command.current_dir(&copy).process_group(0);
         let mut running = command.stdout(said.try_clone()?).stderr(said).spawn()?;
         let status = loop {
             if let Some(status) = running.try_wait()? {
                 break status;
             }
-            if start.elapsed() > most {
+            // (one test that notices is enough)
+            let said = if most < Duration::MAX { fs::read_to_string(&said_at)? } else { String::new() };
+            let is_noticed = said.contains(" ... FAILED\n");
+            if is_noticed || start.elapsed() > most {
                 // (with the tests that it started)
                 Command::new("kill").args(["-KILL", "--", &format!("-{}", running.id())]).status()?;
-                running.wait()?;
+                let status = running.wait()?;
+                if is_noticed {
+                    break status;
+                }
                 return Ok((false, format!("no end after {} s", most.as_secs())));
             }
             thread::sleep(Duration::from_millis(20));
@@ -159,21 +176,41 @@ pub fn weaken(attacks: &[Attack]) -> Result<String> {
         let failed = said.lines().filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... FAILED"));
         let failed: Vec<&str> = failed.collect();
         let why = said.lines().find(|line| line.starts_with("error")).unwrap_or_default();
+        if mistake == 0 {
+            // (it may have compiled everything, so this is long enough)
+            _ = limit.set(start.elapsed() * 3 + Duration::from_secs(20));
+        }
         Ok((status.success(), if failed.is_empty() { why.into() } else { failed.join(", ") }))
     };
-    let start = Instant::now();
-    if let (false, why) = test(Duration::MAX)? {
+    let (mut lines, mut missed, mut skipped) = (Vec::new(), 0, 0);
+    // All that can be are compiled once, with a switch for each. (The first is 1.)
+    let map = Map::load().ok();
+    let build = || switch::errors(&copy, &near);
+    let mut results = match &map {
+        Some(map) => switch::together(attacks, map, Path::new("."), &put, &build, &|mistake| {
+            test(mistake).map_err(|e| e.to_string())
+        })?,
+        None => BTreeMap::new(),
+    };
+    let alone: Vec<_> = attacks.iter().enumerate().filter(|(at, _)| !results.contains_key(at)).collect();
+    if let (false, why) = if alone.is_empty() { (true, String::new()) } else { test(0)? } {
         return Err(format!("the tests fail as the code is: {why}").into());
     }
-    // (the first run may have compiled everything, so this is long enough)
-    let most = start.elapsed() * 3 + Duration::from_secs(20);
-    let (mut lines, mut missed, mut skipped) = (Vec::new(), 0, 0);
-    for attack in attacks {
+    for (at, attack) in alone {
         let text = fs::read_to_string(&attack.file).map_err(|e| format!("{}: {e}", attack.file))?;
         put(&attack.file, attack.apply(&text)?.as_bytes())?;
-        let result = test(most);
+        let result = test(at + 1);
         put(&attack.file, text.as_bytes())?;
-        match judged(attack, &result?) {
+        results.insert(at, result?);
+    }
+    for (attack, result) in attacks.iter().zip(results.into_values()) {
+        // (the map shows what a change reaches, and here is what it did reach)
+        let around = map.as_ref().zip(attack.at.as_ref()).and_then(|(map, (at, _))| map.around(&attack.file, at + 1));
+        let is_unknown = |name: &&str| around.as_ref().is_some_and(|(_, known)| !known.contains(name));
+        let unknown =
+            result.1.split(", ").filter(|name| name.contains("::") && !name.contains([' ', '`'])).filter(is_unknown);
+        lines.extend(unknown.map(|name| format!("the map doesn't know that {} reaches {name}", attack.name)));
+        match judged(attack, &result) {
             None => skipped += 1,
             Some((is_missed, line)) => {
                 missed += usize::from(is_missed);

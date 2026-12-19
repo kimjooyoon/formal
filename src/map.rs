@@ -1,0 +1,830 @@
+//! What uses what, over all repositories next to this one: functions, types, tests, specifications, records of plans
+//! and documents. rust-analyzer gives the names, also those from one repository in another. Nothing is written by hand.
+//!
+//! What is reached by a change isn't therefore wrong (arXiv 2609.25130). So `impact` tells what is near, and apart from
+//! that the tests that were changed or taken out: as all tests pass, no other promise of a test can have ended.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::{Result, builds, docs, files, mutants, output, rules, ship};
+
+/// What something is.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Code,
+    Test,
+    Spec,
+    Text,
+}
+
+struct Node {
+    repo: String,
+    file: String,
+    lines: RangeInclusive<usize>,
+    name: String,
+    /// What is said of it, and then all of it.
+    about: String,
+    text: String,
+    kind: Kind,
+}
+
+impl Node {
+    fn is_function(&self) -> bool {
+        self.kind == Kind::Code && self.text.lines().any(|line| function(line).is_some())
+    }
+}
+
+/// The nodes, and for each those that use it.
+#[derive(Default)]
+pub struct Map {
+    nodes: Vec<Node>,
+    users: Vec<BTreeSet<usize>>,
+    folders: BTreeMap<String, PathBuf>,
+    /// The repository that this runs in.
+    here: String,
+}
+
+/// How many results are shown.
+const SHOWN: usize = 8;
+
+/// Finds what these words are about.
+pub fn find(words: &[&str]) -> Result<String> {
+    let map = Map::load()?;
+    // (documents and plans speak of everything, so they get only some of the places)
+    let mut texts = 0;
+    let found = map.search(&words.join(" ")).into_iter().filter(|at| {
+        texts += usize::from(map.nodes[*at].kind == Kind::Text);
+        map.nodes[*at].kind != Kind::Text || texts <= SHOWN / 4
+    });
+    let found: Vec<String> = found.take(SHOWN).map(|at| map.line(at)).collect();
+    if found.is_empty() { Err("nothing is about that".into()) } else { Ok(found.join("\n")) }
+}
+
+/// What uses this, or what changed since it was published.
+pub fn impact(name: Option<&str>) -> Result<String> {
+    let map = Map::load()?;
+    let Some(name) = name else { return map.changes(&format!("origin/{}", rules::BASE_BRANCH)) };
+    let is_it = |node: &Node| node.name == name || node.name.ends_with(&format!("::{name}"));
+    let from: Vec<usize> = (0..map.nodes.len()).filter(|at| is_it(&map.nodes[*at])).collect();
+    if from.is_empty() {
+        return Err(format!("no {name}\nnext: cargo formal find WORDS").into());
+    }
+    let mut lines: Vec<String> = from.iter().map(|at| map.line(*at)).collect();
+    lines.extend(map.reach(&from));
+    Ok(lines.join("\n"))
+}
+
+/// What nobody uses in any repository, and what only tests use. The compiler can't see that of what is public.
+pub fn unused() -> Result<String> {
+    Ok(Map::load()?.without_users().join("\n"))
+}
+
+impl Map {
+    fn without_users(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (at, node) in self.nodes.iter().enumerate().filter(|(_, node)| node.kind == Kind::Code) {
+            let users = self.users[at].iter().filter(|user| **user != at).map(|user| self.nodes[*user].kind);
+            let kinds: BTreeSet<Kind> = users.collect();
+            let is_start = ["main", "is_empty"].iter().any(|name| node.name.ends_with(name)) || node.file == "build.rs";
+            if !is_start && !kinds.contains(&Kind::Code) {
+                let by = if kinds.contains(&Kind::Test) { "only tests use" } else { "nobody uses" };
+                lines.push(format!("{by} {}", self.line(at)));
+            }
+        }
+        lines
+    }
+
+    pub fn load() -> Result<Self> {
+        let here = Path::new(".").canonicalize()?;
+        let mut folders: BTreeSet<PathBuf> =
+            builds::known()?.into_iter().filter(|folder| folder.parent() == here.parent()).collect();
+        folders.retain(|folder| folder.join(".git").is_dir());
+        folders.insert(here.clone());
+        let folders: Vec<PathBuf> = folders.into_iter().collect();
+        ship::side_by_side(folders.iter().map(|folder| || index(folder)).collect())?;
+        Self::read(&here, &folders)
+    }
+
+    /// Puts together what the indexes and the specifications of these repositories say.
+    fn read(here: &Path, folders: &[PathBuf]) -> Result<Self> {
+        let mut map = Self { here: called(here), ..Self::default() };
+        let (mut ids, mut uses) = (HashMap::new(), Vec::new());
+        for folder in folders {
+            let repo = called(folder);
+            map.folders.insert(repo.clone(), folder.clone());
+            map.code(&repo, folder, &mut ids, &mut uses)?;
+        }
+        for folder in folders {
+            let repo = called(folder);
+            map.specs(&repo, folder, &mut ids, &mut uses)?;
+        }
+        map.users = vec![BTreeSet::new(); map.nodes.len()];
+        for (user, used) in uses {
+            if let Some(used) = ids.get(&used) {
+                map.users[*used].insert(user);
+            }
+        }
+        map.through_traits(&ids);
+        Ok(map)
+    }
+
+    fn add(&mut self, node: Node) -> usize {
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+
+    /// The definitions in the Rust files of a repository, and what each uses.
+    fn code(&mut self, repo: &str, folder: &Path, ids: &mut Ids, uses: &mut Uses) -> Result<()> {
+        let index = fs::read(folder.join(INDEX))?;
+        for document in fields(&index).filter(|(field, _)| *field == 2).map(|(_, document)| document) {
+            let of = |wanted: u64| fields(document).filter(move |(field, _)| *field == wanted).map(|(_, bytes)| bytes);
+            let file = String::from_utf8_lossy(of(1).next().unwrap_or_default()).into_owned();
+            let path = folder.join(&file);
+            if file.starts_with("tools/") || !path.is_file() {
+                continue;
+            }
+            let text = fs::read_to_string(path)?;
+            let lines: Vec<&str> = text.lines().collect();
+            let mut all: Vec<Occurrence> = of(2).filter_map(Occurrence::read).collect();
+            // (every file there is a program of its own, whose names could be those of the library)
+            if file.starts_with("tests/") {
+                let own: HashSet<String> =
+                    all.iter().filter(|found| found.is_definition).map(|found| found.symbol.clone()).collect();
+                all.iter_mut().filter(|found| own.contains(&found.symbol)).for_each(|found| {
+                    found.symbol = found.symbol.replacen(" 0.1.0 ", &format!(" {file} "), 1);
+                });
+            }
+            let mut places: Vec<(RangeInclusive<usize>, usize)> = Vec::new();
+            for found in all.iter().filter(|found| found.is_definition && !found.symbol.ends_with('/')) {
+                let Some(inside) = found.inside.clone() else { continue };
+                let above = lines[..inside.start() - 1].iter().rev().map(|line| line.trim());
+                let above: Vec<&str> =
+                    above.take_while(|line| line.starts_with("//") || line.starts_with("#[")).collect();
+                let whole = inside.start() - above.len()..=*inside.end();
+                let text = lines[whole.start() - 1..*whole.end().min(&lines.len())].join("\n");
+                let start =
+                    text.lines().map(str::trim).take_while(|line| line.starts_with("//") || line.starts_with("#["));
+                let about = start.clone().filter_map(|line| line.strip_prefix("///")).map(str::trim);
+                let name = shown(&found.symbol);
+                // (also what helps tests)
+                let is_test = start.clone().any(|line| line == "#[test]")
+                    || name.contains("tests::")
+                    || file.starts_with("tests/");
+                let at = self.add(Node {
+                    repo: repo.into(),
+                    file: file.clone(),
+                    lines: whole.clone(),
+                    name,
+                    about: about.collect::<Vec<_>>().join(" "),
+                    text,
+                    kind: if is_test { Kind::Test } else { Kind::Code },
+                });
+                ids.entry(found.symbol.clone()).or_insert(at);
+                places.push((whole, at));
+            }
+            for found in all.iter().filter(|found| !found.is_definition) {
+                let around = places.iter().filter(|(lines, _)| lines.contains(&found.line));
+                if let Some((_, user)) = around.min_by_key(|(lines, _)| lines.end() - lines.start()) {
+                    uses.push((*user, found.symbol.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The definitions of the specifications, the records of a plan and the documents that they make.
+    fn specs(&mut self, repo: &str, folder: &Path, ids: &mut Ids, uses: &mut Uses) -> Result<()> {
+        let root = folder.join(docs::SPECS);
+        if !root.is_dir() {
+            return Ok(());
+        }
+        let (from, mut texts) = (self.nodes.len(), Vec::new());
+        for path in files(&root, "antt")? {
+            let module = path.rsplit('/').next().unwrap_or(&path).trim_end_matches(".antt").to_string();
+            let file = format!("{}/{module}.antt", docs::SPECS);
+            let text = fs::read_to_string(&path)?;
+            let mut document = None;
+            let mut start = 1;
+            // (a definition ends at an empty line, as does a block of a document)
+            for part in text.split("\n\n") {
+                let lines: Vec<&str> = part.lines().collect();
+                let first = lines.iter().position(|line| !line.starts_with("--"));
+                let mut add = |name: String, lines: RangeInclusive<usize>, text: &str, kind| {
+                    texts.push((module.clone(), text.to_string()));
+                    let about = text.lines().map_while(|line| line.strip_prefix("--")).map(str::trim);
+                    let about = about.collect::<Vec<_>>().join(" ");
+                    self.add(Node {
+                        repo: repo.into(),
+                        file: file.clone(),
+                        lines,
+                        name,
+                        about,
+                        text: text.into(),
+                        kind,
+                    })
+                };
+                if let Some(header) = part.lines().find_map(|line| line.strip_prefix("--@doc ")) {
+                    document = header.split(' ').next().map(str::to_string);
+                }
+                let end = start + lines.len().max(1) - 1;
+                if let Some(name) = first.and_then(|at| defined(lines[at])) {
+                    let at = add(format!("{module}.{name}"), start..=end, part, Kind::Spec);
+                    ids.insert(format!("{repo} {module}.{name}"), at);
+                    // (the constants of the program come from here)
+                    let constant = format!("{} 0.1.0 rules/{}.", repo, name.to_uppercase());
+                    if let Some(constant) = ids.get(&constant) {
+                        uses.push((*constant, format!("{repo} {module}.{name}")));
+                    }
+                } else if let (None, Some(document)) = (first, &document) {
+                    if document.ends_with(".md") {
+                        add(document.clone(), start..=end, part, Kind::Text);
+                    } else {
+                        for (at, line) in lines.iter().enumerate() {
+                            let record = line.trim_start_matches("--").trim();
+                            if let Some((name, _)) = record.split_once(" by ").filter(|_| !record.starts_with('#')) {
+                                add(name.into(), start + at..=start + at, line, Kind::Text);
+                            }
+                        }
+                    }
+                }
+                start += part.matches('\n').count() + 2;
+            }
+        }
+        for (at, (module, text)) in texts.into_iter().enumerate() {
+            for word in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.') {
+                let word = word.trim_matches('.');
+                let name = if word.contains('.') { word.to_string() } else { format!("{module}.{word}") };
+                // (in a text, a word alone is only a word)
+                if word.contains('.') || self.nodes[from + at].kind == Kind::Spec {
+                    uses.push((from + at, format!("{repo} {name}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Who calls a method of a trait may call every version of it. If the trait isn't ours, who uses the type may.
+    fn through_traits(&mut self, ids: &Ids) {
+        let mut more = Vec::new();
+        for (symbol, at) in ids {
+            let Some((before, rest)) = symbol.split_once("impl#[") else { continue };
+            let Some((of, rest)) = rest.split_once("][") else { continue };
+            let Some((name, method)) = rest.rsplit_once(']') else { continue };
+            let plain = |name: &str| name.trim_matches('`').split('<').next().unwrap_or_default().to_string();
+            let ends = format!("{}#{method}", plain(name));
+            let ours: Vec<usize> = ids
+                .iter()
+                .filter(|(other, _)| other.rsplit(['/', ' ']).next() == Some(&*ends))
+                .map(|(_, at)| *at)
+                .collect();
+            let kind = ids.get(&format!("{before}{}#", plain(of)));
+            let callers = if ours.is_empty() { kind.into_iter().copied().collect() } else { ours };
+            more.extend(callers.into_iter().map(|caller| (*at, caller)));
+        }
+        for (method, caller) in more {
+            self.users[method].insert(caller);
+        }
+    }
+
+    fn line(&self, at: usize) -> String {
+        let node = &self.nodes[at];
+        // (a record begins with its name)
+        let about = if node.about.is_empty() { &node.text } else { &node.about };
+        let about = about.lines().find(|line| !line.starts_with("#[")).unwrap_or_default().trim();
+        let about = about.split_inclusive(". ").next().unwrap_or_default();
+        let about: String = about.chars().take(110).collect();
+        let about = about.trim().trim_start_matches("--@doc ").trim_start_matches("-- ");
+        let (name, about) = (&node.name, about.strip_prefix(&*node.name).unwrap_or(about).trim());
+        format!("{}/{}:{} {name}: {about}", node.repo, node.file, node.lines.start())
+    }
+
+    /// Everything that uses these, also through others, the nearest first, each with how far it is.
+    fn all_users(&self, from: &[usize]) -> Vec<(usize, usize)> {
+        let mut seen: HashSet<usize> = from.iter().copied().collect();
+        let mut next: VecDeque<(usize, usize)> = from.iter().map(|at| (*at, 0)).collect();
+        let mut found = Vec::new();
+        while let Some((at, far)) = next.pop_front() {
+            for user in self.users[at].iter().filter(|user| seen.insert(**user)) {
+                found.push((*user, far + 1));
+                next.push_back((*user, far + 1));
+            }
+        }
+        found
+    }
+
+    /// The smallest thing in this repository that has this line, and the tests that use it.
+    pub fn around(&self, file: &str, line: usize) -> Option<(RangeInclusive<usize>, Vec<&str>)> {
+        let around = self.nodes.iter().enumerate();
+        let around =
+            around.filter(|(_, node)| node.repo == self.here && node.file == file && node.lines.contains(&line));
+        let (from, node) = around.min_by_key(|(_, node)| node.lines.end() - node.lines.start())?;
+        let users = self.all_users(&[from]).into_iter().map(|(at, _)| &self.nodes[at]);
+        let tests = users.filter(|node| node.repo == self.here && node.kind == Kind::Test).map(|node| &*node.name);
+        Some((node.lines.clone(), tests.collect()))
+    }
+
+    fn reach(&self, from: &[usize]) -> Vec<String> {
+        let users = self.all_users(from);
+        let mut lines = Vec::new();
+        for (kind, what) in
+            [(Kind::Code, "code"), (Kind::Spec, "proofs"), (Kind::Text, "documents"), (Kind::Test, "tests")]
+        {
+            let of: Vec<_> = users.iter().filter(|(at, _)| self.nodes[*at].kind == kind).collect();
+            let near: Vec<&str> =
+                of.iter().filter(|(_, far)| *far == 1).map(|(at, _)| &*self.nodes[*at].name).collect();
+            if of.is_empty() {
+                continue;
+            }
+            let mut repos = BTreeMap::new();
+            of.iter().for_each(|(at, _)| *repos.entry(&*self.nodes[*at].repo).or_insert(0) += 1);
+            let repos: Vec<String> = repos.into_iter().map(|(repo, count)| format!("{repo} {count}")).collect();
+            lines.push(format!("{what} that it reaches: {}; next to it: {}", repos.join(", "), few(&near)));
+        }
+        lines
+    }
+
+    /// What changed in all repositories since it was published, and what that reaches.
+    fn changes(&self, published: &str) -> Result<String> {
+        let (mut changed, mut gone) = (Vec::new(), Vec::new());
+        for (repo, folder) in &self.folders {
+            for (file, hunks) in mutants::changed(folder, published, &["src", "tests", docs::SPECS])? {
+                let touches = |lines: &RangeInclusive<usize>| {
+                    hunks.iter().any(|(from, count)| match count {
+                        // (something was taken out after this line)
+                        0 => lines.contains(from) && from < lines.end(),
+                        _ => from <= lines.end() && from + count > *lines.start(),
+                    })
+                };
+                let here = (0..self.nodes.len()).filter(|at| {
+                    let node = &self.nodes[*at];
+                    node.repo == *repo && node.file == file && touches(&node.lines)
+                });
+                changed.extend(here);
+            }
+            let diff = ship::git(folder, &["diff", "-U0", "--no-ext-diff", published, "--", "src", "tests"])?;
+            let names = |sign: &str| -> BTreeSet<String> {
+                diff.lines().filter_map(|line| line.strip_prefix(sign).and_then(function)).map(str::to_string).collect()
+            };
+            gone.extend(names("-").difference(&names("+")).cloned());
+        }
+        // (a type isn't changed by what is in it)
+        let holds = |at: &usize| {
+            let node = &self.nodes[*at];
+            let is_in = |other: &&usize| {
+                let other = &self.nodes[**other];
+                other.repo == node.repo
+                    && other.file == node.file
+                    && other.lines != node.lines
+                    && node.lines.contains(other.lines.start())
+                    && node.lines.contains(other.lines.end())
+            };
+            changed.iter().any(|other| is_in(&other))
+        };
+        let changed: Vec<usize> = changed.iter().copied().filter(|at| !holds(at)).collect();
+        let (tests, code): (Vec<usize>, Vec<usize>) =
+            changed.iter().partition(|at| self.nodes[**at].kind == Kind::Test);
+        if code.is_empty() && tests.is_empty() && gone.is_empty() {
+            return Ok(String::new());
+        }
+        let tests: Vec<usize> = tests.into_iter().filter(|at| self.nodes[*at].text.contains("#[test]")).collect();
+        let names = |list: &[usize]| few(&list.iter().map(|at| &*self.nodes[*at].name).collect::<Vec<_>>());
+        let mut lines = vec![format!("changed: {}", names(&code))];
+        lines.extend(self.reach(&code));
+        let is_tested =
+            |at: &usize| self.all_users(&[*at]).iter().any(|(user, _)| self.nodes[*user].kind == Kind::Test);
+        let free: Vec<usize> =
+            code.iter().copied().filter(|at| self.nodes[*at].is_function() && !is_tested(at)).collect();
+        for (what, list) in [
+            ("no test reaches", names(&free)),
+            ("promises that are new or others now", names(&tests)),
+            ("taken out", few(&gone.iter().map(String::as_str).collect::<Vec<_>>())),
+        ] {
+            if !list.is_empty() {
+                lines.push(format!("{what}: {list}"));
+            }
+        }
+        Ok(lines.join("\n"))
+    }
+
+    /// The nodes that are about these words, the best first: rare words count more, and more in a name than in what is
+    /// said of it, and there more than elsewhere. What is next to something good is better for it (arXiv 2606.18855).
+    fn search(&self, words: &str) -> Vec<usize> {
+        let wanted: BTreeSet<String> = split(words).collect();
+        let texts: Vec<[Vec<String>; 3]> = self
+            .nodes
+            .iter()
+            .map(|node| [&node.name, &node.about, &node.text].map(|text| split(text).collect()))
+            .collect();
+        let mut scores = vec![0.0; self.nodes.len()];
+        for word in &wanted {
+            let has: Vec<f64> = texts
+                .iter()
+                .map(|text| {
+                    let counts = [0, 1, 2].map(|at| text[at].iter().filter(|other| *other == word).count() as f64);
+                    let count = 6.0 * counts[0] + 3.0 * counts[1] + counts[2];
+                    count / (count + 1.0 + text[2].len() as f64 / 60.0)
+                })
+                .collect();
+            let rare = (self.nodes.len() as f64 / (1.0 + has.iter().filter(|has| **has > 0.0).count() as f64)).ln();
+            scores.iter_mut().zip(has).for_each(|(score, has)| *score += has * rare.max(0.1));
+        }
+        let mut whole = scores.clone();
+        for (used, users) in self.users.iter().enumerate() {
+            for user in users {
+                whole[used] = f64::max(whole[used], scores[used] + 0.2 * scores[*user]);
+                whole[*user] = f64::max(whole[*user], scores[*user] + 0.2 * scores[used]);
+            }
+        }
+        let mut found: Vec<usize> = (0..whole.len()).filter(|at| scores[*at] > 0.0).collect();
+        found.sort_by(|a, b| whole[*b].total_cmp(&whole[*a]));
+        found
+    }
+}
+
+/// The name of a repository.
+fn called(folder: &Path) -> String {
+    folder.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// The number of each symbol, and who uses which.
+type Ids = HashMap<String, usize>;
+type Uses = Vec<(usize, String)>;
+
+/// Some names, and how many more there are.
+fn few(names: &[&str]) -> String {
+    let more = names.len().saturating_sub(SHOWN);
+    let list = names.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
+    if more > 0 { format!("{list} and {more} more") } else { list }
+}
+
+/// The name that a line of a specification defines.
+fn defined(line: &str) -> Option<&str> {
+    let line = line.strip_prefix("abbrev ").unwrap_or(line);
+    let line = line.strip_prefix("pub ").unwrap_or(line);
+    let line = ["record ", "data "].iter().find_map(|word| line.strip_prefix(word)).unwrap_or(line);
+    let (name, _) = line.split_once(" : ")?;
+    Some(name.split(' ').next().unwrap_or(name)).filter(|name| !name.is_empty())
+}
+
+/// The name of the function that starts on this line.
+fn function(line: &str) -> Option<&str> {
+    let (before, rest) = line.split_once("fn ")?;
+    let is_start = before.trim().split(' ').all(|word| ["", "pub", "const", "unsafe", "pub(crate)"].contains(&word));
+    rest.split(['(', '<']).next().filter(|_| is_start)
+}
+
+/// The words of a text, in small letters and without endings, also those in a name like `JudgeWindow` or `pay_judge`.
+fn split(text: &str) -> impl Iterator<Item = String> + '_ {
+    let words = text.split(|c: char| !c.is_alphanumeric()).flat_map(|word| {
+        let is_start =
+            |at: usize| word[at..].starts_with(char::is_uppercase) && word[..at].ends_with(char::is_lowercase);
+        let mut cuts: Vec<usize> = word.char_indices().map(|(at, _)| at).filter(|at| is_start(*at)).collect();
+        cuts.insert(0, 0);
+        cuts.push(word.len());
+        cuts.windows(2).map(|cut| &word[cut[0]..cut[1]]).collect::<Vec<_>>()
+    });
+    words.filter(|word| word.len() > 1 && !["the", "of", "is", "it", "to", "in", "and", "an"].contains(word)).map(
+        |word| {
+            let word = word.to_lowercase();
+            let end = ["ing", "es", "ed", "s", "e"].iter().find_map(|end| word.strip_suffix(end));
+            end.filter(|short| short.len() > 2).map(str::to_string).unwrap_or(word)
+        },
+    )
+}
+
+/// `ledger/impl#[Ledger]purse().` is `ledger::Ledger::purse`.
+fn shown(symbol: &str) -> String {
+    let name = symbol.splitn(3, ' ').nth(2).unwrap_or(symbol).replace("impl#", "").replace("().", "");
+    let parts = name.split(['/', '#', '[', ']', '`']).filter(|part| !part.is_empty());
+    parts.collect::<Vec<_>>().join("::").trim_end_matches('.').to_string()
+}
+
+/// Where rust-analyzer writes what it knows, and of which code that is. `clean` deletes it with the build.
+const INDEX: &str = "target/map.scip";
+const INDEXED: &str = "target/map.state";
+
+/// Makes the index anew if the code changed.
+fn index(folder: &Path) -> Result<String> {
+    let state = ship::own_code(folder)?;
+    let indexed = folder.join(INDEXED);
+    if fs::read_to_string(&indexed).is_ok_and(|old| old == state) && folder.join(INDEX).is_file() {
+        return Ok(String::new());
+    }
+    fs::create_dir_all(folder.join("target"))?;
+    let run = output(Command::new("rust-analyzer").current_dir(folder).args(["scip", ".", "--output", INDEX]));
+    run.map_err(|error| format!("{error}\nnext: rustup component add rust-analyzer"))?;
+    fs::write(indexed, state)?;
+    Ok(String::new())
+}
+
+/// A place in a file where a symbol stands.
+struct Occurrence {
+    symbol: String,
+    line: usize,
+    is_definition: bool,
+    /// For a definition, all its lines.
+    inside: Option<RangeInclusive<usize>>,
+}
+
+impl Occurrence {
+    /// Reads one of the index, but for names that mean something only in their function.
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let of = |wanted: u64| fields(bytes).find(|(field, _)| *field == wanted).map(|(_, bytes)| bytes);
+        let symbol = String::from_utf8_lossy(of(2)?).into_owned();
+        // (a place is the first line, the column, the last line if it is another, and the column)
+        let place = |bytes: &[u8]| {
+            let (mut numbers, mut rest) = (Vec::new(), bytes);
+            while let Some(number) = number(&mut rest) {
+                numbers.push(number as usize + 1);
+            }
+            let last = if numbers.len() == 4 { numbers[2] } else { *numbers.first()? };
+            Some(numbers[0]..=last)
+        };
+        let roles = of(3).and_then(|mut bytes| number(&mut bytes)).unwrap_or(0);
+        Some(Self {
+            symbol: symbol.strip_prefix("rust-analyzer cargo ")?.to_string(),
+            line: *place(of(1)?)?.start(),
+            is_definition: roles & 1 == 1,
+            inside: of(7).and_then(place),
+        })
+    }
+}
+
+/// The fields of a message of Protocol Buffers: their numbers and bytes.
+fn fields(mut bytes: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
+    std::iter::from_fn(move || {
+        let key = number(&mut bytes)?;
+        let start = bytes;
+        let size = match key & 7 {
+            0 => {
+                number(&mut bytes)?;
+                start.len() - bytes.len()
+            }
+            2 => {
+                let size = number(&mut bytes)? as usize;
+                let (field, rest) = bytes.split_at_checked(size)?;
+                bytes = rest;
+                return Some((key >> 3, field));
+            }
+            _ => return None,
+        };
+        Some((key >> 3, &start[..size]))
+    })
+}
+
+/// Takes a number from the front, seven bits in a byte.
+fn number(bytes: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for at in 0..10 {
+        let byte = *bytes.get(at)?;
+        value |= u64::from(byte & 127) << (7 * at);
+        if byte < 128 {
+            *bytes = &bytes[at + 1..];
+            return Some(value);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    fn node(name: &str, about: &str, kind: Kind) -> Node {
+        let (name, about) = (name.to_string(), about.to_string());
+        Node { repo: "here".into(), file: "src/lib.rs".into(), lines: 1..=1, text: about.clone(), name, about, kind }
+    }
+
+    /// `fee` is used by `pay`, that by `sell` and by a test.
+    fn small() -> Map {
+        let nodes = vec![
+            node("ledger::fee", "What is kept of a payment.", Kind::Code),
+            node("ledger::pay", "Gives tokens to somebody.", Kind::Code),
+            node("market::sell", "A product for tokens.", Kind::Code),
+            node("tests::selling", "", Kind::Test),
+            node("ledger::alone", "", Kind::Code),
+        ];
+        let users = [&[1][..], &[2, 3], &[], &[], &[]].map(|users| users.iter().copied().collect());
+        Map { nodes, users: users.into(), ..Map::default() }
+    }
+
+    #[test]
+    fn a_change_reaches_also_what_uses_it_through_others() {
+        assert_eq!(small().all_users(&[0]), [(1, 1), (2, 2), (3, 2)]);
+        assert!(small().all_users(&[4]).is_empty());
+    }
+
+    #[test]
+    fn names_count_more_than_what_is_said() {
+        assert_eq!(small().search("who pays")[0], 1);
+        assert_eq!(small().search("payments kept")[0], 0);
+        assert!(small().search("weather").is_empty());
+    }
+
+    #[test]
+    fn names_are_read_as_people_write_them() {
+        assert_eq!(shown("deals 0.1.0 ledger/impl#[Ledger]purse()."), "ledger::Ledger::purse");
+        assert_eq!(shown("deals 0.1.0 ledger/impl#[Ledger][Document]add()."), "ledger::Ledger::Document::add");
+        assert_eq!(split("JudgeWindow pays_the judges").collect::<Vec<_>>(), ["judg", "window", "pay", "judg"]);
+        assert_eq!(defined("abbrev pub window : ℕ"), Some("window"));
+        assert_eq!(function("    pub fn fee<T>(amount: u64) {"), Some("fee"));
+        assert_eq!(function("// a fn that"), None);
+    }
+
+    /// Field 1 is 300, field 2 the text `ab`, and then the bytes end too early.
+    #[test]
+    fn an_index_that_is_cut_off_is_read_as_far_as_it_goes() {
+        let bytes = [8, 172, 2, 18, 2, b'a', b'b', 18, 9, 1];
+        let found: Vec<(u64, &[u8])> = fields(&bytes).collect();
+        assert_eq!(found, [(1, &[172, 2][..]), (2, b"ab")]);
+        assert_eq!(number(&mut &[172u8, 2][..]), Some(300));
+        assert_eq!(number(&mut &[255u8; 12][..]), None);
+    }
+
+    const LOWER: &str = "/// What is kept.
+pub fn fee(n: u64) -> u64 {
+    n * RATE
+}
+
+pub trait Shown {
+    fn show(&self) -> String;
+}
+
+pub fn old() {
+}
+";
+    const UPPER: &str = "pub struct Shop;
+
+impl Shown for Shop {
+    fn show(&self) -> String {
+        fee(1).to_string()
+    }
+}
+
+pub fn page(what: &dyn Shown) -> String {
+    what.show()
+}
+
+#[test]
+fn a_page_shows_the_fee() {
+    page(&Shop);
+}
+";
+    const SPEC: &str = "mod Money
+--@rust src/rules.rs
+
+-- Of every token.
+abbrev pub rate : ℕ
+rate = 5
+
+pub it_is_small : rate ≤ 9
+it_is_small = omega
+
+--@doc README.md 10
+-- Keeps {{value Money.rate}}.
+
+--@doc plan.needs 10
+-- # A plan.
+-- problem high by ann \"Money.rate is high\"
+";
+
+    /// A field of an index.
+    fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
+        [&[number << 3 | 2, bytes.len() as u8 & 127 | 128, (bytes.len() >> 7) as u8], bytes].concat()
+    }
+
+    /// What rust-analyzer says of a file in which these symbols stand on the lines that have these texts. A definition
+    /// goes to the first brace that closes as far left.
+    fn indexed(file: &str, text: &str, all: &[(&str, &str, bool)]) -> Vec<u8> {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut document = field(1, file.as_bytes());
+        for (symbol, on, is_definition) in all {
+            let at = lines.iter().position(|line| line.contains(on)).unwrap();
+            let mut occurrence =
+                [field(1, &[at as u8, 0, 1]), field(2, format!("rust-analyzer cargo {symbol}").as_bytes())].concat();
+            if *is_definition {
+                let end = " ".repeat(lines[at].len() - lines[at].trim_start().len()) + "}";
+                let last = if lines[at].ends_with('{') { (at..).find(|at| lines[*at] == end).unwrap() } else { at };
+                occurrence.extend([24, 1]);
+                occurrence.extend(field(7, &[at as u8, 0, last as u8, 1]));
+            }
+            document.extend(field(2, &occurrence));
+        }
+        field(2, &document)
+    }
+
+    /// Two repositories, of which one uses the other, as they are in a new folder.
+    pub fn example(name: &str) -> (PathBuf, Map) {
+        let around = std::env::temp_dir().join(format!("formal-map-{}-{name}", std::process::id()));
+        _ = fs::remove_dir_all(&around);
+        let folders = ["lower", "upper"].map(|name| around.join(name));
+        let write = |path: PathBuf, bytes: &[u8]| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        let rules = "pub const RATE: u64 = 5;\n";
+        let [fee, rate, shown, show] =
+            ["fee().", "rules/RATE.", "Shown#", "Shown#show()."].map(|n| format!("lower 0.1.0 {n}"));
+        let lower = [
+            (&*fee, "pub fn fee", true),
+            (&*rate, "n * RATE", false),
+            (&*shown, "trait Shown", true),
+            (&*show, "fn show", true),
+            ("lower 0.1.0 old().", "fn old", true),
+        ];
+        let upper = [
+            ("upper 0.1.0 Shop#", "struct Shop", true),
+            ("upper 0.1.0 impl#[Shop][Shown]show().", "fn show", true),
+            (&*fee, "fee(1)", false),
+            ("upper 0.1.0 page().", "fn page", true),
+            (&*shown, "fn page", false),
+            (&*show, "what.show()", false),
+            ("upper 0.1.0 a_page_shows_the_fee().", "fn a_page", true),
+            ("upper 0.1.0 page().", "page(&Shop)", false),
+        ];
+        let index = [indexed("src/lib.rs", LOWER, &lower), indexed("src/rules.rs", rules, &[(&*rate, "RATE", true)])];
+        write(folders[0].join("src/lib.rs"), LOWER.as_bytes());
+        write(folders[0].join("src/rules.rs"), rules.as_bytes());
+        write(folders[0].join("spec/antt/src/Money.antt"), SPEC.as_bytes());
+        write(folders[0].join(INDEX), &index.concat());
+        write(folders[1].join("src/lib.rs"), UPPER.as_bytes());
+        write(folders[1].join(INDEX), &indexed("src/lib.rs", UPPER, &upper));
+        let map = Map::read(&folders[1], &folders).unwrap();
+        (around, map)
+    }
+
+    /// From a number in a specification to a test in another repository, through a trait.
+    #[test]
+    fn a_number_reaches_a_test_of_another_repository() {
+        let (around, map) = example("reach");
+        let names = |from: &str| -> Vec<(&str, usize)> {
+            let from = map.nodes.iter().position(|node| node.name == from).unwrap();
+            map.all_users(&[from]).into_iter().map(|(at, far)| (&*map.nodes[at].name, far)).collect()
+        };
+        let all = [
+            ("rules::RATE", 1),
+            ("Money.it_is_small", 1),
+            ("README.md", 1),
+            ("problem high", 1),
+            ("fee", 2),
+            ("Shop::Shown::show", 3),
+            ("Shown::show", 4),
+            ("page", 5),
+            ("a_page_shows_the_fee", 6),
+        ];
+        assert_eq!(names("Money.rate"), all);
+        assert!(names("old").is_empty() && names("Shop").is_empty());
+        let fee = map.nodes.iter().position(|node| node.name == "fee").unwrap();
+        assert_eq!(map.line(fee), "lower/src/lib.rs:1 fee: What is kept.");
+        assert_eq!(map.reach(&[fee])[0], "code that it reaches: lower 1, upper 2; next to it: Shop::Shown::show");
+        let rate = map.nodes.iter().position(|node| node.name == "Money.rate").unwrap();
+        assert_eq!(map.line(rate), "lower/spec/antt/src/Money.antt:4 Money.rate: Of every token.");
+        assert_eq!(map.around("src/lib.rs", 5), Some((4..=6, vec!["a_page_shows_the_fee"])));
+        assert_eq!(map.around("src/lib.rs", 2), None);
+        assert_eq!(
+            map.without_users(),
+            [
+                "nobody uses lower/src/lib.rs:10 old: pub fn old() {",
+                "nobody uses upper/src/lib.rs:1 Shop: pub struct Shop;",
+                "only tests use upper/src/lib.rs:9 page: pub fn page(what: &dyn Shown) -> String {"
+            ]
+        );
+        fs::remove_dir_all(around).unwrap();
+    }
+
+    #[test]
+    fn what_changed_is_told_with_what_it_reaches() {
+        let (around, map) = example("changes");
+        let folders = ["lower", "upper"].map(|name| around.join(name));
+        let git = |folder: &Path, args: &[&str]| {
+            ship::git(folder, &[&["-c", "user.name=test", "-c", "user.email=test@localhost"], args].concat()).unwrap()
+        };
+        // (it was committed with another fee, and with a function that isn't there any more)
+        let older = LOWER.replace("n * RATE", "n") + "\nfn gone() {}\n";
+        for (folder, text) in folders.iter().zip([&*older, UPPER]) {
+            let now = fs::read(folder.join("src/lib.rs")).unwrap();
+            fs::write(folder.join("src/lib.rs"), text).unwrap();
+            fs::write(folder.join(".gitignore"), "target\n").unwrap();
+            git(folder, &["init", "-q"]);
+            git(folder, &["add", "."]);
+            git(folder, &["commit", "-q", "-m", "before"]);
+            fs::write(folder.join("src/lib.rs"), now).unwrap();
+        }
+        let wanted = "changed: fee
+code that it reaches: lower 1, upper 2; next to it: Shop::Shown::show
+tests that it reaches: upper 1; next to it: \ntaken out: gone";
+        assert_eq!(map.changes("HEAD").unwrap(), wanted);
+        // What isn't tested, and a test that says something else.
+        fs::write(folders[0].join("src/lib.rs"), older.replace("fn old() {", "fn old()  {")).unwrap();
+        fs::write(folders[1].join("src/lib.rs"), UPPER.replace("    page(&Shop);", "    page( &Shop);")).unwrap();
+        let wanted = "changed: old\nno test reaches: old\npromises that are new or others now: a_page_shows_the_fee";
+        assert_eq!(map.changes("HEAD").unwrap(), wanted);
+        folders.iter().for_each(|folder| _ = git(folder, &["checkout", "-q", "."]));
+        assert_eq!(map.changes("HEAD").unwrap(), "");
+        fs::remove_dir_all(around).unwrap();
+    }
+}
