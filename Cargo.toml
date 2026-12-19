@@ -1,0 +1,6 @@
+[package]
+name = "formal"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Checks formal specifications, and generates documents and code from them"

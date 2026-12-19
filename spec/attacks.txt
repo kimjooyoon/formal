@@ -1,0 +1,17 @@
+attack spec/antt/src/Tooling.antt: promise more worktrees than fit on the disk
+- max_worktrees = 8
++ max_worktrees = 80
+attack spec/antt/src/Tooling.antt: change a rule but not the code
+- max_worktrees = 8
++ max_worktrees = 9
+attack src/rules.rs: edit a generated rule
+- MAX_WORKTREES: u64 = 8
++ MAX_WORKTREES: u64 = 80
+attack README.md: edit a generated document
+- # formal
++ # informal
+attack spec/antt/src/Tooling.antt: assume anything by an axiom
++ axiom pub free_space : ⊥
+attack spec/antt/src/Tooling.antt: refer to a file that doesn't exist
+- {{file src/attack.rs}}
++ {{file src/defend.rs}}

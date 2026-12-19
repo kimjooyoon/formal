@@ -1,0 +1,116 @@
+//! Checks formal specifications, and generates documents and code from them.
+//!
+//! A repository that uses this has a program of one line, `fn main() -> ExitCode { formal::main() }`,
+//! and the alias `cargo formal` for it. `cargo formal help` lists the commands.
+
+mod attack;
+mod check;
+mod docs;
+#[rustfmt::skip]
+mod rules;
+mod setup;
+mod worktree;
+
+use std::error::Error;
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const HELP: &str = "\
+cargo formal COMMAND
+
+  status                what is installed and open, and what to do next
+  check [--fresh]       prove the specs, run Z3, compare the generated files; --fresh ignores the last result
+  attack                break copies of the specs as spec/attacks.txt says, and see that check notices
+  gen                   write the documents and the Rust constants that the formal sources define
+  setup                 get the proof checker, once for all repositories (10 to 15 min)
+  clean                 delete build leftovers; keeps the proof checker
+  worktree new NAME     start a branch in its own folder, with the shared proof checker
+  worktree list         the open worktrees
+  worktree remove NAME  remove a worktree without uncommitted work; keeps unmerged branches
+
+Exit status: 0 done, 1 failed. A failure says what to run next where there is a fix.";
+
+pub fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match dispatch(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn dispatch(args: &[&str]) -> Result<()> {
+    if matches!(args, [] | ["help" | "--help" | "-h"]) {
+        println!("{HELP}");
+        return Ok(());
+    }
+    // Every path below is relative to the root of this worktree.
+    std::env::set_current_dir(match std::env::var("FORMAL_ROOT") {
+        Ok(root) => root,
+        Err(_) => output(Command::new("git").args(["rev-parse", "--show-toplevel"]))?,
+    })?;
+    match args {
+        ["status"] => status(),
+        ["check"] => check::check(false),
+        ["check", "--fresh"] => check::check(true),
+        ["attack"] => attack::attack(),
+        ["gen"] => docs::generate(),
+        ["setup"] => setup::setup(),
+        ["clean"] => setup::clean(),
+        ["worktree", "new", name] => worktree::new(name),
+        ["worktree", "list"] => worktree::list(),
+        ["worktree", "remove", name] => worktree::remove(name),
+        _ => Err(format!("unknown command: {}\n\n{HELP}", args.join(" ")).into()),
+    }
+}
+
+fn status() -> Result<()> {
+    println!("branch: {}", output(Command::new("git").args(["branch", "--show-current"]))?);
+    println!("uncommitted files: {}", output(Command::new("git").args(["status", "--short"]))?.lines().count());
+    println!("free disk: {} MiB", setup::free_mib()?);
+    worktree::list()?;
+    match setup::installed() {
+        Ok(()) => println!("proof checker: ready\nnext: cargo formal check"),
+        Err(error) => println!("proof checker: {error}"),
+    }
+    Ok(())
+}
+
+/// Runs a command that has to succeed, and shows what it prints.
+fn run(command: &mut Command) -> Result<()> {
+    let status = command.status().map_err(|e| format!("{command:?}: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("{command:?}: {status}").into()) }
+}
+
+/// What a command that has to succeed prints, without the last line break.
+fn output(command: &mut Command) -> Result<String> {
+    let output = command.output().map_err(|e| format!("{command:?}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("{command:?}: {}", String::from_utf8_lossy(&output.stderr).trim()).into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim_end().to_string())
+}
+
+/// The files below a folder with this extension, sorted.
+fn files(folder: &Path, extension: &str) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if entry.file_type()?.is_dir() {
+            if ![".tools", ".git", "target", rules::WORKTREE_FOLDER].iter().any(|skipped| name == *skipped) {
+                found.extend(files(&path, extension)?);
+            }
+        } else if path.extension().is_some_and(|e| e == extension) {
+            found.push(path.strip_prefix(".").unwrap_or(&path).display().to_string());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
