@@ -1,8 +1,8 @@
 //! From a change to a green CI: `test`, `ship` and `new`.
 //!
 //! What is shipped are packages of one family, each in its own repository, and in folders next to each other. A change
-//! goes the whole way at once: every repository that uses a changed one is tested with it before anything is pushed,
-//! and then moved to it. Those that don't use each other go side by side, and no one waits for the CI of another.
+//! goes the whole way at once: every repository that uses changed code is tested with it before anything is pushed,
+//! and then moved to it. (No code uses this tool: a repository gets a new one when it is shipped.) Those that don't use each other go side by side, and no one waits for the CI of another.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +21,9 @@ use crate::{Result, attack, builds, check, docs, near, output, record, rules};
 const TEST: [&str; 3] = ["test", "--config", "profile.dev.debug=false"];
 const CLIPPY: [&str; 8] =
     ["clippy", "--target-dir", "target/clippy", "--release", "--all-targets", "--", "-D", "warnings"];
+
+/// This package.
+pub const TOOL: &str = env!("CARGO_PKG_NAME");
 
 /// How many lines of what is wrong an agent gets: the first errors mostly cause the others.
 const SHOWN: usize = 24;
@@ -104,10 +107,7 @@ fn code(folder: &Path) -> Result<String> {
     files.dedup();
     for file in files {
         let path = folder.join(file);
-        if ["spec/", "tools/", ".github/"].iter().any(|other| file.starts_with(other))
-            || file.ends_with(".md")
-            || !path.is_file()
-        {
+        if !is_code(file) || !path.is_file() {
             continue;
         }
         file.hash(&mut hasher);
@@ -170,7 +170,7 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     })
 }
 
-/// These repositories and all that use them, in the order in which they have to be pushed.
+/// These repositories and all that use code that changed in them, in the order in which they have to be pushed.
 fn family(given: &[PathBuf]) -> Result<Vec<Vec<PathBuf>>> {
     // (in a worktree, `.git` is a file; its main checkout is enough)
     let known = builds::known()?.into_iter().filter(|folder| folder.join(".git").is_dir());
@@ -188,13 +188,28 @@ fn family(given: &[PathBuf]) -> Result<Vec<Vec<PathBuf>>> {
         lock.into_values().filter_map(|(address, _)| addresses.get(&address).cloned()).collect()
     };
     let mut uses: Uses = locks.into_iter().map(|(folder, lock)| (folder, used(lock))).collect();
-    uses.retain(|folder, used| given.iter().any(|one| one == folder || used.contains(one)));
-    // No code uses this tool, so a new one changes nothing in a repository that another one would have to wait for.
-    let is_tool = |folder: &PathBuf| package(folder).is_ok_and(|name| name == env!("CARGO_PKG_NAME"));
-    if given.iter().all(is_tool) {
-        uses.values_mut().for_each(|used| used.retain(is_tool));
+    let mut changed = Vec::new();
+    for folder in given {
+        if package(folder)? != TOOL && has_new_code(folder)? {
+            changed.push(folder);
+        }
     }
+    uses.retain(|folder, used| given.contains(folder) || changed.iter().any(|one| used.contains(*one)));
     waves(uses)
+}
+
+/// Is there code here that isn't on GitHub?
+fn has_new_code(folder: &Path) -> Result<bool> {
+    let base = format!("origin/{}", rules::BASE_BRANCH);
+    git(folder, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
+    let changed = git(folder, &["diff", "--name-only", &base])?;
+    let new = git(folder, &["ls-files", "--others", "--exclude-standard"])?;
+    Ok(changed.lines().chain(new.lines()).any(is_code))
+}
+
+/// Can the tests depend on this file?
+fn is_code(file: &str) -> bool {
+    !["spec/", "tools/", ".github/"].iter().any(|other| file.starts_with(other)) && !file.ends_with(".md")
 }
 
 /// Which repositories each one uses, also through others.
@@ -218,7 +233,12 @@ fn waves(mut left: Uses) -> Result<Vec<Vec<PathBuf>>> {
 /// Moves a repository to what is shipped already, and pushes it with its own version of this tool.
 fn push_there(folder: &Path, shipped: &BTreeMap<String, String>, message: &str) -> Result<String> {
     git(folder, &["pull", "-q", "--ff-only", "origin", rules::BASE_BRANCH])?;
-    update(folder, shipped)?;
+    let mut moved = shipped.clone();
+    if let Some((address, _)) = sources(&fs::read_to_string(folder.join("Cargo.lock"))?).get(TOOL) {
+        let newest = git(folder, &["ls-remote", address, &format!("refs/heads/{}", rules::BASE_BRANCH)])?;
+        moved.extend(newest.split_whitespace().next().map(|commit| (TOOL.to_string(), commit.to_string())));
+    }
+    update(folder, &moved)?;
     let push = ["formal", "ship", "--push", message];
     let output = Command::new("cargo").current_dir(folder).env_remove("FORMAL_ROOT").args(push).output()?;
     let said = String::from_utf8_lossy(&output.stdout);

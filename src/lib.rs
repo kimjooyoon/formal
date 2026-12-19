@@ -33,7 +33,7 @@ const TOOLS: [(&str, &str); 18] = [
     ("test", "check the Rust code: format, clippy, tests"),
     (
         "ship MESSAGE [FOLDER..]",
-        "publish all that is here, and in those repositories; test and move all that use them; wait for the CI",
+        "publish all that is here, and in those repositories; test and move all that use new code of them; wait for the CI",
     ),
     (
         "local CARGO..",

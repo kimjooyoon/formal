@@ -5,7 +5,13 @@ runs:
   steps:
     - id: rust
       shell: bash
-      run: echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
+      run: |
+        echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
+        # The disk of a new machine is slow, and the compiler would wait for its own files. They are read while the cache
+        # is on its way: 6.5 s instead of 11.8 s to compile and test wtn, in the mean of 8 runs each.
+        root=$(rustc --print sysroot)
+        used=$(ls "$root"/bin/* "$root"/lib/*.so* "$root"/lib/rustlib/*/lib/*.rlib "$root"/lib/rustlib/*/bin/rust-lld 2> /dev/null || true)
+        echo "$used" | nohup xargs -n 1 -P 8 cat > /dev/null 2>&1 &
     # What was compiled, and which code passed its tests. If only the code changed, all else is taken from here.
     - uses: actions/cache@v4
       with:

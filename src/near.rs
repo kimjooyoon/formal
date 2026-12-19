@@ -13,7 +13,7 @@ fn near() -> Result<Vec<PathBuf>> {
     // (in a worktree too, this is the folder of the main checkout)
     let around = Path::new(&shared).parent().and_then(Path::parent).ok_or("no folder around this one")?;
     let packages = ship::sources(&fs::read_to_string("Cargo.lock")?).into_keys();
-    let near = packages.filter(|name| name != env!("CARGO_PKG_NAME")).map(|name| around.join(name));
+    let near = packages.filter(|name| name != ship::TOOL).map(|name| around.join(name));
     Ok(near.filter(|folder| folder.join("Cargo.toml").is_file()).collect())
 }
 
