@@ -39,22 +39,26 @@ impl Attack {
             return Ok(format!("{text}\n{new}\n"));
         }
         if !text.contains(&old) || old == new {
-            return Err(format!("{ATTACKS}: {}: {} doesn't have the text to replace", self.name, self.file).into());
+            return Err(format!("{}: {} doesn't have the text to replace", self.name, self.file).into());
         }
         Ok(text.replacen(&old, &new, 1))
     }
 }
 
 fn read() -> Result<Vec<Attack>> {
+    parse(&fs::read_to_string(ATTACKS).map_err(|e| format!("{ATTACKS}: {e}"))?)
+}
+
+fn parse(text: &str) -> Result<Vec<Attack>> {
     let mut attacks: Vec<Attack> = Vec::new();
-    for line in fs::read_to_string(ATTACKS).map_err(|e| format!("{ATTACKS}: {e}"))?.lines() {
+    for line in text.lines() {
         if let Some((file, name)) = line.strip_prefix("attack ").and_then(|rest| rest.split_once(": ")) {
             attacks.push(Attack { file: file.into(), name: name.into(), ..Attack::default() });
         } else if let (Some(attack), Some((sign, text))) = (attacks.last_mut(), line.split_once(' ')) {
             match sign {
                 "-" => attack.old.push(text.into()),
                 "+" => attack.new.push(text.into()),
-                _ => return Err(format!("{ATTACKS}: what is this? {line}").into()),
+                _ => return Err(format!("what is this? {line}").into()),
             }
         }
     }
@@ -86,6 +90,62 @@ fn state(files: &[(String, Vec<u8>)]) -> Result<String> {
         }
     }
     Ok(format!("{:016x}", hasher.finish()))
+}
+
+/// Breaks the code in a copy under `target/`, one attack after another, and says which tests notice. The copy keeps its
+/// build, so that each takes only what it changes.
+pub fn weaken(attacks: &str) -> Result<String> {
+    let (copy, attacks) = (Path::new("target/weaken").to_path_buf(), parse(attacks)?);
+    let put = |file: &str, text: &[u8]| -> Result<()> {
+        let path = copy.join(file);
+        if !fs::read(&path).is_ok_and(|now| now == text) {
+            fs::create_dir_all(path.parent().ok_or("no folder")?)?;
+            fs::write(path, text)?;
+        }
+        Ok(())
+    };
+    for file in output(Command::new("git").args(["ls-files", "--cached", "--others", "--exclude-standard"]))?.lines() {
+        if Path::new(file).is_file() {
+            put(file, &fs::read(file)?)?;
+        }
+    }
+    let test = || -> Result<(bool, String)> {
+        let done =
+            Command::new("cargo").args(["test", "--config", "profile.dev.debug=false"]).current_dir(&copy).output()?;
+        let said = String::from_utf8_lossy(&done.stdout) + String::from_utf8_lossy(&done.stderr);
+        let failed = said.lines().filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... FAILED"));
+        let failed: Vec<&str> = failed.collect();
+        let why = said.lines().find(|line| line.starts_with("error")).unwrap_or_default();
+        Ok((done.status.success(), if failed.is_empty() { why.into() } else { failed.join(", ") }))
+    };
+    if let (false, why) = test()? {
+        return Err(format!("the tests fail as the code is: {why}").into());
+    }
+    let (mut lines, mut missed) = (Vec::new(), 0);
+    for attack in &attacks {
+        let text = fs::read_to_string(&attack.file).map_err(|e| format!("{}: {e}", attack.file))?;
+        put(&attack.file, attack.apply(&text)?.as_bytes())?;
+        let result = test();
+        put(&attack.file, text.as_bytes())?;
+        lines.push(match result? {
+            (true, _) => format!("{}: NOT noticed", attack.name),
+            // (code that isn't compiled says nothing about the tests)
+            (false, why) if why.starts_with("error[") || why.starts_with("error:") && !why.contains("test failed") => {
+                format!("{}: NOT tested, {why}", attack.name)
+            }
+            (false, why) => {
+                lines.push(format!("{}: {why}", attack.name));
+                continue;
+            }
+        });
+        missed += 1;
+    }
+    let lines = lines.join("\n");
+    if missed == 0 {
+        Ok(format!("ok: {} noticed\n{lines}", attacks.len()))
+    } else {
+        Err(format!("{missed} of {}\n{lines}", attacks.len()).into())
+    }
 }
 
 pub fn attack() -> Result<String> {

@@ -58,7 +58,7 @@ fn work(event: &str) -> Result<String> {
             docs::generate()?;
             check::check(false)?;
             run(Command::new("cargo").arg("fmt"))?;
-            ship::test(Path::new("."), None)?;
+            ship::test(Path::new("."), &[])?;
         }
         _ => {}
     }

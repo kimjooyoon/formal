@@ -8,6 +8,7 @@ mod builds;
 mod check;
 mod docs;
 mod hook;
+mod near;
 mod record;
 #[rustfmt::skip]
 mod rules;
@@ -23,7 +24,7 @@ use std::process::{Command, ExitCode};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// One tool per line: what to write, and what it does.
-const TOOLS: [(&str, &str); 19] = [
+const TOOLS: [(&str, &str); 22] = [
     ("status", "what isn't as usual here; a session starts with it"),
     ("check [--fresh]", "prove the specs, run Z3, compare the generated files; --fresh ignores the last result"),
     ("attack", "break copies of the specs as spec/attacks.txt says, and see that check notices"),
@@ -32,6 +33,15 @@ const TOOLS: [(&str, &str); 19] = [
     (
         "ship MESSAGE [FOLDER..]",
         "gen, check, attack, test, commit all, push to main, wait for the CI; here or in those repositories, side by side",
+    ),
+    (
+        "local CARGO..",
+        "run Cargo, as in `local test`, with the repositories next to this one as they are now, also unpublished",
+    ),
+    ("latest", "use what the repositories next to this one have published"),
+    (
+        "weaken FILE",
+        "break copies of the code as FILE says, written like spec/attacks.txt, and see that the tests notice; - reads the input",
     ),
     ("try", "test the repositories here that use this one with what is here now"),
     (
@@ -111,9 +121,13 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
         ["check", "--fresh"] => check::check(true),
         ["attack"] => attack::attack(),
         ["gen"] => docs::generate(),
-        ["test"] => ship::test(Path::new("."), None),
+        ["test"] => ship::test(Path::new("."), &[]),
         ["ship", message] => ship::ship(message),
         ["ship", message, list @ ..] => ship::ship_all(message, folders(list)?),
+        ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
+        ["latest"] => near::latest(),
+        ["weaken", "-"] => attack::weaken(&std::io::read_to_string(std::io::stdin())?),
+        ["weaken", file] => attack::weaken(&std::fs::read_to_string(here.join(file))?),
         ["try"] => ship::try_users(),
         ["spread", message, with @ ..] => ship::spread(message, &folders(with)?),
         ["release", message, with @ ..] => ship::release(message, &folders(with)?),
@@ -175,7 +189,9 @@ fn files(folder: &Path, extension: &str) -> Result<Vec<String>> {
         let path = entry.path();
         let name = entry.file_name();
         if entry.file_type()?.is_dir() {
-            if ![".tools", ".git", "target", rules::WORKTREE_FOLDER].iter().any(|skipped| name == *skipped) {
+            // (another checkout, such as a worktree, isn't a part of this one)
+            let is_other = path.join(".git").exists();
+            if !is_other && ![".tools", ".git", "target"].iter().any(|skipped| name == *skipped) {
                 found.extend(files(&path, extension)?);
             }
         } else if path.extension().is_some_and(|e| e == extension) {

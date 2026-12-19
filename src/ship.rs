@@ -21,21 +21,19 @@ const CLIPPY: [&str; 8] =
 /// How many lines of what is wrong an agent gets: the first errors mostly cause the others.
 const SHOWN: usize = 24;
 
-fn git(folder: &Path, args: &[&str]) -> Result<String> {
+pub fn git(folder: &Path, args: &[&str]) -> Result<String> {
     output(Command::new("git").arg("-C").arg(folder).args(args))
 }
 
 /// Runs Cargo, and gives its time and what it compiled, or else what is wrong.
-fn cargo(folder: &Path, config: Option<&str>, args: &[&str]) -> Result<String> {
+pub fn cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> {
     record::timed(args[0], folder, || run_cargo(folder, config, args))
 }
 
-fn run_cargo(folder: &Path, config: Option<&str>, args: &[&str]) -> Result<String> {
+fn run_cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> {
     let mut command = Command::new("cargo");
     command.current_dir(folder).args(args.first());
-    if let Some(config) = config {
-        command.args(["--config", config]);
-    }
+    config.iter().for_each(|config| _ = command.args(["--config", config]));
     let start = Instant::now();
     let output = command.args(&args[1..]).output()?;
     let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
@@ -60,22 +58,22 @@ fn run_cargo(folder: &Path, config: Option<&str>, args: &[&str]) -> Result<Strin
 }
 
 /// Checks the Rust code here, if there is more than this tool.
-pub fn test(folder: &Path, config: Option<&str>) -> Result<String> {
+pub fn test(folder: &Path, config: &[String]) -> Result<String> {
     if !folder.join("src").exists() {
         return Ok("ok".into());
     }
     // What passed on this machine, or in an earlier run of the CI, passes again.
     let (state, tested) = (code(folder)?, folder.join("target/tested"));
-    if config.is_none() {
+    if config.is_empty() {
         if fs::read_to_string(&tested).is_ok_and(|tested| tested == state) {
             return Ok("ok".into());
         }
-        cargo(folder, None, &["fmt", "--check"])?;
+        cargo(folder, &[], &["fmt", "--check"])?;
     }
     // (two builds in one folder would wait for each other)
     let works = [&CLIPPY[..], &TEST].map(|args| move || cargo(folder, config, args));
     let done = side_by_side(works.into()).map_err(|errors| once(&errors.to_string()))?;
-    if config.is_none() {
+    if config.is_empty() {
         fs::write(tested, state)?;
     }
     Ok(format!("ok: {}", done.join(", ")))
@@ -150,8 +148,8 @@ fn prepare() -> Result<String> {
         return Err(format!("{base} has commits that aren't here\nnext: git rebase {base}").into());
     }
     docs::generate()?;
-    cargo(here, None, &["fmt"])?;
-    let works = [check_here, attack_here, || test(Path::new("."), None)];
+    cargo(here, &[], &["fmt"])?;
+    let works = [check_here, attack_here, || test(Path::new("."), &[])];
     side_by_side(works.map(|work| move || work()).into())?;
     Ok("ok".into())
 }
@@ -302,13 +300,13 @@ fn package(folder: &Path) -> Result<String> {
 pub fn try_users() -> Result<String> {
     let (url, users) = users()?;
     let here = Path::new(".").canonicalize()?;
-    let config = format!("patch.\"{url}\".{}.path={:?}", package(&here)?, here.display().to_string());
+    let config = [format!("patch.\"{url}\".{}.path={:?}", package(&here)?, here.display().to_string())];
     let try_one = |user: PathBuf| {
         let config = config.clone();
         move || {
             let lock = user.join("Cargo.lock");
             let before = fs::read(&lock)?;
-            let result = test(&user, Some(&config));
+            let result = test(&user, &config);
             fs::write(&lock, before)?;
             result.map(|_| user.display().to_string())
         }
@@ -316,30 +314,36 @@ pub fn try_users() -> Result<String> {
     Ok(format!("ok: {}", side_by_side(users.into_iter().map(try_one).collect())?.join(" ")))
 }
 
-/// Moves a package in `Cargo.lock` to this commit, and no other one. Cargo chooses anew for what the package uses, and
+/// Moves packages in `Cargo.lock` to these commits, and no other ones. Cargo chooses anew for what the package uses, and
 /// may go back to a commit that it fetched long ago.
-fn update(folder: &Path, name: &str, commit: &str) -> Result<()> {
+pub fn update(folder: &Path, moved: &BTreeMap<String, String>) -> Result<()> {
     let lock = || Ok::<_, Box<dyn Error>>(commits(&fs::read_to_string(folder.join("Cargo.lock"))?));
     let mut wanted = lock()?;
-    wanted.insert(name.into(), commit.into());
+    wanted.extend(moved.clone());
     for _ in 0..=wanted.len() {
         let now = lock()?;
-        // (the package itself first, since it is what changes the others)
+        // (the moved ones first, since they are what changes the others)
         let wrong = |name: &&String| now.get(*name).is_some_and(|commit| *commit != wanted[*name]);
-        let mut all = wanted.keys().filter(|one| *one == name).chain(wanted.keys());
+        let mut all = moved.keys().chain(wanted.keys());
         let Some(wrong) = all.find(wrong) else { return Ok(()) };
-        cargo(folder, None, &["update", wrong, "--precise", &wanted[wrong]])?;
+        cargo(folder, &[], &["update", wrong, "--precise", &wanted[wrong]])?;
     }
     Err(format!("{}: Cargo.lock doesn't keep its commits", folder.display()).into())
 }
 
 /// The packages of a `Cargo.lock` that come from Git, with their commits.
 fn commits(lock: &str) -> BTreeMap<String, String> {
+    sources(lock).into_iter().map(|(name, (_, commit))| (name, commit)).collect()
+}
+
+/// The same packages, with their addresses and commits.
+pub fn sources(lock: &str) -> BTreeMap<String, (String, String)> {
     let quoted = |line: &str| line.split('"').nth(1).map(str::to_string);
     let package = |package: &str| {
         let line = |start: &str| package.lines().find(|line| line.starts_with(start)).and_then(quoted);
         let source = line("source = ")?;
-        Some((line("name = ")?, source.strip_prefix("git+")?.rsplit_once('#')?.1.to_string()))
+        let (address, commit) = source.strip_prefix("git+")?.rsplit_once('#')?;
+        Some((line("name = ")?, (address.to_string(), commit.to_string())))
     };
     lock.split("[[package]]").filter_map(package).collect()
 }
@@ -351,12 +355,12 @@ pub fn spread(message: &str, with: &[PathBuf]) -> Result<String> {
     if git(&here, &["branch", "-r", "--contains", &commit])?.is_empty() {
         return Err("this commit isn't on GitHub\nnext: cargo formal ship MESSAGE".into());
     }
-    let name = package(&here)?;
+    let moved = BTreeMap::from([(package(&here)?, commit)]);
     let move_one = |user: PathBuf| {
-        let (name, commit) = (&name, &commit);
+        let moved = &moved;
         move || {
             git(&user, &["pull", "-q", "--ff-only"])?;
-            update(&user, name, commit)?;
+            update(&user, moved)?;
             ship_there(&user, message)
         }
     };
