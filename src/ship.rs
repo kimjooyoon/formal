@@ -290,8 +290,13 @@ fn push_there(folder: &Path, shipped: &Shipped, is_tested: bool, message: &str) 
         fs::create_dir_all(folder.join("target"))?;
         fs::write(folder.join("target/tested"), code(folder)?)?;
     }
-    let push = ["formal", "ship", "--push", message];
-    let output = Command::new("cargo").current_dir(folder).env_remove("FORMAL_ROOT").args(push).output()?;
+    // (if that version is this program, it needn't be built there)
+    let here = sources(&fs::read_to_string("Cargo.lock")?).remove(TOOL).map(|(_, commit)| commit);
+    let is_this = shipped.contains_key(TOOL) || here.is_some() && here.as_ref() == moved.get(TOOL);
+    let (program, first) = if is_this { (std::env::current_exe()?, None) } else { ("cargo".into(), Some("formal")) };
+    let mut push = Command::new(program);
+    push.current_dir(folder).env_remove("FORMAL_ROOT").args(first).args(["ship", "--push", message]);
+    let output = push.output()?;
     let said = String::from_utf8_lossy(&output.stdout);
     if output.status.success() {
         return Ok(said.trim().into());
