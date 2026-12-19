@@ -10,7 +10,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{Result, builds, docs, files, git, mutants, output, rules, ship};
+use crate::{Result, builds, docs, files, git, measure, mutants, output, rules, ship};
 
 /// What something is.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,14 +75,21 @@ pub fn find(words: &[&str]) -> Result<String> {
 pub fn impact(name: Option<&str>) -> Result<String> {
     let map = Map::load()?;
     let Some(name) = name else { return map.changes(&format!("origin/{}", rules::BASE_BRANCH)) };
-    let is_it = |node: &Node| node.name == name || node.name.ends_with(&format!("::{name}"));
-    let from: Vec<usize> = (0..map.nodes.len()).filter(|at| is_it(&map.nodes[*at])).collect();
-    if from.is_empty() {
-        return Err(format!("no {name}\nnext: cargo formal find WORDS").into());
-    }
+    let from = map.called(name)?;
     let mut lines: Vec<String> = from.iter().map(|at| map.line(*at)).collect();
     lines.extend(map.reach(&from));
     Ok(lines.join("\n"))
+}
+
+/// All of this, as it stands in its files. So nobody has to read a whole file for it.
+pub fn show(names: &[&str]) -> Result<String> {
+    let map = Map::load()?;
+    let show = |at: usize| {
+        let Node { repo, file, lines, text, .. } = &map.nodes[at];
+        format!("{repo}/{file}:{}\n{text}", lines.start())
+    };
+    let all = names.iter().map(|name| map.called(name)).collect::<Result<Vec<_>>>()?;
+    Ok(all.into_iter().flatten().map(show).collect::<Vec<_>>().join("\n\n"))
 }
 
 /// What nobody uses in any repository, and what only tests use. The compiler can't see that of what is public.
@@ -103,6 +110,14 @@ impl Map {
             }
         }
         lines
+    }
+
+    /// Everything that has this name, or ends with it.
+    fn called(&self, name: &str) -> Result<Vec<usize>> {
+        let end = ["::", "."].map(|between| format!("{between}{name}"));
+        let is_it = |node: &Node| node.name == name || end.iter().any(|end| node.name.ends_with(end));
+        let found: Vec<usize> = (0..self.nodes.len()).filter(|at| is_it(&self.nodes[*at])).collect();
+        if found.is_empty() { Err(format!("no {name}\nnext: cargo formal find WORDS").into()) } else { Ok(found) }
     }
 
     pub fn load() -> Result<Self> {
@@ -350,6 +365,13 @@ impl Map {
             of.iter().for_each(|(at, _)| *repos.entry(&*self.nodes[*at].repo).or_insert(0) += 1);
             let repos: Vec<String> = repos.into_iter().map(|(repo, count)| format!("{repo} {count}")).collect();
             lines.push(format!("{what} that it reaches: {}; next to it: {}", repos.join(", "), few(&near)));
+        }
+        let is_one = |node: &&Node| node.kind == Kind::Test && node.text.contains(measure::MARK);
+        let measured = users.iter().map(|(at, _)| &self.nodes[*at]).filter(is_one);
+        let measured: Vec<String> = measured.map(|node| format!("{} {}", node.repo, node.name)).collect();
+        if !measured.is_empty() {
+            let names: Vec<&str> = measured.iter().map(String::as_str).collect();
+            lines.push(format!("`measure NAME` there compares the speed or the answers with before: {}", few(&names)));
         }
         lines
     }
@@ -762,6 +784,16 @@ it_is_small = omega
         write(folders[1].join(INDEX), &indexed("src/lib.rs", UPPER, &upper));
         let map = Map::read(&folders[1], &folders).unwrap();
         (around, map)
+    }
+
+    #[test]
+    fn a_name_is_found_by_its_end() {
+        let (around, map) = example("called");
+        let names = |name: &str| -> Vec<&str> {
+            map.called(name).map_or(Vec::new(), |all| all.into_iter().map(|at| &*map.nodes[at].name).collect())
+        };
+        assert_eq!((names("show").len(), names("page"), names("ow").len()), (2, vec!["page"], 0));
+        fs::remove_dir_all(around).unwrap();
     }
 
     /// From a number in a specification to a test in another repository, through a trait.

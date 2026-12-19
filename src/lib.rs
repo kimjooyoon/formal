@@ -46,6 +46,7 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "impact [NAME]",
                 "what uses this, also through others, in all these repositories; without a name, what the unpublished changes reach, which of them no test reaches, and which promises of tests are others now",
             ),
+            ("show NAME..", "the code, the test or the definition with this name, instead of its whole file"),
             ("unused", "what no code in any of these repositories uses"),
             ("time [SESSION]", "where the time of an agent's session went"),
             (
@@ -71,6 +72,10 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
         "try",
         &[
             ("test", "check the Rust code: format, clippy, tests"),
+            (
+                "local",
+                "the same for all repositories with changes, and for those that use them, with each other as they are now",
+            ),
             (
                 "local CARGO..",
                 "run Cargo, as in `local test`, with the repositories next to this one as they are now, also unpublished",
@@ -221,6 +226,7 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
         ["find", words @ ..] if !words.is_empty() => map::find(words),
         ["impact"] => map::impact(None),
         ["impact", name] => map::impact(Some(name)),
+        ["show", names @ ..] if !names.is_empty() => map::show(names),
         ["unused"] => map::unused(),
         ["tools"] => record::tools(names()),
         ["tools", "reset", name] => record::reset(name),
@@ -239,6 +245,7 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
             Ok(format!("{}\n{reached}", ship::ship(message, &folders(with)?)?).trim_end().into())
         }
         ["ci"] => ship::ci(),
+        ["local"] => ship::local(),
         ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
         ["weaken"] => attack::weaken(&mutants::since(Path::new("."), &published, MISTAKES)?),
         ["weaken", "since", commit] => attack::weaken(&mutants::since(Path::new("."), commit, MISTAKES)?),

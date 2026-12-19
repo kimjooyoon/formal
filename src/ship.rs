@@ -180,14 +180,33 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     Ok(format!("pushed {}\nnext: cargo formal ci, which waits for the CI", names.join(" ")))
 }
 
-/// Waits until the CI of the pushed commits has ended, here and in all repositories next to this one.
-pub fn ci() -> Result<String> {
+/// Tests all that changed, here and next to this, and all that use it. Nothing is published.
+pub fn local() -> Result<String> {
+    let mut changed = Vec::new();
+    for folder in around()? {
+        if !git(&folder, &["status", "--short"])?.is_empty() {
+            changed.push(folder);
+        }
+    }
+    let all: Vec<PathBuf> = family(&changed)?.into_iter().flatten().collect();
+    let near: Vec<&PathBuf> = all.iter().collect();
+    let test = |folder: &PathBuf| Ok(format!("{} {}", package(folder)?, near::test(folder, &near)?));
+    Ok(side_by_side(near.iter().map(|folder| || test(folder)).collect())?.join("\n"))
+}
+
+/// This repository and those next to it.
+fn around() -> Result<Vec<PathBuf>> {
     let here = Path::new(".").canonicalize()?;
     let around = here.parent().ok_or("no folder around this one")?;
     let mut all: Vec<PathBuf> = builds::known()?.into_iter().filter(|folder| folder.join(".git").is_dir()).collect();
     all.retain(|folder| folder.parent() == Some(around) && *folder != here);
-    all.push(here.clone());
-    Ok(side_by_side(all.iter().map(|folder| || watched(folder)).collect())?.join("\n"))
+    all.push(here);
+    Ok(all)
+}
+
+/// Waits until the CI of the pushed commits has ended, here and in all repositories next to this one.
+pub fn ci() -> Result<String> {
+    Ok(side_by_side(around()?.iter().map(|folder| || watched(folder)).collect())?.join("\n"))
 }
 
 /// Settings for Git that take these commits from the folders where they were made.
@@ -448,7 +467,7 @@ pub fn new(name: &str, description: &str) -> Result<String> {
     let project = fs::read_to_string("spec/antt/antt-project.json")?.replace(&package(Path::new("."))?, name);
     let lib = format!(
         "-- {description}.\n\n--@doc README.md 10\n-- # {name}\n--\n-- {description}\n\n--@doc AGENTS.md 10\n\
-         -- `cargo formal find WORDS` finds code, tests, specs and plans, `impact NAME` what uses it, `help` all tools. Files that say \"Generated\" \
+         -- `cargo formal find WORDS` finds code, tests, specs and plans, `show NAME` shows it, `impact NAME` what uses it, `help` all tools. Files that say \"Generated\" \
          come from the sources they name. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.\n\n\
          --@doc CLAUDE.md 10\n-- @AGENTS.md\n"
     );

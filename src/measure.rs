@@ -10,6 +10,8 @@ use std::path::Path;
 
 use crate::{Result, git, near};
 
+/// What a measurement has above it.
+pub const MARK: &str = "#[ignore = \"a measurement\"]";
 /// A change smaller than this part of the number is noise.
 const NOISE: f32 = 0.25;
 
