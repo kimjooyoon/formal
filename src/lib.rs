@@ -48,6 +48,10 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "what uses this, also through others, in all these repositories; without a name, what the unpublished changes reach, which of them no test reaches, and which promises of tests are others now",
             ),
             ("show NAME..", "the code, the test or the definition with this name, instead of its whole file"),
+            (
+                "query -",
+                "read find WORDS, show NAME.., impact NAME or tests NAME from stdin on one repository snapshot. One JSON answer or error per line. Restart after edits",
+            ),
             ("unused", "what no code in any of these repositories uses"),
             ("time [SESSION]", "where the time of an agent's session went"),
             (
@@ -216,10 +220,11 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["status"] => status(),
         ["time"] => time::time(None),
         ["time", file] => time::time(Some(&here.join(file))),
-        ["find", words @ ..] if !words.is_empty() => map::find(words),
-        ["impact"] => map::impact(None),
-        ["impact", name] => map::impact(Some(name)),
-        ["show", names @ ..] if !names.is_empty() => map::show(names),
+        ["query", "-"] => map::Map::load()?.query(std::io::stdin().lock(), std::io::stdout().lock()),
+        ["find", words @ ..] if !words.is_empty() => map::Map::load()?.find(words),
+        ["impact"] => map::Map::load()?.impact(None),
+        ["impact", name] => map::Map::load()?.impact(Some(name)),
+        ["show", names @ ..] if !names.is_empty() => map::Map::load()?.show(names),
         ["unused"] => map::unused(),
         ["tools"] => record::tools(names()),
         ["trial"] => trial::show(),
@@ -239,7 +244,7 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
                 folders.push(here.join(name).canonicalize().map_err(|e| format!("{name}: {e}"))?);
             }
             // (afterwards nothing is unpublished)
-            let reached = map::impact(None).unwrap_or_default();
+            let reached = map::Map::load().and_then(|map| map.impact(None)).unwrap_or_default();
             Ok(format!("{}\n{reached}", ship::ship(message, &folders)?).trim_end().into())
         }
         ["ci"] => ship::ci(),

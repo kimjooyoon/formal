@@ -1,5 +1,6 @@
 //! Cargo with the packages that a repository uses as they are in the folders next to it, also unpublished.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,10 @@ fn near() -> Result<Vec<PathBuf>> {
     Ok(near.filter(|folder| folder.join("Cargo.toml").is_file()).collect())
 }
 
+fn patch(folder: &Path, name: &str, address: &str) -> String {
+    format!("patch.{address:?}.{name}.path={:?}", folder.display().to_string())
+}
+
 /// Settings for Cargo that take the packages of this lock file from these folders.
 fn settings(lock: &[u8], near: &[PathBuf]) -> Result<Vec<String>> {
     let used = ship::sources(&String::from_utf8_lossy(lock));
@@ -23,21 +28,29 @@ fn settings(lock: &[u8], near: &[PathBuf]) -> Result<Vec<String>> {
     for near in near {
         let name = ship::package(near)?;
         if let Some((address, _)) = used.get(&name) {
-            settings.push(format!("patch.{address:?}.{name}.path={:?}", near.display().to_string()));
+            settings.push(patch(near, &name, address));
         }
     }
     Ok(settings)
 }
 
-/// Settings for rust-analyzer that do the same with those of these folders that a repository uses, and the state of the
-/// code that it sees then.
-pub fn seen(folder: &Path, near: &[PathBuf]) -> Result<(String, String)> {
-    let lock = fs::read(folder.join("Cargo.lock"))?;
-    let (mut args, mut state) = (Vec::new(), ship::own_code(folder)?);
-    for near in near {
-        for setting in settings(&lock, std::slice::from_ref(near))? {
-            args.extend(["--config".to_string(), setting]);
-            state += &ship::own_code(near)?;
+/// Compute package names and code fingerprints once per checkout for the entire graph.
+pub type Sources = BTreeMap<PathBuf, (String, String)>;
+
+pub fn sources(folders: &[PathBuf]) -> Result<Sources> {
+    let source = |folder: &PathBuf| Ok((folder.clone(), (ship::package(folder)?, ship::own_code(folder)?)));
+    Ok(ship::side_by_side(folders.iter().map(|folder| || source(folder)).collect())?.into_iter().collect())
+}
+
+/// Include the state of exactly those neighbours whose code the index uses.
+pub fn seen(folder: &Path, near: &Sources) -> Result<(String, String)> {
+    let used = ship::sources(&fs::read_to_string(folder.join("Cargo.lock"))?);
+    let mut args = Vec::new();
+    let mut state = near[folder].1.clone();
+    for (path, (name, code)) in near {
+        if let Some((address, _)) = used.get(name) {
+            args.extend(["--config".to_string(), patch(path, name, address)]);
+            state += code;
         }
     }
     Ok((json!({"cargo": {"extraArgs": args, "metadataExtraArgs": args}}).to_string(), state))
@@ -107,7 +120,7 @@ mod tests {
         }
         let lock = "[[package]]\nname = \"lower\"\nsource = \"git+https://x/lower#1\"\n";
         fs::write(upper.join("Cargo.lock"), lock).unwrap();
-        let seen = || seen(&upper, &[lower.clone(), other.clone()]).unwrap();
+        let seen = || seen(&upper, &sources(&[upper.clone(), lower.clone(), other.clone()]).unwrap()).unwrap();
         let (settings, before) = seen();
         let path = format!("patch.\\\"https://x/lower\\\".lower.path=\\\"{}\\\"", lower.display());
         assert!(settings.contains(&path) && !settings.contains("other"), "{settings}");

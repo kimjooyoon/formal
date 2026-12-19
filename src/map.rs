@@ -4,11 +4,14 @@
 //! What is reached by a change isn't therefore wrong (arXiv 2609.25130). So `impact` tells what is near, and apart from
 //! that the tests that were changed or taken out: as all tests pass, no other promise of a test can have ended.
 
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::{BufRead, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::{Result, docs, files, git, measure, mutants, near, output, rules, ship, write};
 
@@ -51,44 +54,12 @@ pub struct Map {
     folders: BTreeMap<String, PathBuf>,
     /// The repository that this runs in.
     here: String,
+    /// Built only for text searches. Each word gives the matching nodes and their weighted frequencies.
+    terms: OnceLock<HashMap<String, Vec<(usize, f64)>>>,
 }
 
 /// How many results are shown.
 const SHOWN: usize = 8;
-
-/// Finds what these words are about.
-pub fn find(words: &[&str]) -> Result<String> {
-    let map = Map::load()?;
-    // (documents and plans speak of everything, so they get only some of the places)
-    let mut texts = 0;
-    let found = map.search(&words.join(" ")).into_iter().filter(|at| {
-        texts += usize::from(map.nodes[*at].kind == Kind::Text);
-        map.nodes[*at].kind != Kind::Text || texts <= SHOWN / 4
-    });
-    let found: Vec<String> = found.take(SHOWN).map(|at| map.line(at)).collect();
-    if found.is_empty() { Err("nothing is about that".into()) } else { Ok(found.join("\n")) }
-}
-
-/// What uses this, or what changed since it was published.
-pub fn impact(name: Option<&str>) -> Result<String> {
-    let map = Map::load()?;
-    let Some(name) = name else { return map.changes(&format!("origin/{}", rules::BASE_BRANCH)) };
-    let from = map.called(name)?;
-    let mut lines: Vec<String> = from.iter().map(|at| map.line(*at)).collect();
-    lines.extend(map.reach(&from));
-    Ok(lines.join("\n"))
-}
-
-/// All of this, as it stands in its files. So nobody has to read a whole file for it.
-pub fn show(names: &[&str]) -> Result<String> {
-    let map = Map::load()?;
-    let show = |at: usize| {
-        let Node { repo, file, lines, text, .. } = &map.nodes[at];
-        format!("{repo}/{file}:{}\n{text}", lines.start())
-    };
-    let all = names.iter().map(|name| map.called(name)).collect::<Result<Vec<_>>>()?;
-    Ok(all.into_iter().flatten().map(show).collect::<Vec<_>>().join("\n\n"))
-}
 
 /// What nobody uses in any repository, and what only tests use. The compiler can't see that of what is public.
 pub fn unused() -> Result<String> {
@@ -96,6 +67,83 @@ pub fn unused() -> Result<String> {
 }
 
 impl Map {
+    /// Finds what these words are about.
+    pub fn find(&self, words: &[&str]) -> Result<String> {
+        // (documents and plans speak of everything, so they get only some of the places)
+        let mut texts = 0;
+        let found = self.search(&words.join(" ")).into_iter().filter(|at| {
+            texts += usize::from(self.nodes[*at].kind == Kind::Text);
+            self.nodes[*at].kind != Kind::Text || texts <= SHOWN / 4
+        });
+        let found: Vec<String> = found.take(SHOWN).map(|at| self.line(at)).collect();
+        if found.is_empty() { Err("nothing is about that".into()) } else { Ok(found.join("\n")) }
+    }
+
+    /// What uses this, or what changed since it was published.
+    pub fn impact(&self, name: Option<&str>) -> Result<String> {
+        let Some(name) = name else { return self.changes(&format!("origin/{}", rules::BASE_BRANCH)) };
+        let from = self.called(name)?;
+        let mut lines: Vec<String> = from.iter().map(|at| self.line(*at)).collect();
+        lines.extend(self.reach(&from));
+        Ok(lines.join("\n"))
+    }
+
+    /// All of this, as it stands in its files. So nobody has to read a whole file for it.
+    pub fn show(&self, names: &[&str]) -> Result<String> {
+        let show = |at: usize| {
+            let Node { repo, file, lines, text, .. } = &self.nodes[at];
+            format!("{repo}/{file}:{}\n{text}", lines.start())
+        };
+        let all = names.iter().map(|name| self.called(name)).collect::<Result<Vec<_>>>()?;
+        Ok(all.into_iter().flatten().map(show).collect::<Vec<_>>().join("\n\n"))
+    }
+
+    fn tests(&self, name: &str) -> Result<Value> {
+        let from = self.called(name)?;
+        let mut linked = Vec::new();
+        let mut repos = BTreeSet::new();
+        for (at, distance) in from.iter().map(|&at| (at, 0)).chain(self.all_users(&from)) {
+            let node = &self.nodes[at];
+            repos.insert(&node.repo);
+            if node.is_promise() {
+                linked.push(json!({"repo":node.repo,"file":node.file,"line":node.lines.start(),
+                    "name":node.name,"distance":distance}));
+            }
+        }
+        // Spawning a binary leaves no Rust reference to its functions.
+        let integration: BTreeSet<_> = self
+            .nodes
+            .iter()
+            .filter(|node| repos.contains(&node.repo) && node.file.starts_with("tests/") && node.is_promise())
+            .map(|node| format!("{}/{}", node.repo, node.file))
+            .collect();
+        Ok(json!({"linked":linked,"integration_files":integration}))
+    }
+
+    fn answer(&self, line: &str) -> Result<Value> {
+        let words: Vec<_> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["find", words @ ..] if !words.is_empty() => self.find(words).map(Value::String),
+            ["show", names @ ..] if !names.is_empty() => self.show(names).map(Value::String),
+            ["impact", name] => self.impact(Some(name)).map(Value::String),
+            ["tests", name] => self.tests(name),
+            _ => Err("expected find WORDS, show NAME.., impact NAME or tests NAME".into()),
+        }
+    }
+
+    /// One read-only snapshot. A bad question must not hide any later answers.
+    pub fn query(&self, input: impl BufRead, mut output: impl Write) -> Result<String> {
+        for line in input.lines() {
+            let response = match self.answer(&line?) {
+                Ok(answer) => json!({"answer":answer}),
+                Err(error) => json!({"error":error.to_string()}),
+            };
+            writeln!(output, "{response}")?;
+            output.flush()?;
+        }
+        Ok(String::new())
+    }
+
     fn without_users(&self) -> Vec<String> {
         let mut lines = Vec::new();
         for (at, node) in self.nodes.iter().enumerate().filter(|(_, node)| node.kind == Kind::Code) {
@@ -123,7 +171,8 @@ impl Map {
         let mut folders = ship::around()?;
         folders.sort();
         folders.dedup();
-        ship::side_by_side(folders.iter().map(|folder| || index(folder, &folders)).collect())?;
+        let sources = near::sources(&folders)?;
+        ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources)).collect())?;
         Self::read(&here, &folders)
     }
 
@@ -434,23 +483,31 @@ impl Map {
     /// said of it, and there more than elsewhere. What is next to something good is better for it (arXiv 2606.18855).
     fn search(&self, words: &str) -> Vec<usize> {
         let wanted: BTreeSet<String> = split(words).collect();
-        let texts: Vec<[Vec<String>; 3]> = self
-            .nodes
-            .iter()
-            .map(|node| [&node.name, &node.about, &node.text].map(|text| split(text).collect()))
-            .collect();
+        let terms = self.terms.get_or_init(|| {
+            let mut terms: HashMap<String, Vec<(usize, f64)>> = HashMap::new();
+            for (at, node) in self.nodes.iter().enumerate() {
+                let mut counts = HashMap::new();
+                let mut length = 0;
+                for (text, weight) in [(&node.name, 6), (&node.about, 3), (&node.text, 1)] {
+                    for word in split(text) {
+                        *counts.entry(word).or_insert(0usize) += weight;
+                        length += usize::from(weight == 1);
+                    }
+                }
+                for (word, count) in counts {
+                    let count = count as f64;
+                    let frequency = count / (count + 1.0 + length as f64 / 60.0);
+                    terms.entry(word).or_default().push((at, frequency));
+                }
+            }
+            terms
+        });
         let mut scores = vec![0.0; self.nodes.len()];
-        for word in &wanted {
-            let has: Vec<f64> = texts
-                .iter()
-                .map(|text| {
-                    let counts = [0, 1, 2].map(|at| text[at].iter().filter(|other| *other == word).count() as f64);
-                    let count = 6.0 * counts[0] + 3.0 * counts[1] + counts[2];
-                    count / (count + 1.0 + text[2].len() as f64 / 60.0)
-                })
-                .collect();
-            let rare = (self.nodes.len() as f64 / (1.0 + has.iter().filter(|has| **has > 0.0).count() as f64)).ln();
-            scores.iter_mut().zip(has).for_each(|(score, has)| *score += has * rare.max(0.1));
+        for hits in wanted.iter().filter_map(|word| terms.get(word)) {
+            let rare = (self.nodes.len() as f64 / (1.0 + hits.len() as f64)).ln().max(0.1);
+            for &(at, frequency) in hits {
+                scores[at] += frequency * rare;
+            }
         }
         let mut whole = scores.clone();
         for (used, users) in self.users.iter().enumerate() {
@@ -510,12 +567,24 @@ fn function(line: &str) -> Option<&str> {
 /// The words of a text, in small letters and without endings, also those in a name like `JudgeWindow` or `pay_judge`.
 fn split(text: &str) -> impl Iterator<Item = String> + '_ {
     let words = text.split(|c: char| !c.is_alphanumeric()).flat_map(|word| {
-        let is_start =
-            |at: usize| word[at..].starts_with(char::is_uppercase) && word[..at].ends_with(char::is_lowercase);
-        let mut cuts: Vec<usize> = word.char_indices().map(|(at, _)| at).filter(|at| is_start(*at)).collect();
-        cuts.insert(0, 0);
-        cuts.push(word.len());
-        cuts.windows(2).map(|cut| &word[cut[0]..cut[1]]).collect::<Vec<_>>()
+        let mut rest = word;
+        std::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            let mut lower = false;
+            let end = rest
+                .char_indices()
+                .find_map(|(i, c)| {
+                    let start = lower && c.is_uppercase();
+                    lower = c.is_lowercase();
+                    start.then_some(i)
+                })
+                .unwrap_or(rest.len());
+            let (part, tail) = rest.split_at(end);
+            rest = tail;
+            Some(part)
+        })
     });
     words.filter(|word| word.len() > 1 && !["the", "of", "is", "it", "to", "in", "and", "an"].contains(word)).map(
         |word| {
@@ -539,7 +608,7 @@ const INDEXED: &str = "target/map.state";
 const SETTINGS: &str = "target/map.json";
 
 /// Makes the index anew if the code changed, or that of a repository which it uses.
-fn index(folder: &Path, near: &[PathBuf]) -> Result<()> {
+fn index(folder: &Path, near: &near::Sources) -> Result<()> {
     let (settings, state) = near::seen(folder, near)?;
     let indexed = folder.join(INDEXED);
     if fs::read_to_string(&indexed).is_ok_and(|old| old == state) && folder.join(INDEX).is_file() {
@@ -785,6 +854,46 @@ it_is_small = omega
         write(folders[1].join(INDEX), &indexed("src/lib.rs", UPPER, &upper));
         let map = Map::read(&folders[1], &folders).unwrap();
         (around, map)
+    }
+
+    #[test]
+    fn a_session_preserves_results_and_recovers_from_bad_questions() {
+        let (around, mut map) = example("query");
+        let mut external = node("cli_check", "#[test]\nfn cli_check() {}", Kind::Test);
+        external.file = "tests/cli.rs".into();
+        external.repo = "upper".into();
+        map.add(external);
+        map.users.push(BTreeSet::new());
+        let mut out = Vec::new();
+        let requests = "find payment fee\nshow missing\nimpact fee\ntests Money.rate\nship no\nshow fee page\nfind payment fee\ntests old\n";
+        map.query(requests.as_bytes(), &mut out).unwrap();
+        let rows: Vec<Value> =
+            String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[0]["answer"], map.find(&["payment", "fee"]).unwrap());
+        assert!(rows[1]["error"].is_string());
+        assert_eq!(rows[2]["answer"], map.impact(Some("fee")).unwrap());
+        let tests = &rows[3]["answer"];
+        assert_eq!(tests["linked"][0]["name"], "a_page_shows_the_fee");
+        assert_eq!(tests["linked"][0]["distance"], 6);
+        assert_eq!(tests["integration_files"], json!(["upper/tests/cli.rs"]));
+        assert!(rows[4]["error"].is_string());
+        assert_eq!(rows[5]["answer"], map.show(&["fee", "page"]).unwrap());
+        assert_eq!(rows[0], rows[6]);
+        assert_eq!(rows[7]["answer"]["linked"], json!([]));
+        assert_eq!(rows[7]["answer"]["integration_files"], json!([]));
+        fs::remove_dir_all(around).unwrap();
+    }
+
+    #[test]
+    fn terms_keep_unicode_boundaries_and_order() {
+        assert_eq!(
+            split("payJudge_fooBar 한글 lowerÜpper").collect::<Vec<_>>(),
+            ["pay", "judg", "foo", "bar", "한글", "lower", "üpper"]
+        );
+        let map = small();
+        assert_eq!(map.search("pay payments pay"), map.search("payments pay"));
+        assert!(map.search("the of").is_empty());
     }
 
     #[test]

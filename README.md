@@ -5,3 +5,16 @@
 Checks AnTT proofs, Z3 models and generated files, attacks them, and ships repositories. For agents: `cargo formal help` lists the tools, which say only what the next step needs. Claude Code runs the checks by itself, after edits and before it stops, and hears of them only if something is wrong (`.claude/settings.json`). A command that takes over 120 s is sent to the background. Every tool leaves its time in one file of at most 8,192 bytes; `time` shows where the time went, and a session starts with what has become slow. `tools` shows how each tool does, by purpose, and which to improve. `measure` runs the measurements of a repository and compares them with the published version, measured at the same time.
 
 A verdict holds as far as AnTT (a research release), Z3 and this tool can be trusted. Whether a comment says what its theorem says isn't checked. How documents are made: [src/docs.rs](src/docs.rs). How attacks are written: [src/attack.rs](src/attack.rs).
+
+## Ask several questions about one checkout
+
+Start `cargo formal query -` in a repository. Send one line per request and read one JSON object with `answer` or `error` before the next. End input to close. Restart after any edits or branch changes. The session loads the neighbouring repositories once and builds its search index on the first `find`.
+
+```text
+find paid rewards
+show Ledger::usage
+impact Ledger::usage
+tests Ledger::usage
+```
+
+The first three commands give the same text as individual lookups. `tests NAME` returns `linked` test locations and their shortest reference distances. Distance zero names a test itself. `integration_files` lists indexed integration test files in the affected repositories, including candidates whose links through external processes are invisible to Rust. These are navigation hints. An empty result gives no assurance of test coverage. The session never runs tests or publishes changes.
