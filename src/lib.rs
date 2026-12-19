@@ -29,7 +29,7 @@ use std::process::{Command, ExitCode};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// How many mistakes `weaken` tries by itself.
-const MISTAKES: usize = 40;
+const MISTAKES: usize = 160;
 
 /// What the tools are for, and for each what to write and what it does.
 const TOOLS: [(&str, &[(&str, &str)]); 6] = [
