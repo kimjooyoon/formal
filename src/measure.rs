@@ -70,7 +70,9 @@ fn answers(then: &str, now: &str) -> Vec<String> {
         format!("{question}\n  then: {}\n  now:  {}", part(then), part(now))
     };
     let count = format!("answers: {same} the same, {} OTHERS, {new} new", others.len());
-    std::iter::once(count).chain(others.iter().take(SHOWN).map(show)).collect()
+    let more: Vec<&str> = others.iter().skip(SHOWN).map(|(question, ..)| *question).collect();
+    let more = (!more.is_empty()).then(|| format!("and {}", more.join(", ")));
+    std::iter::once(count).chain(others.iter().take(SHOWN).map(show)).chain(more).collect()
 }
 
 fn compare(name: &str, value: f32, unit: &str, before: Option<&f32>) -> String {
@@ -99,6 +101,8 @@ mod tests {
         let end = &same[..AROUND];
         let shown = ["answers: 2 the same, 1 OTHERS, 2 new".into(), format!("audit\n  then: {end}5\n  now:  {end}6")];
         assert_eq!((answers(&then, &now), answers(&then, "measured a 5 ms")), (shown.to_vec(), vec![]));
+        let many = |answer| (0..SHOWN + 2).map(|n| format!("answered q{n} = {answer}\n")).collect::<String>();
+        assert_eq!(answers(&many(1), &many(2)).pop(), Some(format!("and q{}, q{}", SHOWN, SHOWN + 1)));
     }
 
     #[test]
