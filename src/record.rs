@@ -179,28 +179,6 @@ fn judged(names: impl Iterator<Item = (&'static str, &'static str)>, records: &[
     lines
 }
 
-/// Forgets how a tool did, in all repositories.
-pub fn reset(tool: &str) -> Result<String> {
-    let file = open(&setup::cache()?.join("times"))?;
-    match forget(&file, tool)? {
-        0 => Err(format!("there is no record of {tool}").into()),
-        _ => Ok(String::new()),
-    }
-}
-
-fn forget(file: &File, tool: &str) -> Result<usize> {
-    file.lock()?;
-    let records = read(file)?;
-    let is_it = |record: &Record| record.name().split(' ').next() == Some(tool);
-    let its = records.iter().enumerate().filter(|(_, record)| is_it(record));
-    its.map(|(at, record)| {
-        let new = Record { name: record.name, ..Record::default() };
-        Ok(file.write_all_at(&new.bytes(), (at * PLACE) as u64)?)
-    })
-    .collect::<Result<Vec<_>>>()
-    .map(|done| done.len())
-}
-
 /// The tools that have become much slower.
 pub fn slower() -> Result<Vec<String>> {
     let is_slower = |r: &&Record| r.worked as f32 >= 2.0 * RECENT && r.recent > 1.0 && r.recent > 2.0 * r.mean;
@@ -248,16 +226,6 @@ mod tests {
             "improve: check fails 5 of 10 times: say earlier what is wrong",
         ];
         assert_eq!(lines, wanted);
-    }
-
-    #[test]
-    fn a_tool_is_counted_anew() {
-        let (path, file) = file("reset");
-        ["ship a", "ship b", "shipping a"].iter().for_each(|name| add(&file, name, Some(2.0)).unwrap());
-        assert_eq!((forget(&file, "ship").unwrap(), forget(&file, "none").unwrap()), (2, 0));
-        let worked: Vec<u32> = read(&file).unwrap().iter().map(|record| record.worked).collect();
-        assert_eq!(worked, [0, 0, 0, 1]);
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
