@@ -13,7 +13,7 @@
 //! The first place that has the text after `-` gets the text after `+`. Without
 //! `-`, the text goes to the end of the file.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -113,34 +113,9 @@ fn judged(attack: &Attack, (passed, why): &(bool, String)) -> Option<(bool, Opti
     }
 }
 
-/// Which tests only notice mistakes that others notice as well, of the tests that noticed each. Those that notice the
-/// least go first, and what went counts no more for the next.
-fn spare(noticed: Vec<String>) -> String {
-    let of = |why: &String| {
-        why.split(", ").filter(|name| name.contains("::") && !name.contains([' ', '`'])).map(str::to_string).collect()
-    };
-    let mut noticed: Vec<BTreeSet<String>> =
-        noticed.iter().map(of).filter(|tests: &BTreeSet<_>| !tests.is_empty()).collect();
-    let mut counts = BTreeMap::<String, usize>::new();
-    noticed.iter().flatten().for_each(|test| *counts.entry(test.clone()).or_default() += 1);
-    let mut tests: Vec<(usize, String)> = counts.into_iter().map(|(test, count)| (count, test)).collect();
-    tests.sort();
-    let mut lines = vec![format!("{} mistakes were noticed, by {} tests", noticed.len(), tests.len())];
-    for (count, test) in tests {
-        let alone = noticed.iter().filter(|tests| tests.len() == 1 && tests.contains(&test)).count();
-        if alone == 0 {
-            noticed.iter_mut().for_each(|tests| _ = tests.remove(&test));
-            lines.push(format!("{test}: others notice all {count}"));
-        } else {
-            lines.push(format!("{test}: alone with {alone} of {count}"));
-        }
-    }
-    lines.join("\n")
-}
-
 /// Breaks the code in a copy under `target/`, one attack after another, and says which tests notice. The copy keeps its
-/// build, so that each takes only what it changes. With `all_tests`, it says which tests could go instead.
-pub fn weaken(attacks: &[Attack], all_tests: bool) -> Result<String> {
+/// build, so that each takes only what it changes.
+pub fn weaken(attacks: &[Attack]) -> Result<String> {
     let copy = Path::new("target/weaken").to_path_buf();
     let put = |file: &str, text: &[u8]| -> Result<()> {
         let path = copy.join(file);
@@ -173,7 +148,7 @@ pub fn weaken(attacks: &[Attack], all_tests: bool) -> Result<String> {
             }
             // (one test that notices is enough)
             let said = if most < Duration::MAX { fs::read_to_string(&said_at)? } else { String::new() };
-            let is_noticed = !all_tests && said.contains(" ... FAILED\n");
+            let is_noticed = said.contains(" ... FAILED\n");
             if is_noticed || start.elapsed() > most {
                 // (with the tests that it started)
                 Command::new("kill")
@@ -200,7 +175,6 @@ pub fn weaken(attacks: &[Attack], all_tests: bool) -> Result<String> {
     };
     let (mut lines, mut missed, mut skipped) = (Vec::new(), 0, 0);
     // All that can be are compiled once, with a switch for each. (The first is 1.)
-    // (enough of them to compare tests with each other)
     let map = Map::load().ok();
     let build = || switch::errors(&copy, &near);
     let mut results = match &map {
@@ -209,7 +183,7 @@ pub fn weaken(attacks: &[Attack], all_tests: bool) -> Result<String> {
         })?,
         None => BTreeMap::new(),
     };
-    let alone: Vec<_> = attacks.iter().enumerate().filter(|(at, _)| !all_tests && !results.contains_key(at)).collect();
+    let alone: Vec<_> = attacks.iter().enumerate().filter(|(at, _)| !results.contains_key(at)).collect();
     if let (false, why) = if alone.is_empty() { (true, String::new()) } else { test(0)? } {
         return Err(format!("the tests fail as the code is: {why}").into());
     }
@@ -220,16 +194,7 @@ pub fn weaken(attacks: &[Attack], all_tests: bool) -> Result<String> {
         put(&attack.file, text.as_bytes())?;
         results.insert(at, result?);
     }
-    if all_tests {
-        return Ok(spare(results.into_values().filter(|(passed, _)| !passed).map(|(_, why)| why).collect()));
-    }
     for (attack, result) in attacks.iter().zip(results.into_values()) {
-        // (the map shows what a change reaches, and here is what it did reach)
-        let around = map.as_ref().zip(attack.at.as_ref()).and_then(|(map, (at, _))| map.around(&attack.file, at + 1));
-        let is_unknown = |name: &&str| around.as_ref().is_some_and(|(_, known)| !known.contains(name));
-        let unknown =
-            result.1.split(", ").filter(|name| name.contains("::") && !name.contains([' ', '`'])).filter(is_unknown);
-        lines.extend(unknown.map(|name| format!("the map doesn't know that {} reaches {name}", attack.name)));
         match judged(attack, &result) {
             None => skipped += 1,
             Some((is_missed, line)) => {
@@ -316,14 +281,6 @@ mod tests {
             let result = (passed, why.to_string());
             assert_eq!((judged(&written, &result), judged(&made, &result)), (of_written, of_made), "{why}");
         }
-    }
-
-    #[test]
-    fn a_test_can_go_if_others_notice_the_same() {
-        let noticed = ["a::x, a::y", "a::y", "a::x, a::z", "error: test failed", "no end after 9 s"];
-        let said = "3 mistakes were noticed, by 3 tests\na::z: others notice all 1\na::x: alone with 1 of 2\n\
-                    a::y: alone with 1 of 2";
-        assert_eq!(spare(noticed.map(str::to_string).to_vec()), said);
     }
 
     #[test]

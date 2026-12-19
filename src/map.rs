@@ -338,15 +338,11 @@ impl Map {
         found
     }
 
-    /// The smallest thing in this repository that has this line, and the tests that use it.
-    pub fn around(&self, file: &str, line: usize) -> Option<(RangeInclusive<usize>, Vec<&str>)> {
-        let around = self.nodes.iter().enumerate();
-        let around =
-            around.filter(|(_, node)| node.repo == self.here && node.file == file && node.lines.contains(&line));
-        let (from, node) = around.min_by_key(|(_, node)| node.lines.end() - node.lines.start())?;
-        let users = self.all_users(&[from]).into_iter().map(|(at, _)| &self.nodes[at]);
-        let tests = users.filter(|node| node.repo == self.here && node.kind == Kind::Test).map(|node| &*node.name);
-        Some((node.lines.clone(), tests.collect()))
+    /// The smallest thing in this repository that has this line.
+    pub fn around(&self, file: &str, line: usize) -> Option<RangeInclusive<usize>> {
+        let is_around = |node: &&Node| node.repo == self.here && node.file == file && node.lines.contains(&line);
+        let around = self.nodes.iter().filter(is_around).map(|node| node.lines.clone());
+        around.min_by_key(|lines| lines.end() - lines.start())
     }
 
     fn reach(&self, from: &[usize]) -> Vec<String> {
@@ -829,7 +825,7 @@ it_is_small = omega
         assert!(map.reach(&[fee]).pop().unwrap().ends_with("with before: upper a_page_shows_the_fee"));
         let rate = map.nodes.iter().position(|node| node.name == "Money.rate").unwrap();
         assert_eq!(map.line(rate), "lower/spec/antt/src/Money.antt:4 Money.rate: Of every token.");
-        assert_eq!(map.around("src/lib.rs", 5), Some((4..=6, vec!["a_page_shows_the_fee"])));
+        assert_eq!(map.around("src/lib.rs", 5), Some(4..=6));
         assert_eq!(map.around("src/lib.rs", 2), None);
         assert_eq!(
             map.without_users(),

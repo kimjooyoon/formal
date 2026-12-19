@@ -57,9 +57,8 @@ pub fn together(
     for (number, attack) in attacks.iter().enumerate() {
         let Some((at, _)) = &attack.at else { continue };
         let lines: Vec<&str> = texts[&attack.file].lines().collect();
-        let around = map
-            .around(&attack.file, at + 1)
-            .and_then(|(around, _)| body(&lines, around.start() - 1..*around.end(), *at));
+        let around =
+            map.around(&attack.file, at + 1).and_then(|around| body(&lines, around.start() - 1..*around.end(), *at));
         if let Some(body) = around.filter(|body| body.contains(at)) {
             places.entry((&attack.file, body.start, body.end)).or_default().push(number);
         }
