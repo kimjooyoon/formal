@@ -7,8 +7,7 @@ runs:
       shell: bash
       run: echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
     # What was compiled, and which code passed its tests. If only the code changed, all else is taken from here.
-    - id: cache
-      uses: actions/cache@v4
+    - uses: actions/cache@v4
       with:
         path: |
           target
@@ -22,8 +21,6 @@ runs:
     - shell: bash
       env:
         CARGO_INCREMENTAL: 0
-        FOUND: ${{ steps.cache.outputs.cache-matched-key }}
-        LOCK: ${{ hashFiles('Cargo.lock') }}
       run: |
         # The tool itself, built by its repository for the commit in Cargo.lock; else built here.
         rev=$(sed -n 's|.*github.com/kimjooyoon/formal#\([0-9a-f]*\)"$|\1|p' Cargo.lock | head -1)
@@ -34,12 +31,17 @@ runs:
         else
           cargo build --config profile.dev.debug=false --bin formal $([ -d tools ] && echo "-p tools") && cp target/debug/formal "$tool"
         fi
-        # What another Cargo.lock left: keep what comes from crates.io, and not our own packages.
-        ours=$(sed -n "s|.*github.com/kimjooyoon/\([a-z]*\)#.*|-p \1|p" Cargo.lock)
-        if [[ "$FOUND" != *"$LOCK"* ]] && [ -d target/debug ] && [ -n "$ours" ]; then
-          cargo clean $ours
-          cargo clean --release --target-dir target/clippy $ours
+        # Our own packages at other commits are of no use. What stays the same isn't compiled again.
+        sed -n 's|.*github.com/kimjooyoon/\([a-z]*#[0-9a-f]*\)".*|\1|p' Cargo.lock > "$RUNNER_TEMP/ours"
+        if [ -d target/debug ]; then
+          old=$(grep -vxFf target/ours "$RUNNER_TEMP/ours" 2> /dev/null || [ -f target/ours ] || cat "$RUNNER_TEMP/ours")
+          old=$(echo "$old" | sed -n 's|\(.*\)#.*|-p \1|p')
+          if [ -n "$old" ]; then
+            cargo clean $old
+            cargo clean --release --target-dir target/clippy $old
+          fi
         fi
+        mkdir -p target && cp "$RUNNER_TEMP/ours" target/ours
         # The Rust code and the specifications have nothing to do with each other.
         "$tool" test & rust=$!
         "$tool" setup
