@@ -75,12 +75,12 @@ z3_macos = "e891d3a0e31f5899d3beed8345b4565787cb59d9e2bb205ec86a776674096e89"
 --@doc README.md 10
 -- # formal
 --
--- Checks AnTT proofs, Z3 models and generated files, attacks them, and ships repositories. For agents: `cargo formal help` gives the tools as JSON, and each answers with one JSON object.
+-- Checks AnTT proofs, Z3 models and generated files, attacks them, and ships repositories. For agents: `cargo formal help` lists the tools, which say only what the next step needs. Claude Code runs the checks by itself, after edits and before it stops, and hears of them only if something is wrong (`.claude/settings.json`).
 --
 -- A verdict holds as far as AnTT (a research release), Z3 and this tool can be trusted. Whether a comment says what its theorem says isn't checked. How documents are made: {{file src/docs.rs}}. How attacks are written: {{file src/attack.rs}}.
 
 --@doc AGENTS.md 10
--- `cargo formal help` gives the tools as JSON. Use them, and not files that say "Generated". After a change: `cargo formal release MESSAGE`. Write tools in Rust.
+-- `cargo formal help` lists the tools. Use them, and not files that say "Generated". After a change: `cargo formal release MESSAGE`. Write tools in Rust.
 
 --@doc CLAUDE.md 10
 -- @AGENTS.md

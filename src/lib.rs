@@ -1,12 +1,13 @@
 //! Checks formal specifications, and generates documents and code from them.
 //!
 //! A repository that uses this has a program of one line, `fn main() -> ExitCode { formal::main() }`,
-//! and the alias `cargo formal` for it. `cargo formal help` lists the tools. They answer in JSON.
+//! and the alias `cargo formal` for it. `cargo formal help` lists the tools. They say only what the caller needs.
 
 mod attack;
 mod builds;
 mod check;
 mod docs;
+mod hook;
 #[rustfmt::skip]
 mod rules;
 mod setup;
@@ -17,13 +18,11 @@ use std::error::Error;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-use serde_json::{Value, json};
-
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// One tool per line: what to write, and what it does.
-const TOOLS: [(&str, &str); 17] = [
-    ("status", "the state of this repository, and what to do next"),
+const TOOLS: [(&str, &str); 18] = [
+    ("status", "what isn't as usual here; a session starts with it"),
     ("check [--fresh]", "prove the specs, run Z3, compare the generated files; --fresh ignores the last result"),
     ("attack", "break copies of the specs as spec/attacks.txt says, and see that check notices"),
     ("gen", "write the files that the formal sources define"),
@@ -45,33 +44,36 @@ const TOOLS: [(&str, &str); 17] = [
     ("worktree new NAME", "a branch in its own folder, with the shared provers"),
     ("worktree list", "the open worktrees"),
     ("worktree remove NAME", "remove a worktree without uncommitted work; keeps an unmerged branch"),
+    ("hook", "for Claude Code, which runs it by itself"),
     ("help", "this list"),
 ];
 
-/// Prints one JSON object: what was done, or `error`, with the command that helps as `next` if there is one.
+/// Prints a line of what the caller needs to go on, and nothing if that is nothing. What is wrong comes with the
+/// command that helps, if there is one. A hook hands errors to the agent by the exit code 2 and the error output.
 pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match dispatch(&args) {
         Ok(done) => {
-            println!("{done}");
+            if !done.is_empty() {
+                println!("{done}");
+            }
             ExitCode::SUCCESS
         }
+        Err(error) if args == ["hook"] => {
+            eprintln!("{error}");
+            ExitCode::from(2)
+        }
         Err(error) => {
-            let error = error.to_string();
-            let (error, next) = error.split_once("\nnext: ").unwrap_or((&error, ""));
-            println!(
-                "{}",
-                if next.is_empty() { json!({"error": error}) } else { json!({"error": error, "next": next}) }
-            );
+            println!("error: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn dispatch(args: &[&str]) -> Result<Value> {
+fn dispatch(args: &[&str]) -> Result<String> {
     if matches!(args, [] | ["help"]) {
-        return Ok(TOOLS.iter().map(|(call, does)| (call.to_string(), json!(does))).collect());
+        return Ok(TOOLS.map(|(call, does)| format!("{call}: {does}")).join("\n"));
     }
     let here = std::env::current_dir()?;
     let folders = |list: &[&str]| -> Result<Vec<_>> {
@@ -88,6 +90,7 @@ fn dispatch(args: &[&str]) -> Result<Value> {
     }
     match args {
         ["status"] => status(),
+        ["hook"] => hook::hook(),
         ["check"] => check::check(false),
         ["check", "--fresh"] => check::check(true),
         ["attack"] => attack::attack(),
@@ -111,21 +114,25 @@ fn dispatch(args: &[&str]) -> Result<Value> {
     }
 }
 
-fn status() -> Result<Value> {
+/// What isn't as usual. Nothing, if all is.
+fn status() -> Result<String> {
     let git = |args: &[&str]| output(Command::new("git").args(args));
-    let large = builds::too_large()?;
-    let large: Vec<_> =
-        large.iter().map(|(target, mib)| json!({"folder": target.display().to_string(), "mib": mib})).collect();
-    let next = match setup::installed() {
-        Err(_) => "setup",
-        Ok(()) if !large.is_empty() => "clean",
-        Ok(()) => "check",
-    };
-    Ok(json!({
-        "branch": git(&["branch", "--show-current"])?, "uncommitted": git(&["status", "--short"])?.lines().count(),
-        "free_mib": setup::free_mib()?, "worktrees": worktree::list()?, "large_builds": large,
-        "next": format!("cargo formal {next}"),
-    }))
+    let mut lines = Vec::new();
+    if setup::installed().is_err() {
+        lines.push("the provers are missing: cargo formal setup".to_string());
+    }
+    let branch = git(&["branch", "--show-current"])?;
+    if branch != rules::BASE_BRANCH {
+        lines.push(format!("on branch {branch}"));
+    }
+    let changed = git(&["status", "--short"])?;
+    if !changed.is_empty() {
+        lines.push(format!("uncommitted:\n{changed}"));
+    }
+    if !builds::too_large()?.is_empty() || setup::free_mib()? < rules::MIN_FREE_MIB {
+        lines.push("the disk fills up: cargo formal clean".to_string());
+    }
+    Ok(lines.join("\n"))
 }
 
 /// Runs a command that has to succeed, and shows what it prints.

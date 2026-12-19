@@ -18,8 +18,6 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::{fs, iter, thread};
 
-use serde_json::{Value, json};
-
 use crate::{Result, output};
 
 const ATTACKS: &str = "spec/attacks.txt";
@@ -71,7 +69,7 @@ fn check(folder: &Path, files: &[(String, Vec<u8>)]) -> Result<Output> {
     Ok(Command::new(std::env::current_exe()?).arg("check").env("FORMAL_ROOT", folder).output()?)
 }
 
-pub fn attack() -> Result<Value> {
+pub fn attack() -> Result<String> {
     let copies = std::env::current_dir()?.join("target/attack");
     if copies.exists() {
         fs::remove_dir_all(&copies)?;
@@ -112,7 +110,7 @@ pub fn attack() -> Result<Value> {
         }
     }
     if missed.is_empty() {
-        return Ok(json!({"ok": "attack", "caught": attacks.len()}));
+        return Ok(format!("ok: {} caught", attacks.len()));
     }
     Err(format!("{} attacks got through: {}", missed.len(), missed.join(", ")).into())
 }

@@ -27,9 +27,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use serde_json::{Value, json};
-
-use crate::{Result, files, output, setup};
+use crate::{Result, files, hook, output, setup};
 
 pub const SPECS: &str = "spec/antt/src";
 /// Marks a module that becomes a Rust file.
@@ -38,9 +36,15 @@ const RUST: &str = "--@rust ";
 /// Where blocks may stand, and how a comment starts there.
 const SOURCES: [(&str, &str); 4] = [("antt", "--"), ("smt2", ";"), ("rt", "//"), ("rs", "//")];
 
-pub fn generate() -> Result<Value> {
+pub fn generate() -> Result<String> {
     setup::installed()?;
     let mut written = Vec::new();
+    let (settings, hooks) = hook::SETTINGS;
+    if !Path::new(settings).exists() {
+        fs::create_dir_all(".claude")?;
+        fs::write(settings, hooks)?;
+        written.push(settings.to_string());
+    }
     for (path, text) in outputs()? {
         if fs::read_to_string(&path).ok().as_ref() != Some(&text) {
             if let Some(folder) = Path::new(&path).parent() {
@@ -50,7 +54,7 @@ pub fn generate() -> Result<Value> {
             written.push(path);
         }
     }
-    Ok(json!({"ok": "gen", "written": written}))
+    Ok(written.iter().map(|path| format!("wrote {path}")).collect::<Vec<_>>().join("\n"))
 }
 
 /// The text of every generated file, by path.

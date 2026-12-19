@@ -3,8 +3,6 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use serde_json::{Value, json};
-
 use crate::{Result, output, rules, setup};
 
 /// The main checkout, also when this runs in a worktree.
@@ -23,7 +21,7 @@ fn worktrees() -> Result<Vec<(String, String)>> {
     Ok(entries.collect())
 }
 
-pub fn new(name: &str) -> Result<Value> {
+pub fn new(name: &str) -> Result<String> {
     if name.is_empty()
         || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || name.starts_with('-')
@@ -44,15 +42,15 @@ pub fn new(name: &str) -> Result<Value> {
     let base = if fetched { format!("origin/{}", rules::BASE_BRANCH) } else { rules::BASE_BRANCH.to_string() };
     output(Command::new("git").args(["worktree", "add", "-q", "--no-track", "-b", &branch]).arg(&folder).arg(&base))?;
     setup::link(&folder)?;
-    Ok(json!({"ok": "worktree new", "branch": branch, "from": base, "folder": folder.display().to_string()}))
+    Ok(format!("cd {}", folder.display()))
 }
 
-pub fn list() -> Result<Value> {
-    let show = |(folder, branch): (String, String)| json!({"folder": folder, "branch": branch});
-    Ok(worktrees()?.into_iter().map(show).collect())
+pub fn list() -> Result<String> {
+    let show = |(folder, branch): (String, String)| format!("{branch} {folder}");
+    Ok(worktrees()?.into_iter().map(show).collect::<Vec<_>>().join("\n"))
 }
 
-pub fn remove(name: &str) -> Result<Value> {
+pub fn remove(name: &str) -> Result<String> {
     let root = main_checkout()?;
     let folder = root.join(rules::WORKTREE_FOLDER).join(name);
     let branch = format!("{}{name}", rules::BRANCH_PREFIX);
@@ -62,5 +60,5 @@ pub fn remove(name: &str) -> Result<Value> {
     // Without --force, git refuses to delete uncommitted work.
     output(Command::new("git").arg("-C").arg(&root).args(["worktree", "remove"]).arg(&folder))?;
     let merged = output(Command::new("git").arg("-C").arg(&root).args(["branch", "-d", &branch])).is_ok();
-    Ok(json!({"ok": "worktree remove", "branch": branch, "branch_kept": !merged}))
+    Ok(if merged { "ok".into() } else { format!("ok, and kept {branch}, which isn't merged") })
 }

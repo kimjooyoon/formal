@@ -2,6 +2,6 @@
 
 # formal
 
-Checks AnTT proofs, Z3 models and generated files, attacks them, and ships repositories. For agents: `cargo formal help` gives the tools as JSON, and each answers with one JSON object.
+Checks AnTT proofs, Z3 models and generated files, attacks them, and ships repositories. For agents: `cargo formal help` lists the tools, which say only what the next step needs. Claude Code runs the checks by itself, after edits and before it stops, and hears of them only if something is wrong (`.claude/settings.json`).
 
 A verdict holds as far as AnTT (a research release), Z3 and this tool can be trusted. Whether a comment says what its theorem says isn't checked. How documents are made: [src/docs.rs](src/docs.rs). How attacks are written: [src/attack.rs](src/attack.rs).

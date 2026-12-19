@@ -10,8 +10,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde_json::{Value, json};
-
 use crate::{Result, builds, output, rules, run};
 
 pub const ANTT: &str = ".tools/antt";
@@ -91,7 +89,7 @@ pub fn installed() -> Result<()> {
     link(Path::new("."))
 }
 
-pub fn setup() -> Result<Value> {
+pub fn setup() -> Result<String> {
     if installed().is_err() {
         let (name, sha256, ..) = platform().map_err(|e| format!("{e}\nnext: cargo formal setup --build"))?;
         let url = format!("{}/checker-{}/{name}.tar.gz", rules::PACKAGES, rules::RATTLE_COMMIT);
@@ -102,11 +100,11 @@ pub fn setup() -> Result<Value> {
         fs::remove_file(package)?;
         install(&made)?;
     }
-    Ok(json!({"ok": "setup"}))
+    Ok("ok".into())
 }
 
 /// Makes the provers' folder from the sources.
-pub fn build() -> Result<Value> {
+pub fn build() -> Result<String> {
     let (free, memory) = (free_mib()?, memory_mib()?);
     if free < rules::MIN_FREE_MIB {
         return Err(format!("{free} MiB of disk are free, and {} are needed", rules::MIN_FREE_MIB).into());
@@ -151,19 +149,19 @@ pub fn build() -> Result<Value> {
     run(Command::new("cp").arg("-RL").args(kept).arg(made.join("rattle/antt")))?;
     install(&made)?;
     fs::remove_dir_all(work)?;
-    Ok(json!({"ok": "setup --build"}))
+    Ok("ok".into())
 }
 
 /// Makes the package that `setup` downloads.
-pub fn pack() -> Result<Value> {
+pub fn pack() -> Result<String> {
     installed()?;
     let package = Path::new("target").join(format!("{}.tar.gz", platform()?.0));
     run(Command::new("tar").arg("-czf").arg(&package).arg("-C").arg(home()?).arg("."))?;
-    Ok(json!({"ok": "pack", "sha256": sum(&package)?, "file": package.display().to_string()}))
+    Ok(format!("{} {}", sum(&package)?, package.display()))
 }
 
 /// Deletes large builds, and the provers of other versions, which `setup` gets again in seconds.
-pub fn clean() -> Result<Value> {
+pub fn clean() -> Result<String> {
     let builds = builds::clean()?;
     let mut provers = Vec::new();
     for entry in fs::read_dir(cache()?)? {
@@ -171,11 +169,14 @@ pub fn clean() -> Result<Value> {
         let version = path.file_name().is_some_and(|name| name.len() == rules::RATTLE_COMMIT.len());
         if version && path != home()? {
             fs::remove_dir_all(&path)?;
-            provers.push(path.display().to_string());
+            provers.push(format!("deleted {}", path.display()));
         }
     }
     run(Command::new("git").args(["worktree", "prune"]))?;
-    Ok(json!({"ok": "clean", "builds": builds, "provers": provers, "free_mib": free_mib()?}))
+    Ok({
+        let done = [builds, provers].concat();
+        format!("{}\n{} MiB are free", done.join("\n"), free_mib()?).trim().into()
+    })
 }
 
 pub fn free_mib() -> Result<u64> {

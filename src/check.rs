@@ -8,19 +8,17 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 
-use serde_json::{Value, json};
-
 use crate::{Result, docs, files, setup};
 
 /// Holds the fingerprint of the last state that passed.
 const PASSED: &str = "target/passed";
 
 /// Unless `fresh`, a state that has passed on this machine passes again unread, and AnTT uses its cache.
-pub fn check(fresh: bool) -> Result<Value> {
+pub fn check(fresh: bool) -> Result<String> {
     setup::installed()?;
     let state = fingerprint()?;
     if !fresh && fs::read_to_string(PASSED).is_ok_and(|passed| passed == state) {
-        return Ok(json!({"ok": "check", "unchanged": true}));
+        return Ok("ok".into());
     }
     let models = files(Path::new("spec"), "smt2")?;
     let problems = thread::scope(|scope| {
@@ -34,7 +32,7 @@ pub fn check(fresh: bool) -> Result<Value> {
     }
     fs::create_dir_all("target")?;
     fs::write(PASSED, state)?;
-    Ok(json!({"ok": "check", "models": models.len()}))
+    Ok("ok".into())
 }
 
 /// Errors as text, which can pass between threads.

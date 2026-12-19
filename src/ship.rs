@@ -8,8 +8,6 @@ use std::process::Command;
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
-
 use crate::{Result, attack, builds, check, docs, output, rules};
 
 const CLIPPY: [&str; 8] =
@@ -20,7 +18,7 @@ fn git(folder: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// Runs Cargo, and gives its time and what it compiled, or else what is wrong.
-fn cargo(folder: &Path, config: Option<&str>, args: &[&str]) -> Result<Value> {
+fn cargo(folder: &Path, config: Option<&str>, args: &[&str]) -> Result<String> {
     let mut command = Command::new("cargo");
     command.current_dir(folder).args(args.first());
     if let Some(config) = config {
@@ -43,34 +41,32 @@ fn cargo(folder: &Path, config: Option<&str>, args: &[&str]) -> Result<Value> {
     let news: Vec<&str> = text.lines().filter(is_news).collect();
     if output.status.success() {
         let seconds = start.elapsed().as_millis() as f64 / 1000.0;
-        return Ok(json!({"cargo": args[0], "seconds": seconds, "compiled": compiled}));
+        return Ok(format!("{} {seconds} s {}", args[0], compiled.join(" ")).trim_end().into());
     }
     let news = news[..news.len().min(80)].join("\n");
     Err(format!("cargo {} in {}\n{news}", args[0], folder.display()).into())
 }
 
 /// Checks the Rust code here, if there is more than this tool.
-pub fn test(folder: &Path, config: Option<&str>) -> Result<Value> {
-    let mut done = json!({"ok": "test", "folder": folder.canonicalize()?.display().to_string()});
+pub fn test(folder: &Path, config: Option<&str>) -> Result<String> {
     if !folder.join("src").exists() {
-        return Ok(done);
+        return Ok("ok".into());
     }
     // What passed on this machine, or in an earlier run of the CI, passes again.
     let (state, tested) = (code(folder)?, folder.join("target/tested"));
     if config.is_none() {
         if fs::read_to_string(&tested).is_ok_and(|tested| tested == state) {
-            done["unchanged"] = true.into();
-            return Ok(done);
+            return Ok("ok".into());
         }
         cargo(folder, None, &["fmt", "--check"])?;
     }
     // (two builds in one folder would wait for each other)
     let works = [&CLIPPY[..], &["test", "--release"]].map(|args| move || cargo(folder, config, args));
-    done["builds"] = side_by_side(works.into())?.into();
+    let done = side_by_side(works.into())?;
     if config.is_none() {
         fs::write(tested, state)?;
     }
-    Ok(done)
+    Ok(format!("ok: {}", done.join(", ")))
 }
 
 /// A hash of the compiler and of every file that the tests can depend on. This tool isn't among them.
@@ -104,15 +100,15 @@ fn code(folder: &Path) -> Result<String> {
 }
 
 /// Publishes all that is here, and waits for the CI.
-pub fn ship(message: &str) -> Result<Value> {
-    let files = publish(message)?;
-    shipped(&files)
+pub fn ship(message: &str) -> Result<String> {
+    publish(message)?;
+    shipped()
 }
 
-fn shipped(files: &[String]) -> Result<Value> {
+fn shipped() -> Result<String> {
     let here = Path::new(".");
-    let (commit, ci) = (git(here, &["rev-parse", "HEAD"])?, watch(here)?);
-    Ok(json!({"ok": "ship", "repository": package(here)?, "commit": commit, "files": files, "ci": ci}))
+    let ci = watch(here)?;
+    Ok(format!("ok: {} {}, CI {ci} s", package(here)?, git(here, &["rev-parse", "--short", "HEAD"])?))
 }
 
 /// Commits and pushes all that is here. Gives the changed files.
@@ -122,7 +118,7 @@ fn publish(message: &str) -> Result<Vec<String>> {
 }
 
 /// Generates and checks all that is here.
-fn prepare() -> Result<Value> {
+fn prepare() -> Result<String> {
     let here = Path::new(".");
     git(here, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
     let base = format!("origin/{}", rules::BASE_BRANCH);
@@ -133,7 +129,7 @@ fn prepare() -> Result<Value> {
     cargo(here, None, &["fmt"])?;
     let works = [check_here, attack::attack, || test(Path::new("."), None)];
     side_by_side(works.map(|work| move || work()).into())?;
-    Ok(json!({"ok": "checks"}))
+    Ok("ok".into())
 }
 
 fn push(message: &str) -> Result<Vec<String>> {
@@ -151,54 +147,53 @@ fn push(message: &str) -> Result<Vec<String>> {
     Ok(files)
 }
 
-fn check_here() -> Result<Value> {
+fn check_here() -> Result<String> {
     check::check(false)
 }
 
 /// Does all of these at once, and gives what they did, or else every error.
-fn side_by_side<W: FnOnce() -> Result<Value> + Send>(works: Vec<W>) -> Result<Vec<Value>> {
-    let results: Vec<std::result::Result<Value, String>> = thread::scope(|scope| {
+fn side_by_side<W: FnOnce() -> Result<String> + Send>(works: Vec<W>) -> Result<Vec<String>> {
+    let results: Vec<std::result::Result<String, String>> = thread::scope(|scope| {
         let running: Vec<_> = works.into_iter().map(|work| scope.spawn(|| work().map_err(|e| e.to_string()))).collect();
         running.into_iter().map(|work| work.join().expect("no panic")).collect()
     });
     let errors: Vec<String> = results.iter().filter_map(|result| result.as_ref().err().cloned()).collect();
-    let done: Vec<Value> = results.into_iter().flatten().filter(|done| !done.is_null()).collect();
+    let done: Vec<String> = results.into_iter().flatten().collect();
     match errors.join("\n") {
         none if none.is_empty() => Ok(done),
         errors if done.is_empty() => Err(errors.into()),
-        errors => Err(format!("{errors}\nbut this worked: {}", json!(done)).into()),
+        errors => Err(format!("{errors}\nbut this worked: {}", done.join(", ")).into()),
     }
 }
 
 /// Ships other repositories, each with its own version of this tool.
-pub fn ship_all(message: &str, folders: Vec<PathBuf>) -> Result<Value> {
+pub fn ship_all(message: &str, folders: Vec<PathBuf>) -> Result<String> {
     let ship = |folder: PathBuf| move || ship_there(&folder, message);
-    Ok(json!({"ok": "ship", "repositories": side_by_side(folders.into_iter().map(ship).collect())?}))
+    Ok(side_by_side(folders.into_iter().map(ship).collect())?.join("\n"))
 }
 
-fn ship_there(folder: &Path, message: &str) -> Result<Value> {
+fn ship_there(folder: &Path, message: &str) -> Result<String> {
     let ship = ["formal", "ship", message];
     let output = Command::new("cargo").current_dir(folder).env_remove("FORMAL_ROOT").args(ship).output()?;
     let said = String::from_utf8_lossy(&output.stdout);
-    match serde_json::from_str::<Value>(said.trim()) {
-        Ok(done) if output.status.success() => Ok(done),
-        Ok(failed) => Err(format!("{}: {}", folder.display(), failed["error"].as_str().unwrap_or_default()).into()),
-        Err(_) => Err(format!("{}: {said}{}", folder.display(), String::from_utf8_lossy(&output.stderr)).into()),
+    if output.status.success() {
+        return Ok(said.trim().into());
     }
+    let errors = String::from_utf8_lossy(&output.stderr);
+    Err(format!("{}: {said}{errors}", folder.display()).trim().into())
 }
 
 /// The whole way of a change: the repositories that use this one work with it, it is on GitHub, and they have it.
-pub fn release(message: &str, with: &[PathBuf]) -> Result<Value> {
+pub fn release(message: &str, with: &[PathBuf]) -> Result<String> {
     are_clean(&users()?.1, with)?;
-    let mut done = side_by_side(vec![try_users as fn() -> Result<Value>, prepare])?;
-    let tried = done.swap_remove(0);
-    let files = push(message)?;
+    side_by_side(vec![try_users as fn() -> Result<String>, prepare])?;
+    push(message)?;
 
     // The users are tested already, so they don't wait for the CI of this one.
-    let works: [Box<dyn FnOnce() -> Result<Value> + Send>; 2] =
-        [Box::new(|| shipped(&files)), Box::new(|| Ok(spread(message, with)?["repositories"].take()))];
+    let works: [Box<dyn FnOnce() -> Result<String> + Send>; 2] =
+        [Box::new(shipped), Box::new(|| spread(message, with))];
     let done = side_by_side(works.into())?;
-    Ok(json!({"ok": "release", "tried": tried["repositories"], "ship": done[0], "spread": done[1]}))
+    Ok(done.join("\n"))
 }
 
 /// Repositories with uncommitted work, unless they are among those whose work belongs to this change.
@@ -216,7 +211,7 @@ fn are_clean(folders: &[PathBuf], with: &[PathBuf]) -> Result<()> {
 }
 
 /// Waits for what GitHub runs for the commit that is here.
-fn watch(folder: &Path) -> Result<Value> {
+fn watch(folder: &Path) -> Result<String> {
     let (url, commit) = (git(folder, &["remote", "get-url", "origin"])?, git(folder, &["rev-parse", "HEAD"])?);
     let name = url.trim_start_matches("https://github.com/").trim_end_matches(".git").to_string();
     let owner = name.split('/').next().unwrap_or_default();
@@ -242,11 +237,9 @@ fn watch(folder: &Path) -> Result<Value> {
             if runs.is_empty() {
                 return Err(format!("{name}: no CI started for {commit}").into());
             }
-            let shown = runs
-                .iter()
-                .map(|run| json!({"workflow": run[3], "result": run[1], "seconds": run[4].parse::<u64>().ok()}));
             let Some(failed) = runs.iter().find(|run| !["success", "skipped"].contains(&run[1])) else {
-                return Ok(shown.collect());
+                let slowest = runs.iter().filter_map(|run| run[4].parse::<u64>().ok()).max();
+                return Ok(slowest.unwrap_or_default().to_string());
             };
             let log = gh(&["run", "view", failed[2], "--log-failed"])?;
             let lines: Vec<&str> = log.lines().map(|line| line.rsplit('\t').next().unwrap_or(line)).collect();
@@ -278,7 +271,7 @@ fn package(folder: &Path) -> Result<String> {
 }
 
 /// Tests every repository that uses this one with what is here now, before it is pushed.
-pub fn try_users() -> Result<Value> {
+pub fn try_users() -> Result<String> {
     let (url, users) = users()?;
     let here = Path::new(".").canonicalize()?;
     let config = format!("patch.\"{url}\".{}.path={:?}", package(&here)?, here.display().to_string());
@@ -289,14 +282,14 @@ pub fn try_users() -> Result<Value> {
             let before = fs::read(&lock)?;
             let result = test(&user, Some(&config));
             fs::write(&lock, before)?;
-            result.map(|_| json!(user.display().to_string()))
+            result.map(|_| user.display().to_string())
         }
     };
-    Ok(json!({"ok": "try", "repositories": side_by_side(users.into_iter().map(try_one).collect())?}))
+    Ok(format!("ok: {}", side_by_side(users.into_iter().map(try_one).collect())?.join(" ")))
 }
 
 /// Moves every repository that uses this one to the commit that is here, and ships it.
-pub fn spread(message: &str, with: &[PathBuf]) -> Result<Value> {
+pub fn spread(message: &str, with: &[PathBuf]) -> Result<String> {
     let here = Path::new(".").canonicalize()?;
     let commit = git(&here, &["rev-parse", "HEAD"])?;
     if git(&here, &["branch", "-r", "--contains", &commit])?.is_empty() {
@@ -313,11 +306,11 @@ pub fn spread(message: &str, with: &[PathBuf]) -> Result<Value> {
     };
     let users = users()?.1;
     are_clean(&users, with)?;
-    Ok(json!({"ok": "spread", "repositories": side_by_side(users.into_iter().map(update).collect())?}))
+    Ok(side_by_side(users.into_iter().map(update).collect())?.join("\n"))
 }
 
 /// Makes a repository next to this one, with the same setup. Nothing is published.
-pub fn new(name: &str, description: &str) -> Result<Value> {
+pub fn new(name: &str, description: &str) -> Result<String> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
         return Err(format!("{name}: use lowercase letters, digits and dashes").into());
     }
@@ -368,8 +361,7 @@ pub fn new(name: &str, description: &str) -> Result<Value> {
     git(&folder, &["remote", "add", "origin", &format!("{owner}/{name}")])?;
     let formal = ["formal", "gen"];
     output(Command::new("cargo").current_dir(&folder).env_remove("FORMAL_ROOT").args(formal))?;
-    let next = format!("make {owner}/{name} on GitHub, then cargo formal ship MESSAGE");
-    Ok(json!({"ok": "new", "folder": folder.display().to_string(), "next": next}))
+    Ok(format!("{}\nnext: make {owner}/{name} on GitHub, then cargo formal ship MESSAGE", folder.display()))
 }
 
 /// The tools are a package of their own, so that tests of the code don't compile them.

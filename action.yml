@@ -43,6 +43,7 @@ runs:
         # The Rust code and the specifications have nothing to do with each other.
         "$tool" test & rust=$!
         "$tool" setup
+        "$tool" attack & attack=$!
         "$tool" check --fresh
-        "$tool" attack
+        wait $attack
         wait $rust
