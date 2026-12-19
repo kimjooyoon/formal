@@ -145,9 +145,9 @@ pub fn build() -> Result<()> {
     fs::rename(source.join("target/release/antt"), made.join("antt"))?;
     fs::rename(work.join("z3/z3_solver-5.5.0.0.data/data/bin/z3"), made.join("z3"))?;
     run(Command::new("chmod").arg("+x").arg(made.join("z3")))?;
-    for kept in ["lib", "LICENSE", "NOTICE.md"] {
-        fs::rename(source.join(kept), made.join("rattle/antt").join(kept))?;
-    }
+    // (-L: some of the library's files are links to others outside it)
+    let kept = ["lib", "LICENSE", "NOTICE.md"].map(|kept| source.join(kept));
+    run(Command::new("cp").arg("-RL").args(kept).arg(made.join("rattle/antt")))?;
     install(&made)?;
     fs::remove_dir_all(work)?;
     println!("ok: built the provers");

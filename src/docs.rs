@@ -166,9 +166,17 @@ fn definition(name: &str) -> Result<(String, &str)> {
     if declared { Ok((file, name)) } else { Err(format!("{file} doesn't declare {name}").into()) }
 }
 
-/// What AnTT computes for `MODULE.NAME`: a number, or a string in quotes.
+/// The value of `MODULE.NAME`: a number, or a string in quotes. AnTT computes it, unless its
+/// definition is one already. (`check` has AnTT accept the file in any case.)
 fn value(name: &str) -> Result<String> {
     let (file, name) = definition(name)?;
+    let text = fs::read_to_string(&file)?;
+    let written = text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(" = ")).unwrap_or("");
+    let quoted = written.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'));
+    let number = !written.is_empty() && written.bytes().all(|b| b.is_ascii_digit());
+    if number || quoted.is_some_and(|inside| !inside.contains(['"', '\\'])) {
+        return Ok(written.to_string());
+    }
     output(Command::new(setup::ANTT).args(["nf", &file, name]))
 }
 
