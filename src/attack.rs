@@ -100,6 +100,22 @@ fn state(files: &[(String, Vec<u8>)]) -> Result<String> {
     Ok(format!("{:016x}", hasher.finish()))
 }
 
+/// Whether the tests missed this attack, and what to say of it. Nothing, if it couldn't be tried.
+fn judged(attack: &Attack, (passed, why): &(bool, String)) -> Option<(bool, Option<String>)> {
+    let name = &attack.name;
+    // (code that isn't compiled says nothing about the tests)
+    let is_broken = !passed && why.starts_with("error") && !why.contains("test failed");
+    match (attack.at.is_some(), *passed) {
+        // (a mistake that the compiler sees needs no test)
+        (true, _) if is_broken => None,
+        (_, true) => Some((true, Some(format!("{name}: NOT noticed")))),
+        // (who wrote no attack needn't read what came of it)
+        (true, false) => Some((false, None)),
+        (false, false) if is_broken => Some((true, Some(format!("{name}: NOT tested, {why}")))),
+        (false, false) => Some((false, Some(format!("{name}: {why}")))),
+    }
+}
+
 /// Breaks the code in a copy under `target/`, one attack after another, and says which tests notice. The copy keeps its
 /// build, so that each takes only what it changes.
 pub fn weaken(attacks: &[Attack]) -> Result<String> {
@@ -157,27 +173,13 @@ pub fn weaken(attacks: &[Attack]) -> Result<String> {
         put(&attack.file, attack.apply(&text)?.as_bytes())?;
         let result = test(most);
         put(&attack.file, text.as_bytes())?;
-        let result = result?;
-        // (a mistake that the compiler sees needs no test)
-        if attack.at.is_some() && result.1.starts_with("error") && !result.1.contains("test failed") {
-            skipped += 1;
-            continue;
+        match judged(attack, &result?) {
+            None => skipped += 1,
+            Some((is_missed, line)) => {
+                missed += usize::from(is_missed);
+                lines.extend(line);
+            }
         }
-        lines.push(match result {
-            (true, _) => format!("{}: NOT noticed", attack.name),
-            // (code that isn't compiled says nothing about the tests)
-            (false, why) if why.starts_with("error[") || why.starts_with("error:") && !why.contains("test failed") => {
-                format!("{}: NOT tested, {why}", attack.name)
-            }
-            (false, why) => {
-                // (who wrote no attack needn't read what came of it)
-                if attack.at.is_none() {
-                    lines.push(format!("{}: {why}", attack.name));
-                }
-                continue;
-            }
-        });
-        missed += 1;
     }
     let (lines, tried) = (lines.join("\n"), attacks.len() - skipped);
     if missed == 0 {
@@ -238,4 +240,33 @@ pub fn attack() -> Result<String> {
         return Ok(format!("ok: {} caught", attacks.len()));
     }
     Err(format!("{} attacks got through: {}", missed.len(), missed.join(", ")).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_attack_gets_its_verdict() {
+        let written = Attack { name: "a".into(), ..Attack::default() };
+        let made = Attack { name: "a".into(), at: Some((0, String::new())), ..Attack::default() };
+        let said = |line: &str| Some(line.to_string());
+        for (passed, why, of_written, of_made) in [
+            (true, "", Some((true, said("a: NOT noticed"))), Some((true, said("a: NOT noticed")))),
+            (false, "tests::b", Some((false, said("a: tests::b"))), Some((false, None))),
+            (false, "error[E1]: x", Some((true, said("a: NOT tested, error[E1]: x"))), None),
+            (false, "error: test failed", Some((false, said("a: error: test failed"))), Some((false, None))),
+        ] {
+            let result = (passed, why.to_string());
+            assert_eq!((judged(&written, &result), judged(&made, &result)), (of_written, of_made), "{why}");
+        }
+    }
+
+    #[test]
+    fn attacks_are_read_and_applied() {
+        let attacks = parse("attack f: one\n- a\n- b\n+ c\nattack f: two\n+ end\n").unwrap();
+        assert_eq!(attacks[0].apply("x\na\nb\na\nb\n").unwrap(), "x\nc\na\nb\n", "only the first");
+        assert_eq!(attacks[1].apply("x\n").unwrap(), "x\n\nend\n");
+        assert!(attacks[0].apply("a\n").is_err() && parse("attack f: one\n* a").is_err());
+    }
 }

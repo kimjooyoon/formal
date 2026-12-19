@@ -41,7 +41,7 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "these tools by purpose: how often each is used, fails and how long it takes, and which of them to improve",
             ),
             ("tools reset NAME", "count anew how a tool does, after it was improved"),
-            ("help", "this list"),
+            ("help [NAME]", "the tools, or how to call one"),
         ],
     ),
     (
@@ -105,7 +105,7 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
             ("worktree remove NAME", "remove a worktree without uncommitted work; keeps an unmerged branch"),
         ],
     ),
-    ("by itself", &[("hook", "for Claude Code, which runs it by itself")]),
+    ("run by itself", &[("hook", "for Claude Code, which runs it by itself")]),
 ];
 
 /// Prints a line of what the caller needs to go on, and nothing if that is nothing. What is wrong comes with the
@@ -135,13 +135,8 @@ pub fn main() -> ExitCode {
 }
 
 fn dispatch(args: &[&str]) -> Result<String> {
-    if matches!(args, [] | ["help"]) {
-        return Ok(TOOLS
-            .map(|(purpose, tools)| {
-                let tools: Vec<String> = tools.iter().map(|(call, does)| format!("{call}: {does}")).collect();
-                format!("to {purpose}:\n{}", tools.join("\n"))
-            })
-            .join("\n"));
+    if let [] | ["help", ..] = args {
+        return help(args.get(1).copied());
     }
     let here = std::env::current_dir()?;
     let folders = |list: &[&str]| -> Result<Vec<_>> {
@@ -165,9 +160,29 @@ fn dispatch(args: &[&str]) -> Result<String> {
     }
 }
 
+/// The tools by purpose, or how to call this one.
+fn help(name: Option<&str>) -> Result<String> {
+    let Some(name) = name else {
+        let names = |tools: &[(&'static str, &str)]| {
+            let mut names: Vec<&str> = tools.iter().map(|(call, _)| first(call)).collect();
+            names.dedup();
+            names.join(" ")
+        };
+        let lines = TOOLS.map(|(purpose, tools)| format!("to {purpose}: {}", names(tools)));
+        return Ok(format!("{}\nhelp NAME: how to call one of them, and what it does", lines.join("\n")));
+    };
+    let about = |(call, does): &(&str, &str)| (first(call) == name).then(|| format!("{call}: {does}"));
+    let lines: Vec<String> = TOOLS.iter().flat_map(|(_, tools)| tools.iter().filter_map(about)).collect();
+    if lines.is_empty() { Err(format!("no tool {name}").into()) } else { Ok(lines.join("\n")) }
+}
+
+/// The name in a call.
+fn first(call: &str) -> &str {
+    call.split(' ').next().unwrap_or(call)
+}
+
 /// The purpose and the name of each tool.
 fn names() -> impl Iterator<Item = (&'static str, &'static str)> {
-    let first = |call: &'static str| call.split(' ').next().unwrap_or(call);
     let mut names: Vec<_> =
         TOOLS.iter().flat_map(|(purpose, tools)| tools.iter().map(move |(call, _)| (*purpose, first(call)))).collect();
     names.dedup();
@@ -278,4 +293,23 @@ fn files(folder: &Path, extension: &str) -> Result<Vec<String>> {
     }
     found.sort();
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_names_every_tool_once() {
+        let all = help(None).unwrap();
+        for (purpose, name) in names() {
+            let is_there =
+                |line: &str| line.starts_with(&format!("to {purpose}:")) && line.split(' ').any(|word| word == name);
+            assert_eq!(all.lines().filter(|line| is_there(line)).count(), 1, "{name}");
+            let how = help(Some(name)).unwrap();
+            assert!(how.lines().all(|line| first(line).trim_end_matches(':') == name), "{how}");
+        }
+        assert_eq!(all.matches(" worktree").count(), 1);
+        assert!(help(Some("nothing")).is_err());
+    }
 }
