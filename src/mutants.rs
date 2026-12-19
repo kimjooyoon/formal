@@ -38,11 +38,10 @@ pub fn since(folder: &Path, commit: &str, most: usize) -> Result<Vec<Attack>> {
     }
     // (evenly, so that no part of the change is left out)
     let (count, step) = (all.len(), all.len().div_ceil(most).max(1));
-    let kept = all.into_iter().enumerate().filter(|(at, _)| at % step == 0).map(|(_, attack)| attack).collect();
     if step > 1 {
         eprintln!("{count} mistakes are possible, and every {step}. is tried");
     }
-    Ok(kept)
+    Ok(all.into_iter().step_by(step).collect())
 }
 
 /// A file, and for each place that changed the first line and how many there are now.
@@ -124,8 +123,7 @@ mod tests {
 
     #[test]
     fn mistakes_are_made_where_something_changed() {
-        let folder = std::env::temp_dir().join(format!("formal-mutants-{}", std::process::id()));
-        _ = fs::remove_dir_all(&folder);
+        let folder = crate::tests::folder("mutants");
         fs::create_dir_all(folder.join("src")).unwrap();
         let write = |file: &str, text: &str| fs::write(folder.join("src").join(file), text).unwrap();
         let git = |args: &[&str]| git(&folder, args).unwrap();

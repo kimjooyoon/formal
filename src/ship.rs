@@ -6,18 +6,20 @@
 //! waits for a CI but `ci`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Error;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
+use std::{fs, iter};
 
-use crate::{Result, attack, builds, check, digest, docs, git, near, output, record, rules, tracked};
+use crate::{
+    Result, Scratch, attack, builds, check, digest, docs, git, near, output, record, rules, tracked, worktree, write,
+};
 
 /// Compiling with all optimizations takes longer than most tests. A repository whose tests compute a lot says so in its
 /// `[profile.dev]`.
-const TEST: [&str; 3] = ["test", "--config", "profile.dev.debug=false"];
+pub const TEST: [&str; 3] = ["test", "--config", "profile.dev.debug=false"];
 const CLIPPY: [&str; 8] =
     ["clippy", "--target-dir", "target/clippy", "--release", "--all-targets", "--", "-D", "warnings"];
 
@@ -34,7 +36,9 @@ pub fn cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> 
 
 fn run_cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> {
     let start = Instant::now();
-    let output = crate::cargo(folder, config, args).output()?;
+    let mut command = crate::cargo(folder, config, args);
+    let _scratch = Scratch::new(folder, format!("{}-{}", args[0], std::process::id()), &mut command)?;
+    let output = command.output()?;
     let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
     let mut compiled = Vec::new();
     let is_news = |line: &&str| {
@@ -135,7 +139,7 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     let mut given = with.to_vec();
     given.push(here.clone());
     let waves = family(&given)?;
-    let all: Vec<&PathBuf> = waves.iter().flatten().collect();
+    let all = waves.concat();
     for folder in all.iter().filter(|folder| !given.contains(folder)) {
         if !git(folder, &["status", "--short"])?.is_empty() {
             let next = "if it belongs to this, add the folder after the message";
@@ -144,15 +148,15 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     }
     let codes = || all.iter().map(|folder| own_code(folder)).collect::<Result<Vec<_>>>();
     let tested = codes()?;
-    let mut works: Vec<Box<dyn FnOnce() -> Result<String> + Send>> = Vec::new();
+    let mut works: Vec<Box<dyn FnOnce() -> Result<()> + Send>> = Vec::new();
     for folder in &all {
         // (nothing is put on top of what is broken, but what is given may be the repair)
         if !given.contains(folder) {
-            works.push(Box::new(|| watch(folder)));
+            works.push(Box::new(|| watch(folder).map(drop)));
         }
         // (one alone is tested while it is checked)
         if all.len() > 1 {
-            works.push(Box::new(|| near::test(folder, &all)));
+            works.push(Box::new(|| near::test(folder, &all).map(drop)));
         }
     }
     side_by_side(works)?;
@@ -188,14 +192,13 @@ pub fn local() -> Result<String> {
             changed.push(folder);
         }
     }
-    let all: Vec<PathBuf> = family(&changed)?.into_iter().flatten().collect();
-    let near: Vec<&PathBuf> = all.iter().collect();
-    let test = |folder: &PathBuf| Ok(format!("{} {}", package(folder)?, near::test(folder, &near)?));
-    Ok(side_by_side(near.iter().map(|folder| || test(folder)).collect())?.join("\n"))
+    let all = family(&changed)?.concat();
+    let test = |folder: &PathBuf| Ok(format!("{} {}", package(folder)?, near::test(folder, &all)?));
+    Ok(side_by_side(all.iter().map(|folder| || test(folder)).collect())?.join("\n"))
 }
 
 /// This repository and those next to it.
-fn around() -> Result<Vec<PathBuf>> {
+pub fn around() -> Result<Vec<PathBuf>> {
     let here = Path::new(".").canonicalize()?;
     let around = here.parent().ok_or("no folder around this one")?;
     let mut all: Vec<PathBuf> = builds::known()?.into_iter().filter(|folder| folder.join(".git").is_dir()).collect();
@@ -213,9 +216,8 @@ pub fn ci() -> Result<String> {
 fn from_here(command: &mut Command, shipped: &Shipped) -> Result<()> {
     command.env("CARGO_NET_GIT_FETCH_WITH_CLI", "true").env("GIT_CONFIG_COUNT", shipped.len().to_string());
     for (at, (folder, _)) in shipped.values().enumerate() {
-        let url = git(folder, &["remote", "get-url", "origin"])?;
         command.env(format!("GIT_CONFIG_KEY_{at}"), format!("url.{}.insteadOf", folder.join(".git").display()));
-        command.env(format!("GIT_CONFIG_VALUE_{at}"), url.trim_end_matches(".git"));
+        command.env(format!("GIT_CONFIG_VALUE_{at}"), address(folder)?);
     }
     Ok(())
 }
@@ -232,8 +234,8 @@ fn family(given: &[PathBuf]) -> Result<Vec<Vec<PathBuf>>> {
     for folder in all {
         // (as committed: a build with a local copy of a repository takes its address out)
         let lock = git(&folder, &["show", "HEAD:Cargo.lock"]).unwrap_or_default();
-        if let Ok(url) = git(&folder, &["remote", "get-url", "origin"]) {
-            addresses.insert(url.trim_end_matches(".git").to_string(), folder.clone());
+        if let Ok(address) = address(&folder) {
+            addresses.insert(address, folder.clone());
         }
         locks.push((folder, sources(&lock)));
     }
@@ -295,8 +297,7 @@ fn push_there(folder: &Path, shipped: &Shipped, is_tested: bool, message: &str) 
     }
     update(folder, &moved, shipped)?;
     if is_tested {
-        fs::create_dir_all(folder.join("target"))?;
-        fs::write(folder.join("target/tested"), code(folder)?)?;
+        write(&folder.join("target/tested"), code(folder)?)?;
     }
     // (if that version is this program, it needn't be built there)
     let here = sources(&fs::read_to_string("Cargo.lock")?).remove(TOOL).map(|(_, commit)| commit);
@@ -314,25 +315,14 @@ fn push_there(folder: &Path, shipped: &Shipped, is_tested: bool, message: &str) 
 }
 
 fn watched(folder: &Path) -> Result<String> {
-    let ci = watch(folder)?;
-    record::record("ci", folder, ci.parse().ok());
-    Ok(format!("ok: {} {}, CI {ci} s", package(folder)?, git(folder, &["rev-parse", "--short", "HEAD"])?))
+    let seconds = watch(folder)?;
+    record::record("ci", folder, Some(seconds as f32));
+    Ok(format!("ok: {} {}, CI {seconds} s", package(folder)?, git(folder, &["rev-parse", "--short", "HEAD"])?))
 }
 
-/// The part of `ship` for this repository alone. It doesn't wait for the CI.
+/// The part of `ship` for this repository alone: generates and checks all that is here, and pushes it. It doesn't wait
+/// for the CI.
 pub fn push(message: &str) -> Result<String> {
-    prepare()?;
-    let here = Path::new(".");
-    git(here, &["add", "-A"])?;
-    if git(here, &["diff", "--cached", "--quiet"]).is_err() {
-        git(here, &["commit", "-q", "-m", message])?;
-    }
-    git(here, &["push", "-q", "origin", &format!("HEAD:{}", rules::BASE_BRANCH)])?;
-    Ok("ok".into())
-}
-
-/// Generates and checks all that is here.
-fn prepare() -> Result<String> {
     let here = Path::new(".");
     git(here, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
     let base = format!("origin/{}", rules::BASE_BRANCH);
@@ -341,17 +331,18 @@ fn prepare() -> Result<String> {
     }
     docs::generate()?;
     cargo(here, &[], &["fmt"])?;
-    let works = [check_here, attack_here, || test(Path::new("."), &[])];
-    side_by_side(works.map(|work| move || work()).into())?;
+    let works: [fn() -> Result<String>; 3] = [
+        || record::timed("check", Path::new("."), || check::check(false)),
+        || record::timed("attack", Path::new("."), attack::attack),
+        || test(Path::new("."), &[]),
+    ];
+    side_by_side(works.into())?;
+    git(here, &["add", "-A"])?;
+    if git(here, &["diff", "--cached", "--quiet"]).is_err() {
+        git(here, &["commit", "-q", "-m", message])?;
+    }
+    git(here, &["push", "-q", "origin", &format!("HEAD:{}", rules::BASE_BRANCH)])?;
     Ok("ok".into())
-}
-
-fn check_here() -> Result<String> {
-    record::timed("check", Path::new("."), || check::check(false))
-}
-
-fn attack_here() -> Result<String> {
-    record::timed("attack", Path::new("."), attack::attack)
 }
 
 /// Does all of these at once, and gives what came of them, or else every error.
@@ -364,10 +355,21 @@ pub fn side_by_side<T: Send, W: FnOnce() -> Result<T> + Send>(works: Vec<W>) -> 
     if errors.is_empty() { Ok(results.into_iter().flatten().collect()) } else { Err(errors.join("\n").into()) }
 }
 
-/// Waits for what GitHub runs for the commit that is here.
-fn watch(folder: &Path) -> Result<String> {
-    let (url, commit) = (git(folder, &["remote", "get-url", "origin"])?, git(folder, &["rev-parse", "HEAD"])?);
-    let name = url.trim_start_matches("https://github.com/").trim_end_matches(".git").to_string();
+/// Does this for every number below `count`, so many at once, and gives what came of each.
+pub fn in_turns<T: Send>(count: usize, at_once: usize, work: &(dyn Fn(usize) -> Result<T> + Sync)) -> Result<Vec<T>> {
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        let mine = iter::repeat_with(|| next.fetch_add(1, Relaxed)).take_while(|number| *number < count);
+        mine.map(|number| Ok((number, work(number)?))).collect::<Result<Vec<_>>>()
+    };
+    let done: BTreeMap<usize, T> = side_by_side(vec![&worker; at_once])?.into_iter().flatten().collect();
+    Ok(done.into_values().collect())
+}
+
+/// Waits for what GitHub runs for the commit that is here, and gives the seconds that it took.
+fn watch(folder: &Path) -> Result<u64> {
+    let (url, commit) = (address(folder)?, git(folder, &["rev-parse", "HEAD"])?);
+    let name = url.trim_start_matches("https://github.com/");
     let owner = name.split('/').next().unwrap_or_default();
     // The account that owns the repository, if it is logged in, and not whichever is active.
     let token = output(Command::new("gh").args(["auth", "token", "-u", owner]));
@@ -376,7 +378,7 @@ fn watch(folder: &Path) -> Result<String> {
         if let Ok(token) = &token {
             command.env("GH_TOKEN", token);
         }
-        output(command.args(args).args(["-R", &name]))
+        output(command.args(args).args(["-R", name]))
     };
     const ROW: &str = r#".[] | [.status, .conclusion, .databaseId, .workflowName,
         ((.updatedAt | fromdate) - (.startedAt | fromdate))] | map(tostring) | join("\t")"#;
@@ -392,8 +394,7 @@ fn watch(folder: &Path) -> Result<String> {
                 return Err(format!("{name}: no CI started for {commit}").into());
             }
             let Some(failed) = runs.iter().find(|run| !["success", "skipped"].contains(&run[1])) else {
-                let slowest = runs.iter().filter_map(|run| run[4].parse::<u64>().ok()).max();
-                return Ok(slowest.unwrap_or_default().to_string());
+                return Ok(runs.iter().filter_map(|run| run[4].parse().ok()).max().unwrap_or_default());
             };
             let log = gh(&["run", "view", failed[2], "--log-failed"])?;
             let lines: Vec<&str> = log.lines().map(|line| line.rsplit('\t').next().unwrap_or(line)).collect();
@@ -404,15 +405,22 @@ fn watch(folder: &Path) -> Result<String> {
     Err(format!("{name}: the CI is still running after 15 minutes").into())
 }
 
+/// Where a repository is on GitHub, as `Cargo.lock` writes it.
+fn address(folder: &Path) -> Result<String> {
+    Ok(git(folder, &["remote", "get-url", "origin"])?.trim_end_matches(".git").to_string())
+}
+
 pub fn package(folder: &Path) -> Result<String> {
-    let url = git(folder, &["remote", "get-url", "origin"])?;
-    Ok(url.rsplit('/').next().unwrap_or_default().trim_end_matches(".git").to_string())
+    Ok(address(folder)?.rsplit('/').next().unwrap_or_default().to_string())
 }
 
 /// Moves packages in `Cargo.lock` to these commits, and no other ones. Cargo chooses anew for what the package uses, and
 /// may go back to a commit that it fetched long ago.
 fn update(folder: &Path, moved: &BTreeMap<String, String>, shipped: &Shipped) -> Result<()> {
-    let lock = || Ok::<_, Box<dyn Error>>(commits(&fs::read_to_string(folder.join("Cargo.lock"))?));
+    let lock = || -> Result<BTreeMap<String, String>> {
+        let all = sources(&fs::read_to_string(folder.join("Cargo.lock"))?);
+        Ok(all.into_iter().map(|(name, (_, commit))| (name, commit)).collect())
+    };
     let mut wanted = lock()?;
     wanted.extend(moved.clone());
     for _ in 0..=wanted.len() {
@@ -431,12 +439,7 @@ fn update(folder: &Path, moved: &BTreeMap<String, String>, shipped: &Shipped) ->
     Err(format!("{}: Cargo.lock doesn't keep its commits", folder.display()).into())
 }
 
-/// The packages of a `Cargo.lock` that come from Git, with their commits.
-fn commits(lock: &str) -> BTreeMap<String, String> {
-    sources(lock).into_iter().map(|(name, (_, commit))| (name, commit)).collect()
-}
-
-/// The same packages, with their addresses and commits.
+/// The packages of a `Cargo.lock` that come from Git, with their addresses and commits.
 pub fn sources(lock: &str) -> BTreeMap<String, (String, String)> {
     let quoted = |line: &str| line.split('"').nth(1).map(str::to_string);
     let package = |package: &str| {
@@ -450,14 +453,12 @@ pub fn sources(lock: &str) -> BTreeMap<String, (String, String)> {
 
 /// Makes a repository next to this one, with the same setup. Nothing is published.
 pub fn new(name: &str, description: &str) -> Result<String> {
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-        return Err(format!("{name}: use lowercase letters, digits and dashes").into());
-    }
+    worktree::check_name(name)?;
     let folder = Path::new("..").canonicalize()?.join(name);
     if folder.exists() {
         return Err(format!("{} is there already", folder.display()).into());
     }
-    let url = git(Path::new("."), &["remote", "get-url", "origin"])?;
+    let url = address(Path::new("."))?;
     let (owner, _) = url.rsplit_once('/').ok_or("the address of origin has no owner")?;
     let toml = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\
@@ -487,9 +488,7 @@ pub fn new(name: &str, description: &str) -> Result<String> {
         (".gitignore", include_str!("../.gitignore")),
         (".github/workflows/check.yml", WORKFLOW),
     ] {
-        let path = folder.join(path);
-        fs::create_dir_all(path.parent().ok_or("no folder")?)?;
-        fs::write(path, text)?;
+        write(&folder.join(path), text)?;
     }
     git(&folder, &["init", "-q", "-b", rules::BASE_BRANCH])?;
     // The same author and login as here.
@@ -549,9 +548,7 @@ mod tests {
 
     #[test]
     fn what_was_tested_is_known_by_its_content() {
-        let folder = std::env::temp_dir().join(format!("formal-code-{}", std::process::id()));
-        _ = fs::remove_dir_all(&folder);
-        fs::create_dir_all(&folder).unwrap();
+        let folder = crate::tests::folder("code");
         git(&folder, &["init", "-q"]).unwrap();
         let lock = |near: &str, far: &str, tool: &str| {
             let near = format!("[[package]]\nname = \"near\"\nsource = \"git+https://x/near#{near}\"\n\n");
@@ -597,7 +594,8 @@ mod tests {
     #[test]
     fn only_packages_from_git_have_commits() {
         let lock = "[[package]]\nname = \"a\"\nsource = \"registry+x#1\"\n[[package]]\nname = \"b\"\nsource = \"git+https://y?rev=2#3f\"\n";
-        assert_eq!(super::commits(lock).into_iter().collect::<Vec<_>>(), [("b".to_string(), "3f".to_string())]);
+        let found = super::sources(lock).into_iter().collect::<Vec<_>>();
+        assert_eq!(found, [("b".to_string(), ("https://y?rev=2".to_string(), "3f".to_string()))]);
     }
 
     #[test]

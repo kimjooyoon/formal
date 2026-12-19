@@ -162,21 +162,18 @@ pub fn pack() -> Result<String> {
 
 /// Deletes large builds, and the provers of other versions, which `setup` gets again in seconds.
 pub fn clean() -> Result<String> {
-    let builds = builds::clean()?;
-    let mut provers = Vec::new();
+    let mut done = builds::clean()?;
     for entry in fs::read_dir(cache()?)? {
         let path = entry?.path();
         let version = path.file_name().is_some_and(|name| name.len() == rules::RATTLE_COMMIT.len());
         if version && path != home()? {
             fs::remove_dir_all(&path)?;
-            provers.push(format!("deleted {}", path.display()));
+            done.push(format!("deleted {}", path.display()));
         }
     }
     run(Command::new("git").args(["worktree", "prune"]))?;
-    Ok({
-        let done = [builds, provers].concat();
-        format!("{}\n{} MiB are free", done.join("\n"), free_mib()?).trim().into()
-    })
+    done.push(format!("{} MiB are free", free_mib()?));
+    Ok(done.join("\n"))
 }
 
 pub fn free_mib() -> Result<u64> {

@@ -7,7 +7,6 @@
 //! - Before the agent stops: the same, with the code formatted and its tests run. What is wrong goes back to it, once.
 
 use std::fs;
-use std::io::{Read, stdin};
 use std::path::Path;
 use std::process::Command;
 use std::time::SystemTime;
@@ -22,9 +21,7 @@ pub const SETTINGS: (&str, &str) = (".claude/settings.json", include_str!("../.c
 
 /// Gives what the agent has to know, or nothing. An error goes to it as well.
 pub fn hook() -> Result<String> {
-    let mut event = String::new();
-    stdin().read_to_string(&mut event)?;
-    let event: Value = serde_json::from_str(&event)?;
+    let event: Value = serde_json::from_reader(std::io::stdin())?;
     let (name, input) = (event["hook_event_name"].as_str().unwrap_or_default(), &event["tool_input"]);
     if name == "PreToolUse" {
         return time::too_long(input).map_or(Ok(String::new()), |reason| Err(reason.into()));
@@ -51,15 +48,13 @@ fn work(event: &str) -> Result<String> {
             keep()?;
             return status();
         }
-        "PostToolUse" => {
+        "PostToolUse" | "Stop" => {
             docs::generate()?;
             check::check(false)?;
-        }
-        "Stop" => {
-            docs::generate()?;
-            check::check(false)?;
-            run(Command::new("cargo").arg("fmt"))?;
-            ship::test(Path::new("."), &[])?;
+            if event == "Stop" {
+                run(Command::new("cargo").arg("fmt"))?;
+                ship::test(Path::new("."), &[])?;
+            }
         }
         _ => {}
     }

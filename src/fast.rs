@@ -67,7 +67,7 @@ mod tests {
 
     #[test]
     fn every_change_is_seen() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("fast {}", std::process::id()));
+        let root = crate::tests::folder("fast with spaces");
         fs::create_dir_all(root.join("tools"))?;
         let (program, code) = (root.join("program"), root.join("a b.rs"));
         fs::write(&program, "program")?;

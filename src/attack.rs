@@ -18,12 +18,11 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use std::{fs, iter, thread};
+use std::{fs, thread};
 
 use crate::map::Map;
-use crate::{Result, cargo, digest, near, switch, tracked};
+use crate::{Result, Scratch, cargo, digest, near, ship, switch, tracked, write};
 
 const ATTACKS: &str = "spec/attacks.txt";
 
@@ -54,10 +53,6 @@ impl Attack {
     }
 }
 
-fn read() -> Result<Vec<Attack>> {
-    parse(&fs::read_to_string(ATTACKS).map_err(|e| format!("{ATTACKS}: {e}"))?)
-}
-
 pub fn parse(text: &str) -> Result<Vec<Attack>> {
     let mut attacks: Vec<Attack> = Vec::new();
     for line in text.lines() {
@@ -77,9 +72,7 @@ pub fn parse(text: &str) -> Result<Vec<Attack>> {
 /// What `check` says of a copy of these files.
 fn check(folder: &Path, files: &[(String, Vec<u8>)]) -> Result<Output> {
     for (file, text) in files {
-        let path = folder.join(file);
-        fs::create_dir_all(path.parent().ok_or("no folder")?)?;
-        fs::write(path, text)?;
+        write(&folder.join(file), text)?;
     }
     Ok(Command::new(std::env::current_exe()?).arg("check").env("FORMAL_ROOT", folder).output()?)
 }
@@ -98,7 +91,7 @@ fn state(files: &[(String, Vec<u8>)], attacks: &[Attack]) -> String {
 }
 
 /// Whether the tests missed this attack, and what to say of it. Nothing, if it couldn't be tried.
-fn judged(attack: &Attack, (passed, why): &(bool, String)) -> Option<(bool, Option<String>)> {
+fn judged(attack: &Attack, (passed, why): &switch::Outcome) -> Option<(bool, Option<String>)> {
     let name = &attack.name;
     // (code that isn't compiled says nothing about the tests)
     let is_broken = !passed && why.starts_with("error") && !why.contains("test failed");
@@ -116,14 +109,10 @@ fn judged(attack: &Attack, (passed, why): &(bool, String)) -> Option<(bool, Opti
 /// Breaks the code in a copy under `target/`, one attack after another, and says which tests notice. The copy keeps its
 /// build, so that each takes only what it changes.
 pub fn weaken(attacks: &[Attack]) -> Result<String> {
-    let copy = Path::new("target/weaken").to_path_buf();
+    let copy = Path::new("target/weaken");
     let put = |file: &str, text: &[u8]| -> Result<()> {
         let path = copy.join(file);
-        if !fs::read(&path).is_ok_and(|now| now == text) {
-            fs::create_dir_all(path.parent().ok_or("no folder")?)?;
-            fs::write(path, text)?;
-        }
-        Ok(())
+        if fs::read(&path).is_ok_and(|now| now == text) { Ok(()) } else { write(&path, text) }
     };
     for file in tracked(Path::new("."))? {
         put(&file, &fs::read(&file)?)?;
@@ -132,15 +121,14 @@ pub fn weaken(attacks: &[Attack]) -> Result<String> {
     fs::create_dir_all(copy.join("target"))?;
     // (without a mistake it takes as long as it takes, and then no other may take much longer)
     let limit = OnceLock::new();
-    let test = |mistake: usize| -> Result<(bool, String)> {
+    let test = |mistake: usize| -> Result<switch::Outcome> {
         let most = if mistake == 0 { Duration::MAX } else { *limit.get().unwrap_or(&Duration::MAX) };
         let said_at = copy.join(format!("target/said-{mistake}"));
         let (said, start) = (fs::File::create(&said_at)?, Instant::now());
-        let mut command = cargo(&copy, &near, &["test", "--config", "profile.dev.debug=false"]);
+        let mut command = cargo(copy, &near, &ship::TEST);
         // (nothing that one mistake leaves behind may hide another)
-        let cache = std::path::absolute(copy.join(format!("target/cache-{mistake}")))?;
-        _ = fs::remove_dir_all(&cache);
-        command.env(switch::SWITCH, mistake.to_string()).env("LINES_CACHE", &cache);
+        let _scratch = Scratch::new(copy, mistake, &mut command)?;
+        command.env(switch::SWITCH, mistake.to_string());
         let mut running = command.process_group(0).stdout(said.try_clone()?).stderr(said).spawn()?;
         let status = loop {
             if let Some(status) = running.try_wait()? {
@@ -176,11 +164,9 @@ pub fn weaken(attacks: &[Attack]) -> Result<String> {
     let (mut lines, mut missed, mut skipped) = (Vec::new(), 0, 0);
     // All that can be are compiled once, with a switch for each. (The first is 1.)
     let map = Map::load().ok();
-    let build = || switch::errors(&copy, &near);
+    let build = || switch::errors(copy, &near);
     let mut results = match &map {
-        Some(map) => switch::together(attacks, map, Path::new("."), &put, &build, &|mistake| {
-            test(mistake).map_err(|e| e.to_string())
-        })?,
+        Some(map) => switch::together(attacks, map, Path::new("."), &put, &build, &test)?,
         None => BTreeMap::new(),
     };
     let alone: Vec<_> = attacks.iter().enumerate().filter(|(at, _)| !results.contains_key(at)).collect();
@@ -220,7 +206,8 @@ pub fn attack() -> Result<String> {
     let files = files.collect::<Result<Vec<_>>>()?;
 
     // What was caught on this machine, or in an earlier run of the CI, is caught again.
-    let (attacks, caught_at) = (read()?, Path::new("target/attacked"));
+    let attacks = parse(&fs::read_to_string(ATTACKS).map_err(|e| format!("{ATTACKS}: {e}"))?)?;
+    let caught_at = Path::new("target/attacked");
     let state = digest((fs::read(std::env::current_exe()?)?, state(&files, &attacks)));
     if fs::read_to_string(caught_at).is_ok_and(|caught| caught == state) {
         return Ok("ok".into());
@@ -238,24 +225,10 @@ pub fn attack() -> Result<String> {
         *text = attack.apply(std::str::from_utf8(text)?)?.into_bytes();
         Ok(!check(&copies.join(at.to_string()), &files)?.status.success())
     };
-    let next = AtomicUsize::new(0);
-    let work = || {
-        let mine = iter::repeat_with(|| next.fetch_add(1, Relaxed)).take_while(|at| *at < attacks.len());
-        mine.map(|at| (at, is_caught(at).map_err(|e| e.to_string()))).collect::<Vec<_>>()
-    };
-    let mut results: Vec<_> = thread::scope(|scope| {
-        let workers = thread::available_parallelism().map_or(1, |n| n.get());
-        let workers: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
-        workers.into_iter().flat_map(|worker| worker.join().expect("no panic")).collect()
-    });
-    results.sort_by_key(|(at, _)| *at);
-    let mut missed = Vec::new();
-    for (at, caught) in results {
-        let (name, caught) = (attacks[at].name.as_str(), caught?);
-        if !caught {
-            missed.push(name);
-        }
-    }
+    let workers = thread::available_parallelism().map_or(1, |n| n.get());
+    let caught = ship::in_turns(attacks.len(), workers, &is_caught)?;
+    let missed = attacks.iter().zip(caught).filter(|(_, caught)| !caught).map(|(attack, _)| attack.name.as_str());
+    let missed: Vec<&str> = missed.collect();
     if missed.is_empty() {
         fs::write(caught_at, state)?;
         return Ok(format!("ok: {} caught", attacks.len()));

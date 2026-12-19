@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn trials_are_kept_apart_and_counted() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("trial-{}", std::process::id()));
+        let root = crate::tests::folder("trial");
         let (spec, trials, program) = (root.join("spec"), root.join("trials"), root.join("shop"));
         fs::create_dir_all(&spec)?;
         assert!(ready(&spec, &program, &trials).is_err() && shown(&trials).is_err());

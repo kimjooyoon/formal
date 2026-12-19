@@ -25,7 +25,7 @@ mod worktree;
 
 use std::error::Error;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitCode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -157,20 +157,15 @@ fn dispatch(args: &[&str]) -> Result<String> {
     if let [] | ["help", ..] = args {
         return help(args.get(1).copied());
     }
-    let here = std::env::current_dir()?;
-    let folders = |list: &[&str]| -> Result<Vec<_>> {
-        list.iter()
-            .map(|folder| here.join(folder).canonicalize().map_err(|e| format!("{folder}: {e}").into()))
-            .collect()
-    };
     if args == ["hook"] {
         return hook::hook();
     }
+    let here = std::env::current_dir()?;
     if !names().any(|(_, name)| name == args[0]) {
         fast::run(args[0], &args[1..])?;
     }
     enter(&here)?;
-    let work = || run_tool(args, &here, &folders);
+    let work = || run_tool(args, &here);
     // (copies that were broken on purpose say nothing about the tool)
     if matches!(args[0], "time" | "tools") || std::env::var_os("FORMAL_ROOT").is_some() {
         work()
@@ -182,12 +177,8 @@ fn dispatch(args: &[&str]) -> Result<String> {
 /// The tools by purpose, or how to call this one.
 fn help(name: Option<&str>) -> Result<String> {
     let Some(name) = name else {
-        let names = |tools: &[(&'static str, &str)]| {
-            let mut names: Vec<&str> = tools.iter().map(|(call, _)| first(call)).collect();
-            names.dedup();
-            names.join(" ")
-        };
-        let lines = TOOLS.map(|(purpose, tools)| format!("to {purpose}: {}", names(tools)));
+        let names = |of: &str| names().filter(|(purpose, _)| *purpose == of).map(|(_, name)| name).collect::<Vec<_>>();
+        let lines = TOOLS.map(|(purpose, _)| format!("to {purpose}: {}", names(purpose).join(" ")));
         return Ok(format!("{}\nhelp NAME: how to call one of them, and what it does", lines.join("\n")));
     };
     let about = |(call, does): &(&str, &str)| (first(call) == name).then(|| format!("{call}: {does}"));
@@ -219,7 +210,7 @@ fn enter(folder: &Path) -> Result<()> {
     builds::manage(Path::new("."))
 }
 
-fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<PathBuf>>) -> Result<String> {
+fn run_tool(args: &[&str], here: &Path) -> Result<String> {
     let published = format!("origin/{}", rules::BASE_BRANCH);
     match args {
         ["status"] => status(),
@@ -243,9 +234,13 @@ fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<
         ["test"] => ship::test(Path::new("."), &[]),
         ["ship", "--push", message] => ship::push(message),
         ["ship", message, with @ ..] => {
+            let mut folders = Vec::new();
+            for name in with {
+                folders.push(here.join(name).canonicalize().map_err(|e| format!("{name}: {e}"))?);
+            }
             // (afterwards nothing is unpublished)
             let reached = map::impact(None).unwrap_or_default();
-            Ok(format!("{}\n{reached}", ship::ship(message, &folders(with)?)?).trim_end().into())
+            Ok(format!("{}\n{reached}", ship::ship(message, &folders)?).trim_end().into())
         }
         ["ci"] => ship::ci(),
         ["local"] => ship::local(),
@@ -304,8 +299,35 @@ fn output(command: &mut Command) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim_end().to_string())
 }
 
+/// Writes a file, and makes the folder that it is in if there is none.
+fn write(path: &Path, text: impl AsRef<[u8]>) -> Result<()> {
+    std::fs::create_dir_all(path.parent().ok_or("no folder")?)?;
+    Ok(std::fs::write(path, text)?)
+}
+
 fn git(folder: &Path, args: &[&str]) -> Result<String> {
     output(Command::new("git").arg("-C").arg(folder).args(args))
+}
+
+/// A folder for what a command and its tests leave behind. It is gone with this: else the next ones could find it, and it
+/// would fill the disk.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    /// Nobody else may use this name in this folder at the same time.
+    fn new(folder: &Path, name: impl std::fmt::Display, command: &mut Command) -> Result<Scratch> {
+        let path = std::path::absolute(folder)?.join(format!("target/scratch-{name}"));
+        _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path)?;
+        command.env("TMPDIR", &path).env("LINES_CACHE", path.join("cache"));
+        Ok(Scratch(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Cargo in this folder, with these settings.
@@ -313,10 +335,6 @@ fn cargo(folder: &Path, config: &[String], args: &[&str]) -> Command {
     let mut command = Command::new("cargo");
     // (Cargo forgets settings before its command if there are others after it)
     command.current_dir(folder).arg(args[0]);
-    // (what tests know of their documents is of no use to anybody else)
-    if args[0] == "test" {
-        command.env("LINES_CACHE", std::path::absolute(folder).unwrap_or_default().join("target/cache"));
-    }
     config.iter().for_each(|config| _ = command.args(["--config", config]));
     command.args(&args[1..]);
     command
@@ -358,8 +376,16 @@ fn files(folder: &Path, extension: &str) -> Result<Vec<String>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A new and empty folder for one test.
+    pub fn folder(name: &str) -> std::path::PathBuf {
+        let folder = std::env::temp_dir().join(format!("formal-{name}-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
 
     #[test]
     fn help_names_every_tool_once() {

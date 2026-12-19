@@ -34,20 +34,19 @@ pub fn manage(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The builds above the limit, with their sizes in MiB.
-pub fn too_large() -> Result<Vec<(PathBuf, u64)>> {
-    let builds = known()?.into_iter().map(|folder| folder.join("target")).filter(|target| target.exists());
-    let sizes = builds.map(|target| Ok((size(&target)? >> 20, target)));
-    let sizes = sizes.collect::<Result<Vec<_>>>()?.into_iter();
-    Ok(sizes.filter(|(mib, _)| *mib > rules::MAX_TARGET_MIB).map(|(mib, target)| (target, mib)).collect())
-}
-
+/// Deletes the builds above the limit, and says what it did.
 pub fn clean() -> Result<Vec<String>> {
-    let delete = |(target, mib): (PathBuf, u64)| match delete(&target) {
-        Ok(()) => format!("deleted {} ({mib} MiB)", target.display()),
-        Err(why) => format!("kept {} ({mib} MiB): {why}", target.display()),
-    };
-    Ok(too_large()?.into_iter().map(delete).collect())
+    let mut said = Vec::new();
+    for target in known()?.into_iter().map(|folder| folder.join("target")) {
+        let mib = size(&target) >> 20;
+        if mib > rules::MAX_TARGET_MIB {
+            said.push(match delete(&target) {
+                Ok(()) => format!("deleted {} ({mib} MiB)", target.display()),
+                Err(why) => format!("kept {} ({mib} MiB): {why}", target.display()),
+            });
+        }
+    }
+    Ok(said)
 }
 
 /// Deletes a folder if Cargo made it and isn't using it.
@@ -81,14 +80,10 @@ fn locks(folder: &Path, depth: usize) -> Result<Vec<PathBuf>> {
 }
 
 /// The bytes in a folder. What a running build deletes meanwhile counts as nothing.
-fn size(folder: &Path) -> Result<u64> {
-    let Ok(entries) = fs::read_dir(folder) else { return Ok(0) };
-    let mut bytes = 0;
-    for entry in entries.flatten() {
-        let Ok(about) = entry.metadata() else { continue };
-        bytes += if about.is_dir() { size(&entry.path())? } else { about.len() };
-    }
-    Ok(bytes)
+fn size(folder: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(folder) else { return 0 };
+    let about = entries.flatten().filter_map(|entry| Some((entry.path(), entry.metadata().ok()?)));
+    about.map(|(path, about)| if about.is_dir() { size(&path) } else { about.len() }).sum()
 }
 
 #[cfg(test)]
@@ -97,11 +92,11 @@ mod tests {
 
     #[test]
     fn only_idle_folders_of_cargo_are_deleted() {
-        let target = std::env::temp_dir().join(format!("formal-target-{}", std::process::id()));
+        let target = crate::tests::folder("target");
         let profile = target.join("triple/debug");
         fs::create_dir_all(&profile).unwrap();
         fs::write(profile.join("big"), [0; 1000]).unwrap();
-        assert_eq!(size(&target).unwrap(), 1000);
+        assert_eq!(size(&target), 1000);
 
         assert!(delete(&target).is_err(), "no tag");
         fs::write(target.join("CACHEDIR.TAG"), "created by cargo").unwrap();

@@ -53,7 +53,12 @@ fn what_got_worse_is_seen() {
     run(&here, "cargo", &["generate-lockfile"]);
     commit(&here);
 
-    let measure = || run(&here, env!("CARGO_BIN_EXE_formal"), &["measure", "cost", "HEAD"]).trim().to_string();
+    // (with a cache of its own: else this program would replace the one that all agents here use)
+    let cache = format!("XDG_CACHE_HOME={}", around.join("cache").display());
+    let measure = || {
+        let args = [&*cache, env!("CARGO_BIN_EXE_formal"), "measure", "cost", "HEAD"];
+        run(&here, "env", &args).trim().to_string()
+    };
     assert_eq!(measure(), "cost: 10 ms, as before (10)");
     theirs(20);
     assert_eq!(measure(), "cost: 20 ms, WORSE (10)", "the other one got worse");

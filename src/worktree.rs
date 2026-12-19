@@ -21,13 +21,17 @@ fn worktrees() -> Result<Vec<(String, String)>> {
     Ok(entries.collect())
 }
 
-pub fn new(name: &str) -> Result<String> {
-    if name.is_empty()
-        || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        || name.starts_with('-')
-    {
+/// Can this be the name of a branch, a folder and a package?
+pub fn check_name(name: &str) -> Result<()> {
+    let is_fine = |byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-');
+    if name.is_empty() || name.starts_with('-') || !name.bytes().all(is_fine) {
         return Err(format!("{name}: use lowercase letters, digits and dashes").into());
     }
+    Ok(())
+}
+
+pub fn new(name: &str) -> Result<String> {
+    check_name(name)?;
     let open = worktrees()?.len() as u64;
     if open >= rules::MAX_WORKTREES {
         return Err(

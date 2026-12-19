@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::{Result, digest, docs, files, setup, ship};
+use crate::{Result, digest, docs, files, setup, ship, write};
 
 /// Holds the fingerprint of the last state that passed.
 const PASSED: &str = "target/passed";
@@ -22,8 +22,7 @@ pub fn check(fresh: bool) -> Result<String> {
         vec![Box::new(move || prove(fresh)), Box::new(compare)];
     parts.extend(models.iter().map(|path| Box::new(move || ask(path)) as _));
     ship::side_by_side(parts)?;
-    fs::create_dir_all("target")?;
-    fs::write(PASSED, state)?;
+    write(Path::new(PASSED), state)?;
     Ok("ok".into())
 }
 

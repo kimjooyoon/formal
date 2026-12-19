@@ -10,7 +10,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{Result, builds, docs, files, git, measure, mutants, near, output, rules, ship};
+use crate::{Result, docs, files, git, measure, mutants, near, output, rules, ship, write};
 
 /// What something is.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,9 +39,7 @@ impl Node {
 
     /// (a text in a test can have such a line as well)
     fn is_promise(&self) -> bool {
-        let mut start =
-            self.text.lines().map(str::trim).take_while(|line| line.starts_with("//") || line.starts_with("#["));
-        start.any(|line| line == "#[test]")
+        start(&self.text).any(|line| line == "#[test]")
     }
 }
 
@@ -122,11 +120,9 @@ impl Map {
 
     pub fn load() -> Result<Self> {
         let here = Path::new(".").canonicalize()?;
-        let mut folders: BTreeSet<PathBuf> =
-            builds::known()?.into_iter().filter(|folder| folder.parent() == here.parent()).collect();
-        folders.retain(|folder| folder.join(".git").is_dir());
-        folders.insert(here.clone());
-        let folders: Vec<PathBuf> = folders.into_iter().collect();
+        let mut folders = ship::around()?;
+        folders.sort();
+        folders.dedup();
         ship::side_by_side(folders.iter().map(|folder| || index(folder, &folders)).collect())?;
         Self::read(&here, &folders)
     }
@@ -183,17 +179,14 @@ impl Map {
             let mut places: Vec<(RangeInclusive<usize>, usize)> = Vec::new();
             for found in all.iter().filter(|found| found.is_definition && !found.symbol.ends_with('/')) {
                 let Some(inside) = found.inside.clone() else { continue };
-                let above = lines[..inside.start() - 1].iter().rev().map(|line| line.trim());
-                let above: Vec<&str> =
-                    above.take_while(|line| line.starts_with("//") || line.starts_with("#[")).collect();
-                let whole = inside.start() - above.len()..=*inside.end();
+                let above = lines[..inside.start() - 1].iter().rev().take_while(|line| is_above(line.trim()));
+                let whole = inside.start() - above.count()..=*inside.end();
                 let text = lines[whole.start() - 1..*whole.end().min(&lines.len())].join("\n");
-                let start =
-                    text.lines().map(str::trim).take_while(|line| line.starts_with("//") || line.starts_with("#["));
-                let about = start.clone().filter_map(|line| line.strip_prefix("///")).map(str::trim);
+                let about = start(&text).filter_map(|line| line.strip_prefix("///")).map(str::trim);
+                let about = about.collect::<Vec<_>>().join(" ");
                 let name = shown(&found.symbol);
                 // (also what helps tests)
-                let is_test = start.clone().any(|line| line == "#[test]")
+                let is_test = start(&text).any(|line| line == "#[test]")
                     || name.contains("tests::")
                     || file.starts_with("tests/");
                 let at = self.add(Node {
@@ -201,7 +194,7 @@ impl Map {
                     file: file.clone(),
                     lines: whole.clone(),
                     name,
-                    about: about.collect::<Vec<_>>().join(" "),
+                    about,
                     text,
                     kind: if is_test { Kind::Test } else { Kind::Code },
                 });
@@ -366,8 +359,10 @@ impl Map {
         let measured = users.iter().map(|(at, _)| &self.nodes[*at]).filter(is_one);
         let measured: Vec<String> = measured.map(|node| format!("{} {}", node.repo, node.name)).collect();
         if !measured.is_empty() {
-            let names: Vec<&str> = measured.iter().map(String::as_str).collect();
-            lines.push(format!("`measure NAME` there compares the speed or the answers with before: {}", few(&names)));
+            lines.push(format!(
+                "`measure NAME` there compares the speed or the answers with before: {}",
+                few(&measured)
+            ));
         }
         lines
     }
@@ -426,7 +421,7 @@ impl Map {
         for (what, list) in [
             ("no test reaches", names(&free)),
             ("promises that are new or others now", names(&tests)),
-            ("taken out", few(&gone.iter().map(String::as_str).collect::<Vec<_>>())),
+            ("taken out", few(&gone)),
         ] {
             if !list.is_empty() {
                 lines.push(format!("{what}: {list}"));
@@ -480,10 +475,20 @@ type Ids = HashMap<String, usize>;
 type Uses = Vec<(usize, String)>;
 
 /// Some names, and how many more there are.
-fn few(names: &[&str]) -> String {
+fn few(names: &[impl AsRef<str>]) -> String {
     let more = names.len().saturating_sub(SHOWN);
-    let list = names.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
+    let list = names.iter().take(SHOWN).map(AsRef::as_ref).collect::<Vec<_>>().join(", ");
     if more > 0 { format!("{list} and {more} more") } else { list }
+}
+
+/// Is this a comment or an attribute, as they stand above a definition?
+fn is_above(line: &str) -> bool {
+    line.starts_with("//") || line.starts_with("#[")
+}
+
+/// The comments and attributes that a definition starts with.
+fn start(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(str::trim).take_while(|line| is_above(line))
 }
 
 /// The name that a line of a specification defines.
@@ -534,19 +539,17 @@ const INDEXED: &str = "target/map.state";
 const SETTINGS: &str = "target/map.json";
 
 /// Makes the index anew if the code changed, or that of a repository which it uses.
-fn index(folder: &Path, near: &[PathBuf]) -> Result<String> {
+fn index(folder: &Path, near: &[PathBuf]) -> Result<()> {
     let (settings, state) = near::seen(folder, near)?;
     let indexed = folder.join(INDEXED);
     if fs::read_to_string(&indexed).is_ok_and(|old| old == state) && folder.join(INDEX).is_file() {
-        return Ok(String::new());
+        return Ok(());
     }
-    fs::create_dir_all(folder.join("target"))?;
-    fs::write(folder.join(SETTINGS), settings)?;
+    write(&folder.join(SETTINGS), settings)?;
     let args = ["scip", ".", "--output", INDEX, "--config-path", SETTINGS];
     let run = output(Command::new("rust-analyzer").current_dir(folder).args(args));
     run.map_err(|error| format!("{error}\nnext: rustup component add rust-analyzer"))?;
-    fs::write(indexed, state)?;
-    Ok(String::new())
+    Ok(fs::write(indexed, state)?)
 }
 
 /// A place in a file where a symbol stands.
@@ -747,8 +750,7 @@ it_is_small = omega
 
     /// Two repositories, of which one uses the other, as they are in a new folder.
     pub fn example(name: &str) -> (PathBuf, Map) {
-        let around = std::env::temp_dir().join(format!("formal-map-{}-{name}", std::process::id()));
-        _ = fs::remove_dir_all(&around);
+        let around = crate::tests::folder(&format!("map-{name}"));
         let folders = ["lower", "upper"].map(|name| around.join(name));
         let write = |path: PathBuf, bytes: &[u8]| {
             fs::create_dir_all(path.parent().unwrap()).unwrap();

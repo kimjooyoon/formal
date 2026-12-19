@@ -5,11 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Mutex;
-use std::thread;
 
 use crate::attack::Attack;
 use crate::map::Map;
+use crate::ship::{TEST, in_turns};
 use crate::{Result, cargo};
 
 /// The setting with the number of the mistake that is on.
@@ -33,7 +32,7 @@ pub fn formal_mistake(number: usize) -> bool {
 const ROOTS: [&str; 2] = ["src/lib.rs", "src/main.rs"];
 
 /// A run of the tests: whether all passed, and else which didn't.
-type Outcome = (bool, String);
+pub type Outcome = (bool, String);
 
 /// What the tests say of the mistakes that can be in one build. What isn't in the result has to be tried alone.
 pub fn together(
@@ -42,7 +41,7 @@ pub fn together(
     folder: &Path,
     put: &dyn Fn(&str, &[u8]) -> Result<()>,
     errors: &dyn Fn() -> Result<BTreeSet<(String, usize)>>,
-    test: &(dyn Fn(usize) -> std::result::Result<Outcome, String> + Sync),
+    test: &(dyn Fn(usize) -> Result<Outcome> + Sync),
 ) -> Result<BTreeMap<usize, Outcome>> {
     let Some(root) = ROOTS.into_iter().find(|root| folder.join(root).is_file()) else { return Ok(BTreeMap::new()) };
     let mut texts = BTreeMap::new();
@@ -93,26 +92,16 @@ pub fn together(
         places.values_mut().for_each(|numbers| numbers.retain(|number| !out.contains(number)));
     }
     let all: Vec<usize> = places.into_values().flatten().collect();
-    let done = Mutex::new(BTreeMap::new());
+    let mut done = BTreeMap::new();
     // (if it fails with all switched off, it says nothing)
     if is_built && test(0)?.0 {
-        let left = Mutex::new(all);
-        let work = || -> std::result::Result<(), String> {
-            while let Some(number) = { left.lock().expect("no panic").pop() } {
-                let outcome = test(number + 1)?;
-                done.lock().expect("no panic").insert(number, outcome);
-            }
-            Ok(())
-        };
-        thread::scope(|scope| {
-            let running: Vec<_> = (0..RUNNING).map(|_| scope.spawn(work)).collect();
-            running.into_iter().try_for_each(|running| running.join().expect("no panic"))
-        })?;
+        let outcomes = in_turns(all.len(), RUNNING, &|at| test(all[at] + 1))?;
+        done.extend(all.into_iter().zip(outcomes));
     }
     for (file, text) in &texts {
         put(file, text.as_bytes())?;
     }
-    Ok(done.into_inner()?)
+    Ok(done)
 }
 
 /// The lines between the braces of a function, as rustfmt writes it, or of a closure in it if two bodies would give two
@@ -145,38 +134,34 @@ fn switched<'a>(
     attacks: &[Attack],
 ) -> (String, Vec<(Range<usize>, Vec<usize>)>) {
     let lines: Vec<&str> = text.lines().collect();
-    let (mut new, mut whose, mut next) = (Vec::<&str>::new(), Vec::new(), 0);
-    let mut heads = Vec::new();
-    let places: Vec<_> = places.collect();
-    for (_, numbers) in &places {
-        heads.extend(numbers.iter().map(|number| format!("if crate::formal_mistake({}) {{", number + 1)));
-    }
-    let mut heads = heads.iter();
+    let as_is = |range: Range<usize>| lines[range].iter().map(|line| line.to_string());
+    let (mut new, mut whose, mut next) = (Vec::<String>::new(), Vec::new(), 0);
     for (body, numbers) in places {
-        new.extend(&lines[next..body.start]);
+        new.extend(as_is(next..body.start));
         let whole = new.len();
         for number in numbers {
             let start = new.len();
-            new.push(heads.next().expect("one for each"));
+            new.push(format!("if crate::formal_mistake({}) {{", number + 1));
             let (at, wrong) = attacks[*number].at.as_ref().expect("only those have a place");
-            new.extend(body.clone().map(|line| if line == *at { wrong.as_str() } else { lines[line] }));
-            new.push("} else");
+            new.extend(as_is(body.clone()));
+            new[start + 1 + at - body.start] = wrong.clone();
+            new.push("} else".into());
             whose.push((start + 1..new.len() + 1, vec![*number]));
         }
-        new.push("{");
-        new.extend(&lines[body.clone()]);
-        new.push("}");
+        new.push("{".into());
+        new.extend(as_is(body.clone()));
+        new.push("}".into());
         // (found only if none of those above has the line)
         whose.push((whole..new.len() + 2, numbers.clone()));
         next = body.end;
     }
-    new.extend(&lines[next..]);
+    new.extend(as_is(next..lines.len()));
     (new.join("\n") + "\n", whose)
 }
 
 /// The places of the errors if the tests in this folder don't compile.
 pub fn errors(folder: &Path, near: &[String]) -> Result<BTreeSet<(String, usize)>> {
-    let args = ["test", "--no-run", "--message-format", "short", "--config", "profile.dev.debug=false"];
+    let args = [&TEST[..], &["--no-run", "--message-format", "short"]].concat();
     let done = cargo(folder, near, &args).output()?;
     if done.status.success() {
         return Ok(BTreeSet::new());
