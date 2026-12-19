@@ -98,7 +98,12 @@ fn side_by_side<W: FnOnce() -> Result<Value> + Send>(works: Vec<W>) -> Result<Ve
         running.into_iter().map(|work| work.join().expect("no panic")).collect()
     });
     let errors: Vec<String> = results.iter().filter_map(|result| result.as_ref().err().cloned()).collect();
-    if errors.is_empty() { Ok(results.into_iter().flatten().collect()) } else { Err(errors.join("\n").into()) }
+    let done: Vec<Value> = results.into_iter().flatten().filter(|done| !done.is_null()).collect();
+    match errors.join("\n") {
+        none if none.is_empty() => Ok(done),
+        errors if done.is_empty() => Err(errors.into()),
+        errors => Err(format!("{errors}\nbut this worked: {}", json!(done)).into()),
+    }
 }
 
 /// Ships other repositories, each with its own version of this tool.
