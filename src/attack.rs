@@ -15,9 +15,11 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 use std::{fs, iter, thread};
 
 use crate::{Result, output};
@@ -109,23 +111,42 @@ pub fn weaken(attacks: &str) -> Result<String> {
             put(file, &fs::read(file)?)?;
         }
     }
-    let test = || -> Result<(bool, String)> {
-        let done =
-            Command::new("cargo").args(["test", "--config", "profile.dev.debug=false"]).current_dir(&copy).output()?;
-        let said = String::from_utf8_lossy(&done.stdout) + String::from_utf8_lossy(&done.stderr);
+    let said_at = copy.join("target/said");
+    fs::create_dir_all(copy.join("target"))?;
+    let test = |most: Duration| -> Result<(bool, String)> {
+        let (said, start) = (fs::File::create(&said_at)?, Instant::now());
+        let mut command = Command::new("cargo");
+        command.args(["test", "--config", "profile.dev.debug=false"]).current_dir(&copy).process_group(0);
+        let mut running = command.stdout(said.try_clone()?).stderr(said).spawn()?;
+        let status = loop {
+            if let Some(status) = running.try_wait()? {
+                break status;
+            }
+            if start.elapsed() > most {
+                // (with the tests that it started)
+                Command::new("kill").args(["-KILL", "--", &format!("-{}", running.id())]).status()?;
+                running.wait()?;
+                return Ok((false, format!("no end after {} s", most.as_secs())));
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let said = fs::read_to_string(&said_at)?;
         let failed = said.lines().filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... FAILED"));
         let failed: Vec<&str> = failed.collect();
         let why = said.lines().find(|line| line.starts_with("error")).unwrap_or_default();
-        Ok((done.status.success(), if failed.is_empty() { why.into() } else { failed.join(", ") }))
+        Ok((status.success(), if failed.is_empty() { why.into() } else { failed.join(", ") }))
     };
-    if let (false, why) = test()? {
+    let start = Instant::now();
+    if let (false, why) = test(Duration::MAX)? {
         return Err(format!("the tests fail as the code is: {why}").into());
     }
+    // (the first run may have compiled everything, so this is long enough)
+    let most = start.elapsed() * 3 + Duration::from_secs(20);
     let (mut lines, mut missed) = (Vec::new(), 0);
     for attack in &attacks {
         let text = fs::read_to_string(&attack.file).map_err(|e| format!("{}: {e}", attack.file))?;
         put(&attack.file, attack.apply(&text)?.as_bytes())?;
-        let result = test();
+        let result = test(most);
         put(&attack.file, text.as_bytes())?;
         lines.push(match result? {
             (true, _) => format!("{}: NOT noticed", attack.name),
