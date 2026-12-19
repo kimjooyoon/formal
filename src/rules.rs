@@ -18,6 +18,12 @@ pub const MAX_TARGET_MIB: u64 = 200;
 /// `setup --build` needs this much free space.
 pub const MIN_FREE_MIB: u64 = 4000;
 
+/// A command that may take longer than this has to run in the background.
+pub const PATIENCE_SECONDS: u64 = 120;
+
+/// The times of all tools fit in a file of this size.
+pub const RECORD_BYTES: u64 = 8192;
+
 /// `setup --build` takes this much memory, by AnTT's README, and warns where there is less.
 pub const MIN_MEMORY_MIB: u64 = 9216;
 

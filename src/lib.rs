@@ -8,20 +8,22 @@ mod builds;
 mod check;
 mod docs;
 mod hook;
+mod record;
 #[rustfmt::skip]
 mod rules;
 mod setup;
 mod ship;
+mod time;
 mod worktree;
 
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// One tool per line: what to write, and what it does.
-const TOOLS: [(&str, &str); 18] = [
+const TOOLS: [(&str, &str); 19] = [
     ("status", "what isn't as usual here; a session starts with it"),
     ("check [--fresh]", "prove the specs, run Z3, compare the generated files; --fresh ignores the last result"),
     ("attack", "break copies of the specs as spec/attacks.txt says, and see that check notices"),
@@ -44,6 +46,7 @@ const TOOLS: [(&str, &str); 18] = [
     ("worktree new NAME", "a branch in its own folder, with the shared provers"),
     ("worktree list", "the open worktrees"),
     ("worktree remove NAME", "remove a worktree without uncommitted work; keeps an unmerged branch"),
+    ("time [SESSION]", "where the time of an agent's session went, and that of these tools"),
     ("hook", "for Claude Code, which runs it by itself"),
     ("help", "this list"),
 ];
@@ -81,16 +84,29 @@ fn dispatch(args: &[&str]) -> Result<String> {
             .map(|folder| here.join(folder).canonicalize().map_err(|e| format!("{folder}: {e}").into()))
             .collect()
     };
-    // Every path below is relative to the root of this worktree.
-    if let Ok(root) = std::env::var("FORMAL_ROOT") {
-        std::env::set_current_dir(root)?;
-    } else {
-        std::env::set_current_dir(output(Command::new("git").args(["rev-parse", "--show-toplevel"]))?)?;
-        builds::manage(Path::new("."))?;
+    if args == ["hook"] {
+        return hook::hook();
     }
+    enter(&here)?;
+    let work = || run_tool(args, &here, &folders);
+    if args[0] == "time" { work() } else { record::timed(args[0], Path::new("."), work) }
+}
+
+/// Goes to the root of the worktree that holds this folder. All paths are relative to it.
+fn enter(folder: &Path) -> Result<()> {
+    if let Ok(root) = std::env::var("FORMAL_ROOT") {
+        return Ok(std::env::set_current_dir(root)?);
+    }
+    let mut root = Command::new("git");
+    std::env::set_current_dir(output(root.arg("-C").arg(folder).args(["rev-parse", "--show-toplevel"]))?)?;
+    builds::manage(Path::new("."))
+}
+
+fn run_tool(args: &[&str], here: &Path, folders: &dyn Fn(&[&str]) -> Result<Vec<PathBuf>>) -> Result<String> {
     match args {
         ["status"] => status(),
-        ["hook"] => hook::hook(),
+        ["time"] => time::time(None),
+        ["time", file] => time::time(Some(&here.join(file))),
         ["check"] => check::check(false),
         ["check", "--fresh"] => check::check(true),
         ["attack"] => attack::attack(),
@@ -132,6 +148,7 @@ fn status() -> Result<String> {
     if setup::free_mib()? < rules::MIN_FREE_MIB {
         lines.push("the disk fills up: cargo formal clean".to_string());
     }
+    lines.extend(record::slower()?);
     Ok(lines.join("\n"))
 }
 

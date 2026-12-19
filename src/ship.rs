@@ -8,7 +8,7 @@ use std::process::Command;
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
-use crate::{Result, attack, builds, check, docs, output, rules};
+use crate::{Result, attack, builds, check, docs, output, record, rules};
 
 const CLIPPY: [&str; 8] =
     ["clippy", "--target-dir", "target/clippy", "--release", "--all-targets", "--", "-D", "warnings"];
@@ -19,6 +19,10 @@ fn git(folder: &Path, args: &[&str]) -> Result<String> {
 
 /// Runs Cargo, and gives its time and what it compiled, or else what is wrong.
 fn cargo(folder: &Path, config: Option<&str>, args: &[&str]) -> Result<String> {
+    record::timed(args[0], folder, || run_cargo(folder, config, args))
+}
+
+fn run_cargo(folder: &Path, config: Option<&str>, args: &[&str]) -> Result<String> {
     let mut command = Command::new("cargo");
     command.current_dir(folder).args(args.first());
     if let Some(config) = config {
@@ -108,6 +112,7 @@ pub fn ship(message: &str) -> Result<String> {
 fn shipped() -> Result<String> {
     let here = Path::new(".");
     let ci = watch(here)?;
+    record::record("ci", here, ci.parse().ok());
     Ok(format!("ok: {} {}, CI {ci} s", package(here)?, git(here, &["rev-parse", "--short", "HEAD"])?))
 }
 
@@ -127,7 +132,7 @@ fn prepare() -> Result<String> {
     }
     docs::generate()?;
     cargo(here, None, &["fmt"])?;
-    let works = [check_here, attack::attack, || test(Path::new("."), None)];
+    let works = [check_here, attack_here, || test(Path::new("."), None)];
     side_by_side(works.map(|work| move || work()).into())?;
     Ok("ok".into())
 }
@@ -148,7 +153,11 @@ fn push(message: &str) -> Result<Vec<String>> {
 }
 
 fn check_here() -> Result<String> {
-    check::check(false)
+    record::timed("check", Path::new("."), || check::check(false))
+}
+
+fn attack_here() -> Result<String> {
+    record::timed("attack", Path::new("."), attack::attack)
 }
 
 /// Does all of these at once, and gives what they did, or else every error.
