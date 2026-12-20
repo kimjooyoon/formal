@@ -54,6 +54,8 @@ pub struct Map {
     folders: BTreeMap<String, PathBuf>,
     /// The repository that this runs in.
     here: String,
+    /// Node numbers sorted by final name component. No copies of qualified paths.
+    by_name: OnceLock<Vec<usize>>,
     /// Built only for text searches. Each word gives the matching nodes and their weighted frequencies.
     terms: OnceLock<HashMap<String, Vec<(usize, f64)>>>,
 }
@@ -99,37 +101,24 @@ impl Map {
     }
 
     fn tests(&self, names: &[&str]) -> Result<Value> {
-        let from = if let [name] = names {
-            self.called(name)?
-        } else {
-            // Resolve every root in one pass. Include every overload, even after finding a match.
-            let wanted: HashSet<_> = names.iter().copied().collect();
-            let mut missing = wanted.clone();
-            let mut roots = Vec::new();
-            for (at, node) in self.nodes.iter().enumerate() {
-                let name = node.name.as_str();
-                let suffixes = name
-                    .match_indices("::")
-                    .map(|(i, _)| &name[i + 2..])
-                    .chain(name.match_indices('.').map(|(i, _)| &name[i + 1..]));
-                let mut hit = false;
-                for key in std::iter::once(name).chain(suffixes) {
-                    if wanted.contains(key) {
-                        missing.remove(key);
-                        hit = true;
-                    }
-                }
-                if hit {
-                    roots.push(at);
-                }
+        let mut from = Vec::new();
+        let mut missing = BTreeSet::new();
+        for name in names {
+            let hits = self.matches(name);
+            if hits.is_empty() {
+                missing.insert(*name);
             }
-            if !missing.is_empty() {
-                let mut missing = missing.into_iter().collect::<Vec<_>>();
-                missing.sort_unstable();
-                return Err(format!("unknown names: {}\nnext: cargo formal find WORDS", missing.join(", ")).into());
+            from.extend(hits);
+        }
+        if !missing.is_empty() {
+            if let [name] = names {
+                return Err(format!("no {name}\nnext: cargo formal find WORDS").into());
             }
-            roots
-        };
+            let missing = missing.into_iter().collect::<Vec<_>>().join(", ");
+            return Err(format!("unknown names: {missing}\nnext: cargo formal find WORDS").into());
+        }
+        from.sort_unstable();
+        from.dedup();
         let mut linked = Vec::new();
         let mut repos = BTreeSet::new();
         for (at, distance) in from.iter().map(|&at| (at, 0)).chain(self.all_users(&from)) {
@@ -195,11 +184,42 @@ impl Map {
         lines
     }
 
+    fn matches(&self, name: &str) -> Vec<usize> {
+        fn leaf(name: &str) -> &str {
+            name.rsplit([':', '.']).next().unwrap_or(name)
+        }
+
+        let key = |at: usize| leaf(&self.nodes[at].name);
+        let sorted = self.by_name.get_or_init(|| {
+            let mut ids = (0..self.nodes.len()).collect::<Vec<_>>();
+            ids.sort_by_cached_key(|&at| key(at));
+            ids
+        });
+        let last = leaf(name);
+        let start = sorted.partition_point(|&at| key(at) < last);
+        sorted[start..]
+            .iter()
+            .copied()
+            .take_while(|&at| key(at) == last)
+            .filter(|&at| {
+                let node = &self.nodes[at];
+                let matches = |path: &str| {
+                    path.strip_suffix(name)
+                        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with("::") || prefix.ends_with('.'))
+                };
+                matches(&node.name)
+                    || (matches!(node.kind, Kind::Code | Kind::Test)
+                        && name.contains("::")
+                        && !name.contains('<')
+                        && node.name.contains('<')
+                        && unqualified_generics(&node.name).is_some_and(|path| matches(&path)))
+            })
+            .collect()
+    }
+
     /// Everything that has this name, or ends with it.
     fn called(&self, name: &str) -> Result<Vec<usize>> {
-        let end = ["::", "."].map(|between| format!("{between}{name}"));
-        let is_it = |node: &Node| node.name == name || end.iter().any(|end| node.name.ends_with(end));
-        let found: Vec<usize> = (0..self.nodes.len()).filter(|at| is_it(&self.nodes[*at])).collect();
+        let found = self.matches(name);
         if found.is_empty() { Err(format!("no {name}\nnext: cargo formal find WORDS").into()) } else { Ok(found) }
     }
 
@@ -237,6 +257,7 @@ impl Map {
     }
 
     fn add(&mut self, node: Node) -> usize {
+        self.by_name.take();
         self.nodes.push(node);
         self.nodes.len() - 1
     }
@@ -632,6 +653,27 @@ fn split(text: &str) -> impl Iterator<Item = String> + '_ {
     )
 }
 
+/// Allow Log::entry for Log<T>::entry, including nested type arguments.
+fn unqualified_generics(path: &str) -> Option<String> {
+    let mut plain = String::new();
+    let mut depth = 0usize;
+    for (at, ch) in path.char_indices() {
+        match ch {
+            '<' if depth == 0 && (plain.is_empty() || plain.ends_with("::")) => return None,
+            '<' => depth += 1,
+            '>' if !path[..at].ends_with('-') => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 && !path[at + 1..].starts_with("::") {
+                    return None;
+                }
+            }
+            _ if depth == 0 => plain.push(ch),
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(plain)
+}
+
 /// `ledger/impl#[Ledger]purse().` is `ledger::Ledger::purse`.
 fn shown(symbol: &str) -> String {
     let name = symbol.splitn(3, ' ').nth(2).unwrap_or(symbol).replace("impl#", "").replace("().", "");
@@ -946,6 +988,45 @@ it_is_small = omega
         let map = small();
         assert_eq!(map.search("pay payments pay"), map.search("payments pay"));
         assert!(map.search("the of").is_empty());
+    }
+
+    #[test]
+    fn name_lookup_preserves_overloads_and_exact_generic_qualifiers() {
+        let mut map = small();
+        assert!(map.called("Log::entry").is_err());
+        for name in [
+            "one::Log<T>::entry",
+            "two::Log<Vec<a::B>>::entry",
+            "Log::entry",
+            "NotLog<T>::entry",
+            "Log<T>::reentry",
+            "Log<T::entry",
+            "로그<T>::entry",
+        ] {
+            map.add(node(name, name, Kind::Code));
+            map.users.push(BTreeSet::new());
+        }
+        for (at, name) in [(5, "first"), (6, "second"), (7, "third"), (8, "unrelated")] {
+            let test = map.add(node(name, "#[test]\nfn checks() {}", Kind::Test));
+            map.users.push(BTreeSet::new());
+            map.users[at].insert(test);
+        }
+        let plan = map.answer("tests Log::entry").unwrap();
+        assert_eq!(plan["linked"].as_array().unwrap().len(), 3);
+        assert_eq!(plan["linked"][2]["name"], "third");
+        assert_eq!(map.answer("tests Log<T>::entry").unwrap()["linked"].as_array().unwrap().len(), 1);
+        assert_eq!(map.called("Log::entry").unwrap(), [5, 6, 7]);
+        assert_eq!(map.called("Log<T>::entry").unwrap(), [5]);
+        assert_eq!(map.called("two::Log::entry").unwrap(), [6]);
+        assert_eq!(map.called("로그::entry").unwrap(), [11]);
+        assert!(map.called("Log<U>::entry").is_err());
+        assert_eq!(map.show(&["one::Log::entry"]).unwrap(), map.show(&["Log<T>::entry"]).unwrap());
+        assert_eq!(
+            map.impact(Some("two::Log::entry")).unwrap(),
+            map.impact(Some("two::Log<Vec<a::B>>::entry")).unwrap()
+        );
+        assert_eq!(map.answer("tests Log::entry Log<T>::entry").unwrap(), map.answer("tests Log::entry").unwrap());
+        assert!(map.answer("tests Log::entry Unknown::entry").is_err());
     }
 
     #[test]

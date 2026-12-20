@@ -17,4 +17,6 @@ impact Ledger::usage
 tests Ledger::usage Ledger::paid_source
 ```
 
+In `show`, `impact` and `tests`, use `Log::entry` to include every matching implementation of `Log<T>::entry`. Specify the generic qualifier to narrow the match. Short names include every matching suffix across repositories.
+
 The first three commands give the same text as individual lookups. `tests NAME..` returns `linked` test locations and their shortest reference distances. Distance zero names a test itself. `integration_files` lists indexed integration test files in the affected repositories, including candidates whose links through external processes are invisible to Rust. Send all changed names together. Each test appears once at its shortest distance from any name. Unknown names fail the whole request. Use each `checks` entry to run its `argv` in the named repository. A failing process identifies the repository and command to retry. Check local dependency overrides before testing unpublished changes across repositories. These are navigation hints. An empty result gives no assurance of test coverage. The session never runs tests or publishes changes.
