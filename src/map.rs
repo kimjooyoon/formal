@@ -49,6 +49,8 @@ impl Node {
 /// The nodes, and for each those that use it.
 #[derive(Default)]
 pub struct Map {
+    /// A query session can answer a clean worktree check before reading any code.
+    deferred: bool,
     nodes: Vec<Node>,
     users: Vec<BTreeSet<usize>>,
     folders: BTreeMap<String, PathBuf>,
@@ -123,7 +125,7 @@ impl Map {
     }
 
     /// Include every definition in a dirty file. A missing file has no current references.
-    fn pending(&self) -> Result<Value> {
+    fn pending(&mut self) -> Result<Value> {
         let mut files = BTreeSet::new();
         let mut deleted = BTreeSet::new();
         let status = self.folders.iter().map(|(repo, folder)| {
@@ -146,6 +148,7 @@ impl Map {
         let mut unindexed = files.clone();
         let mut from = Vec::new();
         if !files.is_empty() {
+            self.ensure_index()?;
             for (at, node) in self.nodes.iter().enumerate() {
                 let file = format!("{}/{}", node.repo, node.file);
                 if files.contains(&file) && !deleted.contains(&file) {
@@ -224,20 +227,23 @@ impl Map {
         json!({"linked":linked,"integration_files":integration,"checks":checks})
     }
 
-    fn answer(&self, line: &str) -> Result<Value> {
+    fn answer(&mut self, line: &str) -> Result<Value> {
         let words: Vec<_> = line.split_whitespace().collect();
+        if words.as_slice() == ["checks"] {
+            return self.pending();
+        }
+        self.ensure_index()?;
         match words.as_slice() {
             ["find", words @ ..] if !words.is_empty() => self.find(words).map(Value::String),
             ["show", names @ ..] if !names.is_empty() => self.show(names).map(Value::String),
             ["impact", name] => self.impact(Some(name)).map(Value::String),
-            ["checks"] => self.pending(),
             [kind @ ("tests" | "checks"), names @ ..] if !names.is_empty() => self.tests(names, *kind == "checks"),
             _ => Err("expected find WORDS, show NAME.., impact NAME, tests NAME.. or checks [NAME..]".into()),
         }
     }
 
     /// One read-only snapshot. A bad question must not hide any later answers.
-    pub fn query(&self, input: impl BufRead, mut output: impl Write) -> Result<String> {
+    pub fn query(&mut self, input: impl BufRead, mut output: impl Write) -> Result<String> {
         for line in input.lines() {
             let response = match self.answer(&line?) {
                 Ok(answer) => json!({"answer":answer}),
@@ -302,14 +308,26 @@ impl Map {
         if found.is_empty() { Err(format!("no {name}\nnext: cargo formal find WORDS").into()) } else { Ok(found) }
     }
 
+    pub fn workspace() -> Result<Self> {
+        let folders = ship::around()?.into_iter().map(|path| (called(&path), path)).collect();
+        Ok(Self { folders, deferred: true, ..Self::default() })
+    }
+
     pub fn load() -> Result<Self> {
-        let here = Path::new(".").canonicalize()?;
-        let mut folders = ship::around()?;
-        folders.sort();
-        folders.dedup();
-        let sources = near::sources(&folders)?;
-        ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources)).collect())?;
-        Self::read(&here, &folders)
+        let mut map = Self::workspace()?;
+        map.ensure_index()?;
+        Ok(map)
+    }
+
+    fn ensure_index(&mut self) -> Result<()> {
+        if self.deferred {
+            let here = Path::new(".").canonicalize()?;
+            let folders: Vec<_> = self.folders.values().cloned().collect();
+            let sources = near::sources(&folders)?;
+            ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources)).collect())?;
+            *self = Self::read(&here, &folders)?;
+        }
+        Ok(())
     }
 
     /// Puts together what the indexes and the specifications of these repositories say.
@@ -1148,7 +1166,7 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
 
     #[test]
     fn batch_tests_keep_the_shortest_path_and_reject_partial_results() {
-        let (around, map) = example("batch");
+        let (around, mut map) = example("batch");
         let plan = map.answer("tests Money.rate page page rate").unwrap();
         assert_eq!(plan, map.answer("tests page Money.rate").unwrap());
         assert_eq!(plan["linked"].as_array().unwrap().len(), 1);
@@ -1293,7 +1311,7 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
 
     #[test]
     fn what_changed_is_told_with_what_it_reaches() {
-        let (around, map) = example("changes");
+        let (around, mut map) = example("changes");
         let folders = ["lower", "upper"].map(|name| around.join(name));
         let git = |folder: &Path, args: &[&str]| {
             git(folder, &[&["-c", "user.name=test", "-c", "user.email=test@localhost"], args].concat()).unwrap()
@@ -1326,7 +1344,14 @@ tests that it reaches: upper 1; nearest tests: a_page_shows_the_fee\ntaken out: 
         folders.iter().for_each(|folder| _ = git(folder, &["checkout", "-q", "."]));
         assert_eq!(map.changes("HEAD").unwrap(), "");
         assert_eq!(map.answer("checks").unwrap()["checks"], json!([]));
+        // These test repositories have no remote, so building the graph would fail.
+        let mut session = Map { folders: map.folders.clone(), deferred: true, ..Map::default() };
+        assert_eq!(session.answer("checks").unwrap(), map.answer("checks").unwrap());
+        assert!(session.deferred);
+        assert!(session.answer("checks fee").is_err());
+        assert_eq!(session.answer("checks").unwrap()["files"], json!([]));
         fs::write(folders[1].join("a b\nc"), "other").unwrap();
+        assert!(session.answer("checks").is_err());
         git(&folders[0], &["rm", "-q", "src/lib.rs"]);
         let unknown = map.answer("checks").unwrap();
         assert_eq!(unknown["unindexed"], json!(["lower/src/lib.rs", "upper/a b\nc"]));

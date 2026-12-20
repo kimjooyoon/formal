@@ -590,6 +590,15 @@ mod tests {
         lock("1", "1", "1");
         fs::write(folder.join("a.rs"), "new").unwrap();
         assert!(code(&folder).unwrap() != all && own_code(&folder).unwrap() != own, "code that isn't committed yet");
+        let before = code(&folder).unwrap();
+        let file = folder.join("한글\nfile.rs");
+        fs::write(&file, "new").unwrap();
+        let added = code(&folder).unwrap();
+        assert_ne!(added, before);
+        git(&folder, &["add", "."]).unwrap();
+        assert_eq!(code(&folder).unwrap(), added);
+        fs::write(&file, "edited").unwrap();
+        assert_ne!(code(&folder).unwrap(), added);
         fs::remove_dir_all(folder).unwrap();
     }
 

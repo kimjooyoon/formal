@@ -220,7 +220,7 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["status"] => status(),
         ["time"] => time::time(None),
         ["time", file] => time::time(Some(&here.join(file))),
-        ["query", "-"] => map::Map::load()?.query(std::io::stdin().lock(), std::io::stdout().lock()),
+        ["query", "-"] => map::Map::workspace()?.query(std::io::stdin().lock(), std::io::stdout().lock()),
         ["find", words @ ..] if !words.is_empty() => map::Map::load()?.find(words),
         ["impact"] => map::Map::load()?.impact(None),
         ["impact", name] => map::Map::load()?.impact(Some(name)),
@@ -360,8 +360,8 @@ fn cargo(folder: &Path, config: &[String], args: &[&str]) -> Command {
 
 /// The files of a repository, also those that are new, sorted.
 fn tracked(folder: &Path) -> Result<Vec<String>> {
-    let listing = git(folder, &["ls-files", "--cached", "--others", "--exclude-standard"])?;
-    let files: std::collections::BTreeSet<&str> = listing.lines().collect();
+    let listing = git(folder, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
+    let files: std::collections::BTreeSet<&str> = listing.split_terminator('\0').collect();
     Ok(files.into_iter().filter(|file| folder.join(file).is_file()).map(str::to_string).collect())
 }
 

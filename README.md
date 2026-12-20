@@ -8,7 +8,7 @@ A verdict holds as far as AnTT (a research release), Z3 and this tool can be tru
 
 ## Ask several questions about one checkout
 
-Start `cargo formal query -` in a repository. Send one line per request and read one JSON object with `answer` or `error` before the next. End input to close. Restart after any edits or branch changes. The session loads the neighbouring repositories once and builds its search index on the first `find`.
+Start `cargo formal query -` in a repository. Send one line per request and read one JSON object with `answer` or `error` before the next. End input to close. Restart after any edits or branch changes. A clean `checks` request needs only Git status. The session loads the code graph on the first request that needs it and builds its search index on the first `find`.
 
 ```text
 find paid rewards
