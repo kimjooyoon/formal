@@ -98,8 +98,38 @@ impl Map {
         Ok(all.into_iter().flatten().map(show).collect::<Vec<_>>().join("\n\n"))
     }
 
-    fn tests(&self, name: &str) -> Result<Value> {
-        let from = self.called(name)?;
+    fn tests(&self, names: &[&str]) -> Result<Value> {
+        let from = if let [name] = names {
+            self.called(name)?
+        } else {
+            // Resolve every root in one pass. Include every overload, even after finding a match.
+            let wanted: HashSet<_> = names.iter().copied().collect();
+            let mut missing = wanted.clone();
+            let mut roots = Vec::new();
+            for (at, node) in self.nodes.iter().enumerate() {
+                let name = node.name.as_str();
+                let suffixes = name
+                    .match_indices("::")
+                    .map(|(i, _)| &name[i + 2..])
+                    .chain(name.match_indices('.').map(|(i, _)| &name[i + 1..]));
+                let mut hit = false;
+                for key in std::iter::once(name).chain(suffixes) {
+                    if wanted.contains(key) {
+                        missing.remove(key);
+                        hit = true;
+                    }
+                }
+                if hit {
+                    roots.push(at);
+                }
+            }
+            if !missing.is_empty() {
+                let mut missing = missing.into_iter().collect::<Vec<_>>();
+                missing.sort_unstable();
+                return Err(format!("unknown names: {}\nnext: cargo formal find WORDS", missing.join(", ")).into());
+            }
+            roots
+        };
         let mut linked = Vec::new();
         let mut repos = BTreeSet::new();
         for (at, distance) in from.iter().map(|&at| (at, 0)).chain(self.all_users(&from)) {
@@ -117,7 +147,14 @@ impl Map {
             .filter(|node| repos.contains(&node.repo) && node.file.starts_with("tests/") && node.is_promise())
             .map(|node| format!("{}/{}", node.repo, node.file))
             .collect();
-        Ok(json!({"linked":linked,"integration_files":integration}))
+        let checks = repos
+            .into_iter()
+            .map(|repo| {
+                json!({"repo":repo,
+            "argv":["cargo","test","--locked","--all-targets"]})
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"linked":linked,"integration_files":integration,"checks":checks}))
     }
 
     fn answer(&self, line: &str) -> Result<Value> {
@@ -126,8 +163,8 @@ impl Map {
             ["find", words @ ..] if !words.is_empty() => self.find(words).map(Value::String),
             ["show", names @ ..] if !names.is_empty() => self.show(names).map(Value::String),
             ["impact", name] => self.impact(Some(name)).map(Value::String),
-            ["tests", name] => self.tests(name),
-            _ => Err("expected find WORDS, show NAME.., impact NAME or tests NAME".into()),
+            ["tests", names @ ..] if !names.is_empty() => self.tests(names),
+            _ => Err("expected find WORDS, show NAME.., impact NAME or tests NAME..".into()),
         }
     }
 
@@ -882,6 +919,21 @@ it_is_small = omega
         assert_eq!(rows[0], rows[6]);
         assert_eq!(rows[7]["answer"]["linked"], json!([]));
         assert_eq!(rows[7]["answer"]["integration_files"], json!([]));
+        fs::remove_dir_all(around).unwrap();
+    }
+
+    #[test]
+    fn batch_tests_keep_the_shortest_path_and_reject_partial_results() {
+        let (around, map) = example("batch");
+        let plan = map.answer("tests Money.rate page page rate").unwrap();
+        assert_eq!(plan, map.answer("tests page Money.rate").unwrap());
+        assert_eq!(plan["linked"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["linked"], map.answer("tests page").unwrap()["linked"]);
+        assert_eq!(plan["checks"].as_array().unwrap().len(), 2);
+        assert_eq!(plan["checks"][1]["repo"], "upper");
+        assert_eq!(plan["checks"][1]["argv"], json!(["cargo", "test", "--locked", "--all-targets"]));
+        assert!(map.answer("tests page zzz aaa zzz").unwrap_err().to_string().contains("aaa, zzz"));
+        assert!(map.answer("tests").is_err());
         fs::remove_dir_all(around).unwrap();
     }
 
