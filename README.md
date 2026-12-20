@@ -16,10 +16,13 @@ show Ledger::usage
 impact Ledger::usage
 tests Ledger::usage Ledger::paid_source
 checks Ledger::usage Ledger::paid_source
+checks-each Ledger::usage Ledger::paid_source
 checks
 ```
 
-In `show`, `impact`, `tests` and `checks`, use `Log::entry` to include every matching implementation of `Log<T>::entry`. Specify the generic qualifier to narrow the match. Short names include every matching suffix across repositories.
+Use `checks-each NAME..` to compare independent changes. For input position `i`, read `plans[plan_ids[i]]` and set its `linked_count` to `linked_counts[i]` on a copy. Positions start at zero and include duplicates. Identical command lists share a plan within this response. An unknown name fails the entire request. Use `checks NAME..` to plan one combined change.
+
+In `show`, `impact`, `tests`, `checks-each` and `checks`, use `Log::entry` to include every matching implementation of `Log<T>::entry`. Specify the generic qualifier to narrow the match. Short names include every matching suffix across repositories.
 
 Send `checks` alone to plan for all staged, unstaged and untracked files in the neighbouring repositories and the current one. Git ignores excluded files. Each path in `files` contributes every indexed definition in that file. Any deleted or unindexed path appears in `unindexed` and expands the plan to all repositories and indexed tests. A clean checkout returns empty arrays. Local commits are outside this worktree comparison. Restart the session after any edit.
 

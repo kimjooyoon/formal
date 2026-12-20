@@ -58,6 +58,9 @@ pub struct Map {
     here: String,
     /// Node numbers sorted by final name component. No copies of qualified paths.
     by_name: OnceLock<Vec<usize>>,
+    /// Integration test files are a repository-wide fallback for dynamic calls.
+    integration: OnceLock<BTreeMap<String, BTreeSet<String>>>,
+    promises: OnceLock<Vec<bool>>,
     /// Built only for text searches. Each word gives the matching nodes and their weighted frequencies.
     terms: OnceLock<HashMap<String, Vec<(usize, f64)>>>,
 }
@@ -68,6 +71,12 @@ const SHOWN: usize = 8;
 /// What nobody uses in any repository, and what only tests use. The compiler can't see that of what is public.
 pub fn unused() -> Result<String> {
     Ok(Map::load()?.without_users().join("\n"))
+}
+
+#[derive(Default, Eq, PartialEq, Ord, PartialOrd)]
+struct Scope<'a> {
+    repos: BTreeSet<&'a String>,
+    measurements: BTreeMap<&'a String, BTreeSet<&'a String>>,
 }
 
 impl Map {
@@ -165,6 +174,16 @@ impl Map {
 
     fn plan(&self, from: Option<&[usize]>, compact: bool) -> Value {
         let mut linked = Vec::new();
+        let (scope, count) = self.scope(from, (!compact).then_some(&mut linked));
+        let mut plan = self.commands(&scope, (!compact).then_some(linked));
+        if compact {
+            plan["linked_count"] = json!(count);
+        }
+        plan
+    }
+
+    fn scope(&self, from: Option<&[usize]>, mut linked: Option<&mut Vec<Value>>) -> (Scope<'_>, usize) {
+        let promises = self.promises.get_or_init(|| self.nodes.iter().map(Node::is_promise).collect());
         let mut count = 0;
         let mut measurements = BTreeMap::<_, BTreeSet<_>>::new();
         let mut repos = BTreeSet::new();
@@ -177,54 +196,84 @@ impl Map {
         for (at, distance) in from.unwrap_or_default().iter().map(|&at| (at, 0)).chain(reached) {
             let node = &self.nodes[at];
             repos.insert(&node.repo);
-            if node.is_promise() {
+            if promises[at] {
                 count += 1;
-                if compact {
-                    if start(&node.text).any(|line| line == measure::MARK) {
-                        measurements.entry(&node.repo).or_default().insert(&node.name);
-                    }
-                    continue;
-                }
-                linked.push(json!({"repo":node.repo,"file":node.file,"line":node.lines.start(),
+                if let Some(linked) = &mut linked {
+                    linked.push(json!({"repo":node.repo,"file":node.file,"line":node.lines.start(),
                     "name":node.name,"distance":distance}));
+                } else if start(&node.text).any(|line| line == measure::MARK) {
+                    measurements.entry(&node.repo).or_default().insert(&node.name);
+                }
             }
         }
+        (Scope { repos, measurements }, count)
+    }
+
+    fn commands(&self, Scope { repos, measurements }: &Scope<'_>, linked: Option<Vec<Value>>) -> Value {
         // Keep the full fallback for dynamic launches and targets outside Cargo conventions.
-        let integration: BTreeSet<_> = self
-            .nodes
-            .iter()
-            .filter(|node| repos.contains(&node.repo) && node.file.starts_with("tests/") && node.is_promise())
-            .map(|node| format!("{}/{}", node.repo, node.file))
-            .collect();
+        let files = self.integration.get_or_init(|| {
+            let mut files = BTreeMap::<String, BTreeSet<String>>::new();
+            for node in &self.nodes {
+                if node.file.starts_with("tests/") && node.is_promise() {
+                    files.entry(node.repo.clone()).or_default().insert(format!("{}/{}", node.repo, node.file));
+                }
+            }
+            files
+        });
+        let integration: BTreeSet<_> = repos.iter().filter_map(|repo| files.get(*repo)).flatten().collect();
         let checks = repos
-            .into_iter()
+            .iter()
             .map(|repo| {
                 json!({"repo":repo,
             "argv":["cargo","test","--locked","--all-targets"]})
             })
             .collect::<Vec<_>>();
-        if compact {
-            let measurements = measurements
-                .into_iter()
-                .map(|(repo, names)| {
-                    let mut argv = vec![
-                        "cargo",
-                        "test",
-                        "--locked",
-                        "--all-targets",
-                        "--",
-                        "--ignored",
-                        "--exact",
-                        "--nocapture",
-                        "--test-threads=1",
-                    ];
-                    argv.extend(names.into_iter().map(String::as_str));
-                    json!({"repo":repo, "argv":argv})
-                })
-                .collect::<Vec<_>>();
-            return json!({"linked_count":count,"integration_files":integration,"checks":checks,"measurements":measurements});
+
+        if let Some(linked) = linked {
+            return json!({"linked":linked,"integration_files":integration,"checks":checks});
         }
-        json!({"linked":linked,"integration_files":integration,"checks":checks})
+        let measurements = measurements
+            .iter()
+            .map(|(repo, names)| {
+                let mut argv = vec![
+                    "cargo",
+                    "test",
+                    "--locked",
+                    "--all-targets",
+                    "--",
+                    "--ignored",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ];
+                argv.extend(names.iter().map(|name| name.as_str()));
+                json!({"repo":repo, "argv":argv})
+            })
+            .collect::<Vec<_>>();
+        json!({"integration_files":integration,"checks":checks,"measurements":measurements})
+    }
+
+    // Keep one entry per input position, sharing command lists even when
+    // different symbols reach different numbers of tests in the same repos.
+    fn checks_each(&self, names: &[&str]) -> Result<Value> {
+        let mut ids = BTreeMap::new();
+        let mut plans = Vec::new();
+        let mut plan_ids = Vec::with_capacity(names.len());
+        let mut linked_counts = Vec::with_capacity(names.len());
+        for name in names {
+            let from = self.called(name)?;
+            let (scope, count) = self.scope(Some(&from), None);
+            linked_counts.push(count);
+            let id = match ids.entry(scope) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    plans.push(self.commands(entry.key(), None));
+                    *entry.insert(plans.len() - 1)
+                }
+            };
+            plan_ids.push(id);
+        }
+        Ok(json!({"plans":plans,"plan_ids":plan_ids,"linked_counts":linked_counts}))
     }
 
     fn answer(&mut self, line: &str) -> Result<Value> {
@@ -237,8 +286,12 @@ impl Map {
             ["find", words @ ..] if !words.is_empty() => self.find(words).map(Value::String),
             ["show", names @ ..] if !names.is_empty() => self.show(names).map(Value::String),
             ["impact", name] => self.impact(Some(name)).map(Value::String),
+            ["checks-each", names @ ..] if !names.is_empty() => self.checks_each(names),
             [kind @ ("tests" | "checks"), names @ ..] if !names.is_empty() => self.tests(names, *kind == "checks"),
-            _ => Err("expected find WORDS, show NAME.., impact NAME, tests NAME.. or checks [NAME..]".into()),
+            _ => Err(
+                "expected find WORDS, show NAME.., impact NAME, tests NAME.., checks-each NAME.. or checks [NAME..]"
+                    .into(),
+            ),
         }
     }
 
@@ -355,6 +408,8 @@ impl Map {
 
     fn add(&mut self, node: Node) -> usize {
         self.by_name.take();
+        self.integration.take();
+        self.promises.take();
         self.nodes.push(node);
         self.nodes.len() - 1
     }
@@ -557,11 +612,14 @@ impl Map {
 
     /// Everything that uses these, also through others, the nearest first, each with how far it is.
     fn all_users(&self, from: &[usize]) -> Vec<(usize, usize)> {
-        let mut seen: HashSet<usize> = from.iter().copied().collect();
+        let mut seen = vec![false; self.nodes.len()];
+        for &at in from {
+            seen[at] = true;
+        }
         let mut next: VecDeque<(usize, usize)> = from.iter().map(|at| (*at, 0)).collect();
         let mut found = Vec::new();
         while let Some((at, far)) = next.pop_front() {
-            for user in self.users[at].iter().filter(|user| seen.insert(**user)) {
+            for user in self.users[at].iter().filter(|user| !std::mem::replace(&mut seen[**user], true)) {
                 found.push((*user, far + 1));
                 next.push_back((*user, far + 1));
             }
@@ -1204,6 +1262,39 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         assert!(map.answer("checks fee missing").is_err());
         map.nodes[3].text = format!("#[test]\nfn selling() {{\n{}\n}}", measure::MARK);
         assert_eq!(map.answer("checks fee").unwrap()["measurements"], json!([]));
+    }
+
+    #[test]
+    fn independent_plans_share_commands_but_keep_counts_and_input_order() {
+        let mut map = small();
+        map.nodes[3].text = "#[test]\nfn selling() {}".into();
+        map.users[2].insert(0);
+        assert!(map.answer("checks-each").is_err());
+        assert!(map.answer("checks-each fee missing").is_err());
+        let batch = map.answer("checks-each fee pay alone fee selling").unwrap();
+        assert_eq!(batch["plan_ids"], json!([0, 0, 0, 0, 0]));
+        assert_eq!(batch["linked_counts"], json!([1, 1, 0, 1, 1]));
+        assert_eq!(batch["plans"].as_array().unwrap().len(), 1);
+        let mut extra = node("speed", &format!("#[test]\n{}\nfn speed() {{}}", measure::MARK), Kind::Test);
+        extra.file = "tests/extra.rs".into();
+        map.add(extra);
+        map.users.push(BTreeSet::new());
+        let batch = map.answer("checks-each speed fee alone").unwrap();
+        assert_eq!(batch["plan_ids"], json!([0, 1, 1]));
+        assert_eq!(batch["plans"][1]["integration_files"], json!(["here/tests/extra.rs"]));
+        assert_eq!(batch["plans"][1]["measurements"], json!([]));
+    }
+
+    #[test]
+    fn separate_checks_reconstruct_each_cross_repository_plan() {
+        let (around, mut map) = example("separate");
+        let batch = map.answer("checks-each page Money.rate rate page").unwrap();
+        for (i, name) in ["page", "Money.rate", "rate", "page"].iter().enumerate() {
+            let mut plan = batch["plans"][batch["plan_ids"][i].as_u64().unwrap() as usize].clone();
+            plan["linked_count"] = batch["linked_counts"][i].clone();
+            assert_eq!(plan, map.answer(&format!("checks {name}")).unwrap());
+        }
+        fs::remove_dir_all(around).unwrap();
     }
 
     #[test]
