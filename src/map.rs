@@ -126,8 +126,14 @@ impl Map {
     fn pending(&self) -> Result<Value> {
         let mut files = BTreeSet::new();
         let mut deleted = BTreeSet::new();
-        for (repo, folder) in &self.folders {
-            let status = git(folder, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])?;
+        let status = self.folders.iter().map(|(repo, folder)| {
+            move || {
+                let entries =
+                    git(folder, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])?;
+                Ok((repo, entries))
+            }
+        });
+        for (repo, status) in ship::side_by_side(status.collect())? {
             for entry in status.split_terminator('\0') {
                 let file = entry.get(3..).ok_or("invalid git status")?;
                 let path = format!("{repo}/{file}");
@@ -1326,6 +1332,9 @@ tests that it reaches: upper 1; nearest tests: a_page_shows_the_fee\ntaken out: 
         assert_eq!(unknown["unindexed"], json!(["lower/src/lib.rs", "upper/a b\nc"]));
         assert_eq!(unknown["files"], json!(["lower/src/lib.rs", "upper/a b\nc"]));
         assert_eq!(unknown["checks"].as_array().unwrap().len(), 2);
+        // A failed neighbour must never look like a clean or partially covered workspace.
+        fs::rename(&folders[1], around.join("moved")).unwrap();
+        assert!(map.answer("checks").is_err());
         fs::remove_dir_all(around).unwrap();
     }
 }
