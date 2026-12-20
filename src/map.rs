@@ -129,7 +129,7 @@ impl Map {
                     "name":node.name,"distance":distance}));
             }
         }
-        // Spawning a binary leaves no Rust reference to its functions.
+        // Keep the full fallback for dynamic launches and targets outside Cargo conventions.
         let integration: BTreeSet<_> = self
             .nodes
             .iter()
@@ -265,6 +265,7 @@ impl Map {
     /// The definitions in the Rust files of a repository, and what each uses.
     fn code(&mut self, repo: &str, folder: &Path, ids: &mut Ids, uses: &mut Uses) -> Result<()> {
         let index = fs::read(folder.join(INDEX))?;
+        let executable = |name: &str| format!("{repo} bin {name}");
         for document in fields(&index).filter(|(field, _)| *field == 2).map(|(_, document)| document) {
             let of = |wanted: u64| fields(document).filter(move |(field, _)| *field == wanted).map(|(_, bytes)| bytes);
             let file = String::from_utf8_lossy(of(1).next().unwrap_or_default()).into_owned();
@@ -276,11 +277,25 @@ impl Map {
             let lines: Vec<&str> = text.lines().collect();
             let mut all: Vec<Occurrence> = of(2).filter_map(Occurrence::read).collect();
             // (every file there is a program of its own, whose names could be those of the library)
-            if file.starts_with("tests/") {
+            let binary = match file.as_str() {
+                "src/main.rs" => Some(repo),
+                path => path
+                    .strip_prefix("src/bin/")
+                    .and_then(|p| p.strip_suffix("/main.rs").or_else(|| p.strip_suffix(".rs")))
+                    .filter(|name| !name.contains('/')),
+            };
+            if ["tests/", "examples/", "src/bin/"]
+                .iter()
+                .any(|prefix| file.strip_prefix(prefix).is_some_and(|path| !path.contains('/')))
+            {
                 let own: HashSet<String> =
                     all.iter().filter(|found| found.is_definition).map(|found| found.symbol.clone()).collect();
                 all.iter_mut().filter(|found| own.contains(&found.symbol)).for_each(|found| {
-                    found.symbol = found.symbol.replacen(" 0.1.0 ", &format!(" {file} "), 1);
+                    if let Some((package, rest)) = found.symbol.split_once(' ')
+                        && let Some((_, item)) = rest.split_once(' ')
+                    {
+                        found.symbol = format!("{package} {file} {item}");
+                    }
                 });
             }
             let mut places: Vec<(RangeInclusive<usize>, usize)> = Vec::new();
@@ -306,12 +321,31 @@ impl Map {
                     kind: if is_test { Kind::Test } else { Kind::Code },
                 });
                 ids.entry(found.symbol.clone()).or_insert(at);
+                if self.nodes[at].name == "main"
+                    && let Some(name) = binary
+                {
+                    ids.insert(executable(name), at);
+                }
                 places.push((whole, at));
             }
             for found in all.iter().filter(|found| !found.is_definition) {
                 let around = places.iter().filter(|(lines, _)| lines.contains(&found.line));
                 if let Some((_, user)) = around.min_by_key(|(lines, _)| lines.end() - lines.start()) {
-                    uses.push((*user, found.symbol.clone()));
+                    // Only follow real env! references, never examples in strings or comments.
+                    if file.starts_with("tests/")
+                        && found.symbol.ends_with(" macros/builtin/env!")
+                        && let Some(line) = lines.get(found.line - 1)
+                        && let Some(call) = line.get(found.column..)
+                        && let Some(arg) = call.strip_prefix("env!").and_then(|s| s.trim_start().strip_prefix('('))
+                        && let Some(name) = arg
+                            .trim_start()
+                            .strip_prefix("\"CARGO_BIN_EXE_")
+                            .and_then(|s| s.split_once('"').map(|(name, _)| name))
+                    {
+                        uses.push((*user, executable(name)));
+                    } else {
+                        uses.push((*user, found.symbol.clone()));
+                    }
                 }
             }
         }
@@ -451,16 +485,26 @@ impl Map {
         for (kind, what) in
             [(Kind::Code, "code"), (Kind::Spec, "proofs"), (Kind::Text, "documents"), (Kind::Test, "tests")]
         {
-            let of: Vec<_> = users.iter().filter(|(at, _)| self.nodes[*at].kind == kind).collect();
-            let near: Vec<&str> =
-                of.iter().filter(|(_, far)| *far == 1).map(|(at, _)| &*self.nodes[*at].name).collect();
+            let of: Vec<_> = users
+                .iter()
+                .filter(|(at, _)| {
+                    let node = &self.nodes[*at];
+                    node.kind == kind && (kind != Kind::Test || node.is_promise())
+                })
+                .collect();
+            let near: Vec<&str> = of
+                .iter()
+                .filter(|(_, far)| kind == Kind::Test || *far == 1)
+                .map(|(at, _)| &*self.nodes[*at].name)
+                .collect();
             if of.is_empty() {
                 continue;
             }
             let mut repos = BTreeMap::new();
             of.iter().for_each(|(at, _)| *repos.entry(&*self.nodes[*at].repo).or_insert(0) += 1);
             let repos: Vec<String> = repos.into_iter().map(|(repo, count)| format!("{repo} {count}")).collect();
-            lines.push(format!("{what} that it reaches: {}; next to it: {}", repos.join(", "), few(&near)));
+            let label = if kind == Kind::Test { "nearest tests" } else { "next to it" };
+            lines.push(format!("{what} that it reaches: {}; {label}: {}", repos.join(", "), few(&near)));
         }
         let is_one = |node: &&Node| node.kind == Kind::Test && node.text.contains(measure::MARK);
         let measured = users.iter().map(|(at, _)| &self.nodes[*at]).filter(is_one);
@@ -521,8 +565,7 @@ impl Map {
         let names = |list: &[usize]| few(&list.iter().map(|at| &*self.nodes[*at].name).collect::<Vec<_>>());
         let mut lines = vec![format!("changed: {}", names(&code))];
         lines.extend(self.reach(&code));
-        let is_tested =
-            |at: &usize| self.all_users(&[*at]).iter().any(|(user, _)| self.nodes[*user].kind == Kind::Test);
+        let is_tested = |at: &usize| self.all_users(&[*at]).iter().any(|(user, _)| self.nodes[*user].is_promise());
         let free: Vec<usize> =
             code.iter().copied().filter(|at| self.nodes[*at].is_function() && !is_tested(at)).collect();
         for (what, list) in [
@@ -704,6 +747,7 @@ fn index(folder: &Path, near: &near::Sources) -> Result<()> {
 struct Occurrence {
     symbol: String,
     line: usize,
+    column: usize,
     is_definition: bool,
     /// For a definition, all its lines.
     inside: Option<RangeInclusive<usize>>,
@@ -723,10 +767,12 @@ impl Occurrence {
             let last = if numbers.len() == 4 { numbers[2] } else { *numbers.first()? };
             Some(numbers[0]..=last)
         };
+        let mut range = of(1)?;
         let roles = of(3).and_then(|mut bytes| number(&mut bytes)).unwrap_or(0);
         Some(Self {
             symbol: symbol.strip_prefix("rust-analyzer cargo ")?.to_string(),
-            line: *place(of(1)?)?.start(),
+            line: number(&mut range)? as usize + 1,
+            column: number(&mut range)? as usize,
             is_definition: roles & 1 == 1,
             inside: of(7).and_then(place),
         })
@@ -883,8 +929,11 @@ it_is_small = omega
         let mut document = field(1, file.as_bytes());
         for (symbol, on, is_definition) in all {
             let at = lines.iter().position(|line| line.contains(on)).unwrap();
-            let mut occurrence =
-                [field(1, &[at as u8, 0, 1]), field(2, format!("rust-analyzer cargo {symbol}").as_bytes())].concat();
+            let mut occurrence = [
+                field(1, &[at as u8, lines[at].find(on).unwrap() as u8, 1]),
+                field(2, format!("rust-analyzer cargo {symbol}").as_bytes()),
+            ]
+            .concat();
             if *is_definition {
                 let end = " ".repeat(lines[at].len() - lines[at].trim_start().len()) + "}";
                 let last = if lines[at].ends_with('{') { (at..).find(|at| lines[*at] == end).unwrap() } else { at };
@@ -933,6 +982,60 @@ it_is_small = omega
         write(folders[1].join(INDEX), &indexed("src/lib.rs", UPPER, &upper));
         let map = Map::read(&folders[1], &folders).unwrap();
         (around, map)
+    }
+
+    #[test]
+    fn executable_references_link_only_their_own_tests() {
+        let (around, _) = example("spawn");
+        let folder = around.join("upper");
+        let mut index = Vec::new();
+        let mut add = |path: &str, text: &str, symbols: &[(&str, &str, bool)]| {
+            let file = folder.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+            index.extend(indexed(path, text, symbols));
+        };
+        let main = "upper 0.1.0 main().";
+        let run = "upper 0.1.0 run().";
+        let env = "core library macros/builtin/env!";
+        let program = "fn run() {}\nfn main() { run() }";
+        let symbols = [(main, "fn main", true), (run, "fn run", true), (run, "run() }", false)];
+        add("examples/other.rs", program, &symbols);
+        add("src/bin/my-tool.rs", program, &symbols);
+        add("src/main.rs", program, &symbols);
+        add(
+            "tests/cli.rs",
+            r#"const TOOL: &str = env!("CARGO_BIN_EXE_my-tool");
+#[test]
+fn spawn() { start(TOOL) }
+#[test]
+fn direct() { start(env!("CARGO_BIN_EXE_upper")) }
+#[test]
+fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
+            &[
+                ("upper 0.1.0 TOOL.", "const TOOL", true),
+                (env, "env!(\"CARGO_BIN_EXE_my-tool", false),
+                ("upper 0.1.0 spawn().", "fn spawn", true),
+                ("upper 0.1.0 TOOL.", "start(TOOL)", false),
+                ("upper 0.1.0 direct().", "fn direct", true),
+                (env, "env!(\"CARGO_BIN_EXE_upper", false),
+                ("upper 0.1.0 unrelated().", "fn unrelated", true),
+            ],
+        );
+        fs::write(folder.join(INDEX), index).unwrap();
+        let map = Map::read(&folder, std::slice::from_ref(&folder)).unwrap();
+        let tests = |file: &str| {
+            let run = map.nodes.iter().position(|n| n.file == file && n.name == "run").unwrap();
+            map.all_users(&[run])
+                .into_iter()
+                .filter(|(i, _)| map.nodes[*i].is_promise())
+                .map(|(i, d)| (map.nodes[i].name.as_str(), d))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tests("src/bin/my-tool.rs"), [("spawn", 3)]);
+        assert_eq!(tests("src/main.rs"), [("direct", 2)]);
+        assert!(tests("examples/other.rs").is_empty());
+        fs::remove_dir_all(around).unwrap();
     }
 
     #[test]
@@ -1102,7 +1205,7 @@ it_is_small = omega
         }
         let wanted = "changed: fee
 code that it reaches: lower 1, upper 2; next to it: Shop::Shown::show
-tests that it reaches: upper 1; next to it: \ntaken out: gone";
+tests that it reaches: upper 1; nearest tests: a_page_shows_the_fee\ntaken out: gone";
         assert_eq!(map.changes("HEAD").unwrap(), wanted);
         // What isn't tested, and a test that says something else.
         fs::write(folders[0].join("src/lib.rs"), older.replace("fn old() {", "fn old()  {")).unwrap();
