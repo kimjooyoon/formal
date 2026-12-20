@@ -450,9 +450,13 @@ impl Map {
                     }
                 });
             }
-            let mut places: Vec<(RangeInclusive<usize>, usize)> = Vec::new();
+            // The index uses one-based lines here. Build the enclosing definition once per line.
+            let mut owners = vec![None; lines.len() + 1];
             for found in all.iter().filter(|found| found.is_definition && !found.symbol.ends_with('/')) {
                 let Some(inside) = found.inside.clone() else { continue };
+                if inside.is_empty() || !(1..=lines.len()).contains(inside.start()) {
+                    continue;
+                }
                 let above = lines[..inside.start() - 1].iter().rev().take_while(|line| is_above(line.trim()));
                 let whole = inside.start() - above.count()..=*inside.end();
                 let text = lines[whole.start() - 1..*whole.end().min(&lines.len())].join("\n");
@@ -478,11 +482,10 @@ impl Map {
                 {
                     ids.insert(executable(name), at);
                 }
-                places.push((whole, at));
+                mark_owner(&mut owners, whole, at);
             }
-            for found in all.iter().filter(|found| !found.is_definition) {
-                let around = places.iter().filter(|(lines, _)| lines.contains(&found.line));
-                if let Some((_, user)) = around.min_by_key(|(lines, _)| lines.end() - lines.start()) {
+            for found in all.into_iter().filter(|found| !found.is_definition) {
+                if let Some(&Some((_, user))) = owners.get(found.line) {
                     // Only follow real env! references, never examples in strings or comments.
                     if file.starts_with("tests/")
                         && found.symbol.ends_with(" macros/builtin/env!")
@@ -494,9 +497,9 @@ impl Map {
                             .strip_prefix("\"CARGO_BIN_EXE_")
                             .and_then(|s| s.split_once('"').map(|(name, _)| name))
                     {
-                        uses.push((*user, executable(name)));
+                        uses.push((user, executable(name)));
                     } else {
-                        uses.push((*user, found.symbol.clone()));
+                        uses.push((user, found.symbol));
                     }
                 }
             }
@@ -898,6 +901,19 @@ fn index(folder: &Path, near: &near::Sources) -> Result<()> {
     Ok(fs::write(indexed, state)?)
 }
 
+// Nested definitions own their references. Keep the first index entry on equal spans.
+fn mark_owner(owners: &mut [Option<(usize, usize)>], lines: RangeInclusive<usize>, at: usize) {
+    if lines.is_empty() {
+        return;
+    }
+    let width = lines.end() - lines.start();
+    for owner in owners.iter_mut().skip(*lines.start()).take(width.saturating_add(1)) {
+        if owner.is_none_or(|(old, _)| width < old) {
+            *owner = Some((width, at));
+        }
+    }
+}
+
 /// A place in a file where a symbol stands.
 struct Occurrence {
     symbol: String,
@@ -912,7 +928,7 @@ impl Occurrence {
     /// Reads one of the index, but for names that mean something only in their function.
     fn read(bytes: &[u8]) -> Option<Self> {
         let of = |wanted: u64| fields(bytes).find(|(field, _)| *field == wanted).map(|(_, bytes)| bytes);
-        let symbol = String::from_utf8_lossy(of(2)?).into_owned();
+        let symbol = String::from_utf8_lossy(of(2)?.strip_prefix(b"rust-analyzer cargo ")?).into_owned();
         // (a place is the first line, the column, the last line if it is another, and the column)
         let place = |bytes: &[u8]| {
             let (mut numbers, mut rest) = (Vec::new(), bytes);
@@ -925,7 +941,7 @@ impl Occurrence {
         let mut range = of(1)?;
         let roles = of(3).and_then(|mut bytes| number(&mut bytes)).unwrap_or(0);
         Some(Self {
-            symbol: symbol.strip_prefix("rust-analyzer cargo ")?.to_string(),
+            symbol,
             line: number(&mut range)? as usize + 1,
             column: number(&mut range)? as usize,
             is_definition: roles & 1 == 1,
@@ -1137,6 +1153,27 @@ it_is_small = omega
         write(folders[1].join(INDEX), &indexed("src/lib.rs", UPPER, &upper));
         let map = Map::read(&folders[1], &folders).unwrap();
         (around, map)
+    }
+
+    #[test]
+    fn line_owners_match_the_first_smallest_enclosing_definition() {
+        let spans = [3..=14, 2..=15, 4..=8, 7..=11, 4..=8, 6..=6, 1..=1, 15..=19, RangeInclusive::new(9, 4)];
+        for start in 0..spans.len() {
+            let mut owners = vec![None; 17];
+            let order: Vec<_> = spans.iter().cycle().skip(start).take(spans.len()).collect();
+            for (at, &span) in order.iter().enumerate() {
+                mark_owner(&mut owners, span.clone(), at);
+                for (line, owner) in owners.iter().enumerate() {
+                    let expected = order[..=at]
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, range)| range.contains(&line))
+                        .min_by_key(|(_, range)| range.end() - range.start())
+                        .map(|(i, _)| i);
+                    assert_eq!(owner.map(|(_, i)| i), expected);
+                }
+            }
+        }
     }
 
     #[test]
