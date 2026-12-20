@@ -100,7 +100,7 @@ impl Map {
         Ok(all.into_iter().flatten().map(show).collect::<Vec<_>>().join("\n\n"))
     }
 
-    fn tests(&self, names: &[&str]) -> Result<Value> {
+    fn tests(&self, names: &[&str], compact: bool) -> Result<Value> {
         let mut from = Vec::new();
         let mut missing = BTreeSet::new();
         for name in names {
@@ -119,12 +119,63 @@ impl Map {
         }
         from.sort_unstable();
         from.dedup();
+        Ok(self.plan(Some(&from), compact))
+    }
+
+    /// Include every definition in a dirty file. A missing file has no current references.
+    fn pending(&self) -> Result<Value> {
+        let mut files = BTreeSet::new();
+        let mut deleted = BTreeSet::new();
+        for (repo, folder) in &self.folders {
+            let status = git(folder, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])?;
+            for entry in status.split_terminator('\0') {
+                let file = entry.get(3..).ok_or("invalid git status")?;
+                let path = format!("{repo}/{file}");
+                if entry[..2].contains('D') {
+                    deleted.insert(path.clone());
+                }
+                files.insert(path);
+            }
+        }
+        let mut unindexed = files.clone();
+        let mut from = Vec::new();
+        if !files.is_empty() {
+            for (at, node) in self.nodes.iter().enumerate() {
+                let file = format!("{}/{}", node.repo, node.file);
+                if files.contains(&file) && !deleted.contains(&file) {
+                    from.push(at);
+                    unindexed.remove(&file);
+                }
+            }
+        }
+        let mut plan = self.plan(unindexed.is_empty().then_some(from.as_slice()), true);
+        plan["files"] = json!(files);
+        plan["unindexed"] = json!(unindexed);
+        Ok(plan)
+    }
+
+    fn plan(&self, from: Option<&[usize]>, compact: bool) -> Value {
         let mut linked = Vec::new();
+        let mut count = 0;
+        let mut measurements = BTreeMap::<_, BTreeSet<_>>::new();
         let mut repos = BTreeSet::new();
-        for (at, distance) in from.iter().map(|&at| (at, 0)).chain(self.all_users(&from)) {
+        let reached = if let Some(from) = from {
+            self.all_users(from)
+        } else {
+            repos.extend(self.folders.keys());
+            (0..self.nodes.len()).map(|at| (at, 0)).collect()
+        };
+        for (at, distance) in from.unwrap_or_default().iter().map(|&at| (at, 0)).chain(reached) {
             let node = &self.nodes[at];
             repos.insert(&node.repo);
             if node.is_promise() {
+                count += 1;
+                if compact {
+                    if start(&node.text).any(|line| line == measure::MARK) {
+                        measurements.entry(&node.repo).or_default().insert(&node.name);
+                    }
+                    continue;
+                }
                 linked.push(json!({"repo":node.repo,"file":node.file,"line":node.lines.start(),
                     "name":node.name,"distance":distance}));
             }
@@ -143,7 +194,28 @@ impl Map {
             "argv":["cargo","test","--locked","--all-targets"]})
             })
             .collect::<Vec<_>>();
-        Ok(json!({"linked":linked,"integration_files":integration,"checks":checks}))
+        if compact {
+            let measurements = measurements
+                .into_iter()
+                .map(|(repo, names)| {
+                    let mut argv = vec![
+                        "cargo",
+                        "test",
+                        "--locked",
+                        "--all-targets",
+                        "--",
+                        "--ignored",
+                        "--exact",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ];
+                    argv.extend(names.into_iter().map(String::as_str));
+                    json!({"repo":repo, "argv":argv})
+                })
+                .collect::<Vec<_>>();
+            return json!({"linked_count":count,"integration_files":integration,"checks":checks,"measurements":measurements});
+        }
+        json!({"linked":linked,"integration_files":integration,"checks":checks})
     }
 
     fn answer(&self, line: &str) -> Result<Value> {
@@ -152,8 +224,9 @@ impl Map {
             ["find", words @ ..] if !words.is_empty() => self.find(words).map(Value::String),
             ["show", names @ ..] if !names.is_empty() => self.show(names).map(Value::String),
             ["impact", name] => self.impact(Some(name)).map(Value::String),
-            ["tests", names @ ..] if !names.is_empty() => self.tests(names),
-            _ => Err("expected find WORDS, show NAME.., impact NAME or tests NAME..".into()),
+            ["checks"] => self.pending(),
+            [kind @ ("tests" | "checks"), names @ ..] if !names.is_empty() => self.tests(names, *kind == "checks"),
+            _ => Err("expected find WORDS, show NAME.., impact NAME, tests NAME.. or checks [NAME..]".into()),
         }
     }
 
@@ -1083,6 +1156,33 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
     }
 
     #[test]
+    fn checks_include_only_linked_measurements_and_keep_the_full_fallback() {
+        let mut map = small();
+        map.nodes[3].text = format!("#[test]\n{}\nfn selling() {{}}", measure::MARK);
+        map.nodes[3].file = "tests/market.rs".into();
+        let mut other = node("unrelated", &map.nodes[3].text, Kind::Test);
+        other.repo = "other".into();
+        map.add(other);
+        map.users.push(BTreeSet::new());
+        let full = map.answer("tests fee pay").unwrap();
+        let plan = map.answer("checks pay fee selling fee").unwrap();
+        assert_eq!(full["checks"], plan["checks"]);
+        assert_eq!(full["integration_files"], plan["integration_files"]);
+        assert_eq!(plan["linked_count"], 1);
+        assert!(plan.get("linked").is_none());
+        assert_eq!(
+            plan["measurements"],
+            json!([{"repo":"here","argv":["cargo","test","--locked","--all-targets","--","--ignored","--exact","--nocapture","--test-threads=1","tests::selling"]}])
+        );
+        assert_eq!(map.answer("checks fee").unwrap(), plan);
+        assert_eq!(map.answer("checks alone").unwrap()["measurements"], json!([]));
+        assert_eq!(map.answer("checks").unwrap()["files"], json!([]));
+        assert!(map.answer("checks fee missing").is_err());
+        map.nodes[3].text = format!("#[test]\nfn selling() {{\n{}\n}}", measure::MARK);
+        assert_eq!(map.answer("checks fee").unwrap()["measurements"], json!([]));
+    }
+
+    #[test]
     fn terms_keep_unicode_boundaries_and_order() {
         assert_eq!(
             split("payJudge_fooBar 한글 lowerÜpper").collect::<Vec<_>>(),
@@ -1206,6 +1306,11 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         let wanted = "changed: fee
 code that it reaches: lower 1, upper 2; next to it: Shop::Shown::show
 tests that it reaches: upper 1; nearest tests: a_page_shows_the_fee\ntaken out: gone";
+        let pending = map.answer("checks").unwrap();
+        assert_eq!(pending["files"], json!(["lower/src/lib.rs"]));
+        assert_eq!(pending["unindexed"], json!([]));
+        assert_eq!(pending["checks"].as_array().unwrap().len(), 2);
+        assert_eq!(pending["linked_count"], 1);
         assert_eq!(map.changes("HEAD").unwrap(), wanted);
         // What isn't tested, and a test that says something else.
         fs::write(folders[0].join("src/lib.rs"), older.replace("fn old() {", "fn old()  {")).unwrap();
@@ -1214,6 +1319,13 @@ tests that it reaches: upper 1; nearest tests: a_page_shows_the_fee\ntaken out: 
         assert_eq!(map.changes("HEAD").unwrap(), wanted);
         folders.iter().for_each(|folder| _ = git(folder, &["checkout", "-q", "."]));
         assert_eq!(map.changes("HEAD").unwrap(), "");
+        assert_eq!(map.answer("checks").unwrap()["checks"], json!([]));
+        fs::write(folders[1].join("a b\nc"), "other").unwrap();
+        git(&folders[0], &["rm", "-q", "src/lib.rs"]);
+        let unknown = map.answer("checks").unwrap();
+        assert_eq!(unknown["unindexed"], json!(["lower/src/lib.rs", "upper/a b\nc"]));
+        assert_eq!(unknown["files"], json!(["lower/src/lib.rs", "upper/a b\nc"]));
+        assert_eq!(unknown["checks"].as_array().unwrap().len(), 2);
         fs::remove_dir_all(around).unwrap();
     }
 }

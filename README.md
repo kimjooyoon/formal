@@ -15,8 +15,14 @@ find paid rewards
 show Ledger::usage
 impact Ledger::usage
 tests Ledger::usage Ledger::paid_source
+checks Ledger::usage Ledger::paid_source
+checks
 ```
 
-In `show`, `impact` and `tests`, use `Log::entry` to include every matching implementation of `Log<T>::entry`. Specify the generic qualifier to narrow the match. Short names include every matching suffix across repositories.
+In `show`, `impact`, `tests` and `checks`, use `Log::entry` to include every matching implementation of `Log<T>::entry`. Specify the generic qualifier to narrow the match. Short names include every matching suffix across repositories.
+
+Send `checks` alone to plan for all staged, unstaged and untracked files in the neighbouring repositories and the current one. Git ignores excluded files. Each path in `files` contributes every indexed definition in that file. Any deleted or unindexed path appears in `unindexed` and expands the plan to all repositories and indexed tests. A clean checkout returns empty arrays. Local commits are outside this worktree comparison. Restart the session after any edit.
+
+Use `checks NAME..` for a compact plan. It keeps the same repository checks and integration files, counts linked tests in `linked_count` and lists separate `measurements` commands for linked tests marked as measurements. Run these one repository at a time. Verify that Cargo ran the named tests, since exact filters may miss names that differ at runtime. Use `tests NAME..` to inspect locations and distances.
 
 The first three commands give the same text as individual lookups. `tests NAME..` returns `linked` test locations and their shortest reference distances. Distance zero names a test itself. `integration_files` lists indexed integration test files in the affected repositories, including candidates whose links through external processes are invisible to Rust. Send all changed names together. Each test appears once at its shortest distance from any name. Unknown names fail the whole request. Use each `checks` entry to run its `argv` in the named repository. A failing process identifies the repository and command to retry. Check local dependency overrides before testing unpublished changes across repositories. These are navigation hints. An empty result gives no assurance of test coverage. The session never runs tests or publishes changes.
