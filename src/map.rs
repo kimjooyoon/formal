@@ -579,12 +579,10 @@ impl Map {
         let mut map = Self { here: called(here), ..Self::default() };
         let (mut ids, mut uses) = (HashMap::new(), Uses::new());
         assert_eq!(folders.len(), indexes.len());
-        for (folder, mut file) in folders.iter().zip(indexes) {
+        for (folder, file) in folders.iter().zip(indexes) {
             let repo = called(folder);
             map.folders.insert(repo.clone(), folder.clone());
-            let mut bytes = Vec::with_capacity(file.metadata()?.len() as usize);
-            file.read_to_end(&mut bytes)?;
-            map.code(&repo, folder, &bytes, &mut ids, &mut uses)?;
+            map.code(&repo, folder, std::io::BufReader::new(file), &mut ids, &mut uses)?;
         }
         for folder in folders {
             let repo = called(folder);
@@ -608,10 +606,18 @@ impl Map {
         self.nodes.len() - 1
     }
 
-    fn code(&mut self, repo: &str, folder: &Path, index: &[u8], ids: &mut Ids, uses: &mut Uses) -> Result<()> {
+    fn code(
+        &mut self,
+        repo: &str,
+        folder: &Path,
+        mut index: impl BufRead,
+        ids: &mut Ids,
+        uses: &mut Uses,
+    ) -> Result<()> {
         let executable = |name: &str| format!("{repo} bin {name}");
-        for document in fields(index).filter(|(field, _)| *field == 2).map(|(_, document)| document) {
-            let of = |wanted: u64| fields(document).filter(move |(field, _)| *field == wanted).map(|(_, bytes)| bytes);
+        let mut document = Vec::new();
+        while next_document(&mut index, &mut document)? {
+            let of = |wanted: u64| fields(&document).filter(move |(field, _)| *field == wanted).map(|(_, bytes)| bytes);
             let file = String::from_utf8_lossy(of(1).next().unwrap_or_default()).into_owned();
             let path = folder.join(&file);
             if file.starts_with("tools/") || !path.is_file() {
@@ -1140,26 +1146,67 @@ struct Occurrence<'a> {
 
 impl<'a> Occurrence<'a> {
     fn read(bytes: &'a [u8]) -> Option<Self> {
-        let of = |wanted: u64| fields(bytes).find(|(field, _)| *field == wanted).map(|(_, bytes)| bytes);
-        let symbol = String::from_utf8_lossy(of(2)?.strip_prefix(b"rust-analyzer cargo ")?);
-        let place = |bytes: &[u8]| {
-            let (mut numbers, mut rest) = (Vec::new(), bytes);
-            while let Some(number) = number(&mut rest) {
-                numbers.push(number as usize + 1);
+        let mut parts = [None; 8];
+        for (key, bytes) in fields(bytes) {
+            if let Some(part) = parts.get_mut(key as usize) {
+                part.get_or_insert(bytes);
             }
-            let last = if numbers.len() == 4 { numbers[2] } else { *numbers.first()? };
-            Some(numbers[0]..=last)
-        };
-        let mut range = of(1)?;
-        let roles = of(3).and_then(|mut bytes| number(&mut bytes)).unwrap_or(0);
+        }
+        let symbol = String::from_utf8_lossy(parts[2]?.strip_prefix(b"rust-analyzer cargo ")?);
+        let mut range = parts[1]?;
+        let roles = parts[3].and_then(|mut bytes| number(&mut bytes)).unwrap_or(0);
+        let line = |bytes: &mut &[u8]| usize::try_from(number(bytes)?).ok()?.checked_add(1);
+        let inside = parts[7].and_then(|mut bytes| {
+            let first = line(&mut bytes)?;
+            number(&mut bytes)?;
+            let third = line(&mut bytes)?;
+            let last = if bytes.is_empty() {
+                first
+            } else {
+                number(&mut bytes)?;
+                third
+            };
+            Some(first..=last)
+        });
         Some(Self {
             symbol,
-            line: number(&mut range)? as usize + 1,
-            column: number(&mut range)? as usize,
+            line: line(&mut range)?,
+            column: usize::try_from(number(&mut range)?).ok()?,
             is_definition: roles & 1 == 1,
-            inside: of(7).and_then(place),
+            inside,
         })
     }
+}
+
+fn next_document(input: &mut impl BufRead, document: &mut Vec<u8>) -> std::io::Result<bool> {
+    fn header(input: &mut impl BufRead) -> std::io::Result<Option<u64>> {
+        let mut bytes = [0; 10];
+        for i in 0..bytes.len() {
+            if input.read(&mut bytes[i..=i])? == 0 {
+                return Ok(None);
+            }
+            if bytes[i] < 128 {
+                return Ok(number(&mut &bytes[..=i]));
+            }
+        }
+        Ok(None)
+    }
+    while let Some(key) = header(input)? {
+        let Some(size) = header(input)? else { break };
+        match key & 7 {
+            0 => continue,
+            2 if key >> 3 == 2 => {
+                document.clear();
+                input.take(size).read_to_end(document)?;
+                return Ok(document.len() as u64 == size);
+            }
+            2 => {
+                std::io::copy(&mut input.take(size), &mut std::io::sink())?;
+            }
+            _ => break,
+        }
+    }
+    Ok(false)
 }
 
 fn fields(mut bytes: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
@@ -1172,7 +1219,7 @@ fn fields(mut bytes: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
                 start.len() - bytes.len()
             }
             2 => {
-                let size = number(&mut bytes)? as usize;
+                let size = usize::try_from(number(&mut bytes)?).ok()?;
                 let (field, rest) = bytes.split_at_checked(size)?;
                 bytes = rest;
                 return Some((key >> 3, field));
@@ -1187,6 +1234,9 @@ fn number(bytes: &mut &[u8]) -> Option<u64> {
     let mut value = 0;
     for at in 0..10 {
         let byte = *bytes.get(at)?;
+        if at == 9 && byte > 1 {
+            return None;
+        }
         value |= u64::from(byte & 127) << (7 * at);
         if byte < 128 {
             *bytes = &bytes[at + 1..];
@@ -1356,6 +1406,43 @@ pub mod tests {
         assert_eq!(found, [(1, &[172, 2][..]), (2, b"ab")]);
         assert_eq!(number(&mut &[172u8, 2][..]), Some(300));
         assert_eq!(number(&mut &[255u8; 12][..]), None);
+    }
+
+    #[test]
+    fn streamed_documents_preserve_order_across_boundaries_and_drop_incomplete_records() {
+        let data = [
+            field(1, b"metadata"),
+            vec![32, 172, 2],
+            field(2, b"one"),
+            field(3, &[7; 1024]),
+            field(2, b"two"),
+            vec![18, 4, 1],
+        ]
+        .concat();
+        for capacity in [1, 2, 3, 16, 1024] {
+            let mut reader = std::io::BufReader::with_capacity(capacity, data.as_slice());
+            let mut doc = Vec::new();
+            for expected in [b"one", b"two"] {
+                assert!(next_document(&mut reader, &mut doc).unwrap());
+                assert_eq!(&doc, expected);
+            }
+            assert!(!next_document(&mut reader, &mut doc).unwrap());
+        }
+        for invalid in [vec![18, 128], vec![18, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2]] {
+            assert!(!next_document(&mut invalid.as_slice(), &mut Vec::new()).unwrap());
+        }
+    }
+
+    #[test]
+    fn occurrence_ranges_accept_both_line_formats_and_reject_overflow() {
+        let symbol = field(2, b"rust-analyzer cargo formal 0.1.0 map/query().");
+        for (span, expected) in [(&[5, 2, 8][..], 6..=6), (&[5, 2, 8, 1][..], 6..=9)] {
+            let row = [field(7, span), vec![24, 1], symbol.clone(), field(1, &[5, 3, 7])].concat();
+            let item = Occurrence::read(&row).unwrap();
+            assert_eq!((item.line, item.column, item.is_definition, item.inside), (6, 3, true, Some(expected)));
+        }
+        let huge = [vec![255; 9], vec![1, 0]].concat();
+        assert!(Occurrence::read(&[symbol, field(1, &huge)].concat()).is_none());
     }
 
     const LOWER: &str = "/// What is kept.
