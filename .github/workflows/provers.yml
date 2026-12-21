@@ -17,7 +17,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - run: cargo formal setup --build && cargo formal pack
       - run: |
           tag="checker-$(sed -n 's/^pub const RATTLE_COMMIT.*"\(.*\)";/\1/p' src/rules.rs)"

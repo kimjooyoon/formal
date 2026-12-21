@@ -450,7 +450,7 @@ pub fn new(name: &str, description: &str) -> Result<String> {
         ("spec/attacks.txt", &attacks),
         ("rustfmt.toml", include_str!("../rustfmt.toml")),
         (".gitignore", include_str!("../.gitignore")),
-        (".github/workflows/check.yml", WORKFLOW),
+        (".github/workflows/check.yml", &workflow()),
     ] {
         write(&folder.join(path), text)?;
     }
@@ -480,26 +480,9 @@ path = \"formal.rs\"
 formal = { git = \"https://github.com/kimjooyoon/formal\" }
 ";
 
-const WORKFLOW: &str = "\
-name: check
-on:
-  push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
-permissions:
-  contents: read
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-jobs:
-  check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: kimjooyoon/formal@main
-";
+fn workflow() -> String {
+    include_str!("../.github/workflows/check.yml").replace("uses: ./\n", "uses: kimjooyoon/formal@main\n")
+}
 
 #[cfg(test)]
 mod tests {
@@ -507,6 +490,27 @@ mod tests {
 
     use super::{code, own_code};
     use crate::git;
+
+    #[test]
+    fn generated_checks_pin_external_actions_and_drop_checkout_credentials() {
+        let check = super::workflow();
+        assert_eq!(check.matches("uses: kimjooyoon/formal@main").count(), 1);
+        assert!(!check.contains("uses: ./"));
+        assert!(check.contains("contents: read"));
+        let checkout = |text: &str| {
+            let (_, rest) = text.split_once("uses: actions/checkout@").unwrap();
+            let (rev, options) = rest.split_once('\n').unwrap();
+            assert!(options.starts_with("        with:\n          persist-credentials: false\n"));
+            assert!(rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()));
+            rev.to_owned()
+        };
+        let rev = checkout(&check);
+        for text in [include_str!("../.github/workflows/tool.yml"), include_str!("../.github/workflows/provers.yml")] {
+            assert_eq!(checkout(text), rev);
+        }
+        let cache = include_str!("../action.yml").split_once("uses: actions/cache@").unwrap().1.lines().next().unwrap();
+        assert!(cache.len() == 40 && cache.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
 
     #[test]
     fn only_github_remotes_identify_ci_repositories() {
