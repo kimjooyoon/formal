@@ -233,8 +233,11 @@ impl Map {
             })
             .collect::<Vec<_>>();
 
+        let mut result = json!({"integration_files":integration});
+        result["checks"] = Value::Array(checks);
         if let Some(linked) = linked {
-            return json!({"linked":linked,"integration_files":integration,"checks":checks});
+            result["linked"] = Value::Array(linked);
+            return result;
         }
         let measurements = measurements
             .iter()
@@ -254,7 +257,8 @@ impl Map {
                 json!({"repo":repo, "argv":argv})
             })
             .collect::<Vec<_>>();
-        json!({"integration_files":integration,"checks":checks,"measurements":measurements})
+        result["measurements"] = Value::Array(measurements);
+        result
     }
 
     // Each bit is one independent change. Forward only new bits, coalescing
@@ -349,7 +353,8 @@ impl Map {
             }
         }
         let (plan_ids, linked_counts): (Vec<_>, Vec<_>) = names.iter().map(|name| answers[positions[name]]).unzip();
-        let mut result = json!({"plans":plans,"plan_ids":plan_ids,"linked_counts":linked_counts});
+        let mut result = json!({"plan_ids":plan_ids,"linked_counts":linked_counts});
+        result["plans"] = Value::Array(plans);
         if let Some(links) = links {
             let mut inputs = vec![Vec::new(); unique.len()];
             for (i, name) in names.iter().enumerate() {
@@ -403,13 +408,16 @@ impl Map {
     }
 
     /// One read-only snapshot. A bad question must not hide any later answers.
-    pub fn query(&mut self, input: impl BufRead, mut output: impl Write) -> Result<String> {
+    pub fn query(&mut self, input: impl BufRead, output: impl Write) -> Result<String> {
+        let mut output = std::io::BufWriter::new(output);
         for line in input.lines() {
-            let response = match self.answer(&line?) {
-                Ok(answer) => json!({"answer":answer}),
-                Err(error) => json!({"error":error.to_string()}),
+            // Move large test maps into the envelope instead of copying every location.
+            let row = match self.answer(&line?) {
+                Ok(answer) => ("answer", answer),
+                Err(error) => ("error", Value::String(error.to_string())),
             };
-            writeln!(output, "{response}")?;
+            serde_json::to_writer(&mut output, &BTreeMap::from([row]))?;
+            output.write_all(b"\n")?;
             output.flush()?;
         }
         Ok(String::new())
@@ -1386,6 +1394,46 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         assert_eq!(rows[7]["answer"]["linked"], json!([]));
         assert_eq!(rows[7]["answer"]["integration_files"], json!([]));
         fs::remove_dir_all(around).unwrap();
+    }
+
+    #[test]
+    fn large_query_rows_flush_individually_and_preserve_escaping() {
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            ends: Vec<usize>,
+        }
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let n = bytes.len().min(127);
+                self.bytes.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.ends.push(self.bytes.len());
+                Ok(())
+            }
+        }
+        let mut map = small();
+        map.nodes[3].text = "#[test]\nfn selling() {}".into();
+        map.nodes[3].file = "한글\n\"path\\".repeat(2000);
+        let mut sink = Sink::default();
+        let mut expected = Vec::new();
+        let mut ends = Vec::new();
+        let questions = "checks-map fee pay fee\nshow absent\ntests fee\nchecks-each fee pay";
+        for question in questions.lines() {
+            let value = match map.answer(question) {
+                Ok(answer) => json!({"answer":answer}),
+                Err(error) => json!({"error":error.to_string()}),
+            };
+            expected.extend_from_slice(value.to_string().as_bytes());
+            expected.push(b'\n');
+            ends.push(expected.len());
+        }
+        assert!(ends[0] > 16384);
+        map.query(questions.as_bytes(), &mut sink).unwrap();
+        assert_eq!(sink.ends, ends);
+        assert!(sink.bytes == expected);
     }
 
     #[test]
