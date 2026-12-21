@@ -8,6 +8,7 @@ mod builds;
 mod check;
 mod docs;
 mod fast;
+mod graph;
 mod hook;
 mod map;
 mod measure;
@@ -38,6 +39,10 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
     (
         "know",
         &[
+            (
+                "graph [--list|ID..]",
+                "return root IDs, all IDs or the dependency-first JSON slice for the requested tasks",
+            ),
             ("status", "what isn't as usual here; a session starts with it"),
             (
                 "find WORDS",
@@ -217,6 +222,7 @@ fn enter(folder: &Path) -> Result<()> {
 fn run_tool(args: &[&str], here: &Path) -> Result<String> {
     let published = format!("origin/{}", rules::BASE_BRANCH);
     match args {
+        ["graph", ids @ ..] => graph::query(ids),
         ["status"] => status(),
         ["time"] => time::time(None),
         ["time", file] => time::time(Some(&here.join(file))),

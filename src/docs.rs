@@ -81,6 +81,7 @@ pub fn outputs() -> Result<BTreeMap<String, String>> {
         }
         outputs.insert(path.clone(), text);
     }
+    crate::graph::generate(&mut outputs)?;
     Ok(outputs)
 }
 

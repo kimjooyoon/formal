@@ -1,0 +1,17 @@
+{"repo":"formal","roots":["graph","query","checks","prove","ship"],"nodes":[
+{"id":"graph","out":["task.dag"],"op":"cargo formal graph ID...","guard":["in=all prior node IDs","src,test=local file#literal","read only","--list=IDs"],"src":["src/graph.rs#fn select("],"test":["src/graph.rs#fn graph_slices_share_prerequisites_and_reject_partial_requests("]},
+{"id":"generate","in":["graph"],"out":["generated.files"],"op":"cargo formal gen","guard":["edit spec/graph.json","edit @doc for additional outputs","never edit generated files"],"src":["src/docs.rs#fn outputs("],"test":["src/graph.rs#fn graph_rejects_missing_evidence_and_outside_paths("]},
+{"id":"query","out":["session.jsonl"],"op":"cargo formal query -","guard":["one line per request","answer xor error","restart after edits","suffix matches all qualifiers"],"src":["src/map.rs#fn query"],"test":["src/map.rs#fn a_session_preserves_results_and_recovers_from_bad_questions("]},
+{"id":"find","in":["query"],"out":["symbols"],"op":"find WORDS","src":["src/map.rs#fn search("]},
+{"id":"show","in":["query"],"out":["definitions"],"op":"show NAME...","guard":["Log::entry includes Log<T>::entry"],"src":["src/map.rs#fn show("]},
+{"id":"impact","in":["query"],"out":["dependents"],"op":"impact NAME","src":["src/map.rs#fn impact("]},
+{"id":"tests","in":["query"],"out":["linked.distances","integration_files"],"op":"tests NAME...","guard":["shortest distance","0=self","unknown rejects batch"],"src":["src/map.rs#fn tests("],"test":["src/map.rs#fn batch_tests_keep_the_shortest_path_and_reject_partial_results("]},
+{"id":"checks","in":["query"],"out":["checks.argv","measurements.argv","integration_files","linked_count"],"op":"checks [NAME...]","guard":["no names=dirty paths across workspace","deleted or unindexed=full plan","named=union","execute in repo","verify exact tests ran","serialize measurements"],"src":["src/map.rs#fn plan("],"test":["src/map.rs#fn checks_include_only_linked_measurements_and_keep_the_full_fallback("]},
+{"id":"checks-each","in":["query"],"out":["plans","plan_ids","linked_counts"],"op":"checks-each NAME...","guard":["copy plans[plan_ids[i]]","replace linked_count with linked_counts[i]","duplicates positional"],"src":["src/map.rs#fn checks_each("],"test":["src/map.rs#fn independent_plans_share_commands_but_keep_counts_and_input_order("]},
+{"id":"checks-map","in":["checks-each"],"out":["tests","groups"],"op":"checks-map NAME...","guard":["groups[test.group]=zero-based input positions"],"src":["src/map.rs#fn checks_each("],"test":["src/map.rs#fn checks_map_keeps_test_membership_across_chunks_and_duplicate_inputs("]},
+{"id":"prove","out":["verdict"],"op":"cargo formal check --fresh","guard":["AnTT+Z3+generated equality","no proof of prose or runtime semantics"],"src":["src/check.rs#fn check("]},
+{"id":"attack","in":["prove"],"out":["caught.mutations"],"op":"cargo formal attack","guard":["isolated copies","spec/attacks.txt"],"src":["src/attack.rs"],"test":["src/attack.rs#fn attacks_are_read_and_applied("]},
+{"id":"measure","out":["comparison"],"op":"cargo formal measure","guard":["compare origin/main"],"src":["src/measure.rs#fn measure("],"test":["tests/measure.rs"]},
+{"id":"ship","in":["checks","prove"],"out":["pushed.revisions"],"op":"cargo formal ship MESSAGE [FOLDER...]","guard":["authorized changes only","dependent repositories advance together"],"src":["src/ship.rs#fn ship("],"test":["src/ship.rs#fn what_is_used_is_shipped_first("]},
+{"id":"ci","in":["ship"],"out":["ci.results"],"op":"cargo formal ci","src":["src/ship.rs#fn ci("]}
+]}
