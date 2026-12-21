@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -566,20 +566,23 @@ impl Map {
             let here = Path::new(".").canonicalize()?;
             let folders: Vec<_> = self.folders.values().cloned().collect();
             let sources = near::sources(&folders)?;
-            ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources)).collect())?;
-            *self = Self::read(&here, &folders)?;
+            let indexes = ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources)).collect())?;
+            *self = Self::read(&here, &folders, indexes)?;
         }
         Ok(())
     }
 
     /// Puts together what the indexes and the specifications of these repositories say.
-    fn read(here: &Path, folders: &[PathBuf]) -> Result<Self> {
+    fn read(here: &Path, folders: &[PathBuf], indexes: Vec<fs::File>) -> Result<Self> {
         let mut map = Self { here: called(here), ..Self::default() };
         let (mut ids, mut uses) = (HashMap::new(), Uses::new());
-        for folder in folders {
+        assert_eq!(folders.len(), indexes.len());
+        for (folder, mut file) in folders.iter().zip(indexes) {
             let repo = called(folder);
             map.folders.insert(repo.clone(), folder.clone());
-            map.code(&repo, folder, &mut ids, &mut uses)?;
+            let mut bytes = Vec::with_capacity(file.metadata()?.len() as usize);
+            file.read_to_end(&mut bytes)?;
+            map.code(&repo, folder, &bytes, &mut ids, &mut uses)?;
         }
         for folder in folders {
             let repo = called(folder);
@@ -604,10 +607,9 @@ impl Map {
     }
 
     /// The definitions in the Rust files of a repository, and what each uses.
-    fn code(&mut self, repo: &str, folder: &Path, ids: &mut Ids, uses: &mut Uses) -> Result<()> {
-        let index = fs::read(folder.join(INDEX))?;
+    fn code(&mut self, repo: &str, folder: &Path, index: &[u8], ids: &mut Ids, uses: &mut Uses) -> Result<()> {
         let executable = |name: &str| format!("{repo} bin {name}");
-        for document in fields(&index).filter(|(field, _)| *field == 2).map(|(_, document)| document) {
+        for document in fields(index).filter(|(field, _)| *field == 2).map(|(_, document)| document) {
             let of = |wanted: u64| fields(document).filter(move |(field, _)| *field == wanted).map(|(_, bytes)| bytes);
             let file = String::from_utf8_lossy(of(1).next().unwrap_or_default()).into_owned();
             let path = folder.join(&file);
@@ -1087,17 +1089,51 @@ const INDEXED: &str = "target/map.state";
 const SETTINGS: &str = "target/map.json";
 
 /// Makes the index anew if the code changed, or that of a repository which it uses.
-fn index(folder: &Path, near: &near::Sources) -> Result<()> {
+fn index(folder: &Path, near: &near::Sources) -> Result<fs::File> {
     let (settings, state) = near::seen(folder, near)?;
+    cached_index(folder, &state, |path| {
+        write(&folder.join(SETTINGS), &settings)?;
+        let args = ["scip", ".", "--output", path, "--config-path", SETTINGS];
+        let run = output(Command::new("rust-analyzer").current_dir(folder).args(args));
+        run.map_err(|error| format!("{error}\nnext: rustup component add rust-analyzer"))?;
+        let folders: Vec<_> = near.keys().cloned().collect();
+        let now = near::sources(&folders)?;
+        if near::seen(folder, &now)? != (settings, state.clone()) {
+            return Err("sources changed during indexing; restart the query".into());
+        }
+        Ok(())
+    })
+}
+
+// Each worker holds just one repository lock. Open the result before unlocking:
+// another process may publish a different snapshot before the graph reads it.
+fn cached_index(folder: &Path, state: &str, build: impl FnOnce(&str) -> Result<()>) -> Result<fs::File> {
+    fs::create_dir_all(folder.join("target"))?;
+    let lock =
+        fs::File::options().write(true).create(true).truncate(false).open(folder.join("target/.cargo-map-lock"))?;
+    lock.lock()?;
     let indexed = folder.join(INDEXED);
-    if fs::read_to_string(&indexed).is_ok_and(|old| old == state) && folder.join(INDEX).is_file() {
-        return Ok(());
+    let file = folder.join(INDEX);
+    if fs::read_to_string(&indexed).is_ok_and(|old| old == state) && file.is_file() {
+        return Ok(fs::File::open(file)?);
     }
-    write(&folder.join(SETTINGS), settings)?;
-    let args = ["scip", ".", "--output", INDEX, "--config-path", SETTINGS];
-    let run = output(Command::new("rust-analyzer").current_dir(folder).args(args));
-    run.map_err(|error| format!("{error}\nnext: rustup component add rust-analyzer"))?;
-    Ok(fs::write(indexed, state)?)
+    let name = format!("target/map-{}.scip", std::process::id());
+    let next = folder.join(&name);
+    let remove = |path: &Path| match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    remove(&next)?;
+    if let Err(error) = build(&name) {
+        remove(&next)?;
+        return Err(error);
+    }
+    let ready = fs::File::open(&next)?;
+    // An interrupted publication must never pair the old key with new bytes.
+    remove(&indexed)?;
+    fs::rename(next, file)?;
+    fs::write(indexed, state)?;
+    Ok(ready)
 }
 
 // Nested definitions own their references. Keep the first index entry on equal spans.
@@ -1188,6 +1224,57 @@ fn number(bytes: &mut &[u8]) -> Option<u64> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_index_readers_build_once_and_keep_their_open_snapshot() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let folder = crate::tests::folder("index-readers");
+        let gate = Barrier::new(8);
+        let builds = AtomicUsize::new(0);
+        let work = || {
+            gate.wait();
+            cached_index(&folder, "first", |path| {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(fs::write(folder.join(path), "one")?)
+            })
+        };
+        let readers = ship::side_by_side(vec![&work; 8]).unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        let mut latest = cached_index(&folder, "second", |path| Ok(fs::write(folder.join(path), "two")?)).unwrap();
+        for mut reader in readers {
+            let mut bytes = String::new();
+            reader.read_to_string(&mut bytes).unwrap();
+            assert_eq!(bytes, "one");
+        }
+        let mut bytes = String::new();
+        latest.read_to_string(&mut bytes).unwrap();
+        assert_eq!(bytes, "two");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn failed_or_missing_index_output_never_poison_the_previous_snapshot() {
+        let folder = crate::tests::folder("index-retry");
+        let save = |path: &str| Ok(fs::write(folder.join(path), "complete")?);
+        cached_index(&folder, "good", save).unwrap();
+        assert!(
+            cached_index(&folder, "changed", |path| {
+                fs::write(folder.join(path), "partial")?;
+                Err("cancelled".into())
+            })
+            .is_err()
+        );
+        assert!(cached_index(&folder, "changed", |_| Ok(())).is_err());
+        cached_index(&folder, "good", |_| panic!("lost the previous index")).unwrap();
+        assert_eq!(fs::read_to_string(folder.join(INDEX)).unwrap(), "complete");
+        fs::remove_file(folder.join(INDEX)).unwrap();
+        cached_index(&folder, "good", save).unwrap();
+        assert_eq!(fs::read_to_string(folder.join(INDEX)).unwrap(), "complete");
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     fn node(name: &str, about: &str, kind: Kind) -> Node {
         let (name, about) = (name.to_string(), about.to_string());
@@ -1366,7 +1453,9 @@ it_is_small = omega
         write(folders[0].join(INDEX), &index.concat());
         write(folders[1].join("src/lib.rs"), UPPER.as_bytes());
         write(folders[1].join(INDEX), &indexed("src/lib.rs", UPPER, &upper));
-        let map = Map::read(&folders[1], &folders).unwrap();
+        let map =
+            Map::read(&folders[1], &folders, folders.iter().map(|p| fs::File::open(p.join(INDEX)).unwrap()).collect())
+                .unwrap();
         (around, map)
     }
 
@@ -1430,7 +1519,8 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
             ],
         );
         fs::write(folder.join(INDEX), index).unwrap();
-        let map = Map::read(&folder, std::slice::from_ref(&folder)).unwrap();
+        let map = Map::read(&folder, std::slice::from_ref(&folder), vec![fs::File::open(folder.join(INDEX)).unwrap()])
+            .unwrap();
         let tests = |file: &str| {
             let run = map.nodes.iter().position(|n| n.file == file && n.name == "run").unwrap();
             map.all_users(&[run])
