@@ -484,14 +484,51 @@ impl Map {
             Answer(Answer<'a>),
             Error(String),
         }
-        let mut output = std::io::BufWriter::new(output);
+        // A row fits only if the writer has not already streamed a prefix.
+        // In particular, never retain just the tail of a large test map.
+        struct Stream<W> {
+            sink: W,
+            sent: bool,
+        }
+        impl<W: Write> Write for Stream<W> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.sent = true;
+                self.sink.write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.sink.flush()
+            }
+        }
+
+        let mut output = std::io::BufWriter::with_capacity(8192, Stream { sink: output, sent: false });
+        let mut recent = HashMap::<String, Vec<u8>>::new();
         for line in input.lines() {
-            let row = match self.reply(&line?) {
+            let line = line?;
+            let key = line.trim();
+            if let Some(bytes) = recent.get(key) {
+                output.write_all(bytes)?;
+                output.flush()?;
+                continue;
+            }
+            let row = match self.reply(key) {
                 Ok(answer) => Row::Answer(answer),
                 Err(error) => Row::Error(error.to_string()),
             };
+            output.get_mut().sent = false;
             serde_json::to_writer(&mut output, &row)?;
             output.write_all(b"\n")?;
+            // Named plans depend only on this graph. Bare checks must read
+            // Git again, and errors must be retried even within a session.
+            if !output.get_ref().sent
+                && key.len() <= 1024
+                && matches!(row, Row::Answer(Answer::Plan(Plan { files: None, .. }) | Answer::Batch { .. }))
+            {
+                if recent.len() == 32 {
+                    recent.clear();
+                }
+                recent.insert(key.to_owned(), output.buffer().to_vec());
+            }
             output.flush()?;
         }
         Ok(String::new())
@@ -1661,7 +1698,7 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         let mut sink = Sink::default();
         let mut expected = Vec::new();
         let mut ends = Vec::new();
-        let questions = "checks-map fee pay fee\nshow absent\ntests fee\nchecks-each fee pay";
+        let questions = "checks-map fee pay fee\nshow absent\ntests fee\nchecks-each fee pay\nchecks-map fee pay fee\ntests fee\nchecks-each fee pay";
         for question in questions.lines() {
             let value = match map.answer(question) {
                 Ok(answer) => json!({"answer":answer}),
@@ -1675,6 +1712,55 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         map.query(questions.as_bytes(), &mut sink).unwrap();
         assert_eq!(sink.ends, ends);
         assert!(sink.bytes == expected);
+    }
+
+    #[test]
+    fn repeated_plans_keep_positions_and_never_reuse_git_status() {
+        let (around, mut map) = example("live-status");
+        let folders = ["lower", "upper"].map(|name| around.join(name));
+        for folder in &folders {
+            git(folder, &["init", "-q"]).unwrap();
+            git(folder, &["add", "."]).unwrap();
+            git(folder, &["-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-qm", "base"]).unwrap();
+        }
+        let mut input = String::from("checks\nchecks fee\nchecks-each fee fee\nchecks fee\nchecks absent\n");
+        for i in 1..=34 {
+            input.push_str(&format!("checks{}fee\n", " ".repeat(i)));
+        }
+        input.push_str("checks-each fee fee\nchecks fee\nchecks\n");
+        struct Sink {
+            bytes: Vec<u8>,
+            marker: PathBuf,
+            rows: usize,
+        }
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let n = bytes.len().min(13);
+                self.bytes.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.rows += 1;
+                if self.rows == 1 {
+                    fs::write(&self.marker, "changed")?;
+                }
+                Ok(())
+            }
+        }
+        let mut sink = Sink { bytes: Vec::new(), marker: folders[0].join("new file"), rows: 0 };
+        map.query(input.as_bytes(), &mut sink).unwrap();
+        let rows: Vec<Value> =
+            String::from_utf8(sink.bytes).unwrap().lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(sink.rows, input.lines().count());
+        assert_eq!(rows.len(), sink.rows);
+        assert_eq!(rows[0]["answer"]["files"], json!([]));
+        assert_eq!(rows.last().unwrap()["answer"]["unindexed"], json!(["lower/new file"]));
+        assert_eq!(rows[1], rows[3]);
+        assert!(rows[4]["error"].is_string());
+        assert!(rows[5..39].iter().all(|row| row == &rows[1]));
+        assert_eq!(rows[39], rows[2]);
+        assert_eq!(rows[40], rows[1]);
+        fs::remove_dir_all(around).unwrap();
     }
 
     #[test]
