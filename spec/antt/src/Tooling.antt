@@ -105,12 +105,15 @@ z3_macos = "e891d3a0e31f5899d3beed8345b4565787cb59d9e2bb205ec86a776674096e89"
 -- tests Ledger::usage Ledger::paid_source
 -- checks Ledger::usage Ledger::paid_source
 -- checks-each Ledger::usage Ledger::paid_source
+-- checks-map Ledger::usage Ledger::paid_source
 -- checks
 -- ```
 --
 -- Use `checks-each NAME..` to compare independent changes. For input position `i`, read `plans[plan_ids[i]]` and set its `linked_count` to `linked_counts[i]` on a copy. Positions start at zero and include duplicates. Identical command lists share a plan within this response. An unknown name fails the entire request. Use `checks NAME..` to plan one combined change.
 --
--- In `show`, `impact`, `tests`, `checks-each` and `checks`, use `Log::entry` to include every matching implementation of `Log<T>::entry`. Specify the generic qualifier to narrow the match. Short names include every matching suffix across repositories.
+-- Use `checks-map NAME..` to get the same independent plans plus test locations. For each `test` in `tests`, `groups[test.group]` lists the zero-based input positions linked to that test, including repeated names. Each test has repo, file, line and name. Use `tests NAME` for distance and traversal order. Keep the integration files and run the full commands in each plan even when no indexed test is linked.
+--
+-- In `show`, `impact`, `tests`, `checks-each`, `checks-map` and `checks`, use `Log::entry` to include every matching implementation of `Log<T>::entry`. Specify the generic qualifier to narrow the match. Short names include every matching suffix across repositories.
 --
 -- Send `checks` alone to plan for all staged, unstaged and untracked files in the neighbouring repositories and the current one. Git ignores excluded files. Each path in `files` contributes every indexed definition in that file. Any deleted or unindexed path appears in `unindexed` and expands the plan to all repositories and indexed tests. A clean checkout returns empty arrays. Local commits are outside this worktree comparison. Restart the session after any edit.
 --

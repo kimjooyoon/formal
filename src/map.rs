@@ -80,6 +80,9 @@ struct Scope<'a> {
     measurements: BTreeMap<&'a String, BTreeSet<&'a String>>,
 }
 
+// For each linked test, keep only nonempty words of the input bitset.
+type TestLinks = BTreeMap<usize, Vec<(usize, u64)>>;
+
 impl Map {
     /// Finds what these words are about.
     pub fn find(&self, words: &[&str]) -> Result<String> {
@@ -256,8 +259,13 @@ impl Map {
 
     // Each bit is one independent change. Forward only new bits, coalescing
     // pending arrivals so a cycle or a diamond never counts a test twice.
-    fn scopes(&self, names: &[&str]) -> Result<Vec<(Scope<'_>, usize)>> {
-        if names.len() < 8 {
+    fn scopes(
+        &self,
+        names: &[&str],
+        offset: usize,
+        mut links: Option<&mut TestLinks>,
+    ) -> Result<Vec<(Scope<'_>, usize)>> {
+        if names.len() < 8 && links.is_none() {
             return names.iter().map(|name| Ok(self.scope(Some(&self.called(name)?), None))).collect();
         }
         let mut seen = vec![0u64; self.nodes.len()];
@@ -291,6 +299,9 @@ impl Map {
             let node = &self.nodes[at];
             *repos.entry(&node.repo).or_default() |= bits;
             if promises[at] {
+                if let Some(links) = &mut links {
+                    links.entry(at).or_default().push((offset, bits));
+                }
                 let measured = start(&node.text).any(|line| line == measure::MARK);
                 while bits != 0 {
                     let (scope, count) = &mut scopes[bits.trailing_zeros() as usize];
@@ -312,7 +323,7 @@ impl Map {
     }
 
     // Preserve first-use order for plans as well as the original input positions.
-    fn checks_each(&self, names: &[&str]) -> Result<Value> {
+    fn checks_each(&self, names: &[&str], locations: bool) -> Result<Value> {
         let mut unique = Vec::new();
         let mut positions = HashMap::new();
         for &name in names {
@@ -324,8 +335,9 @@ impl Map {
         let mut ids = BTreeMap::new();
         let mut plans = Vec::new();
         let mut answers = Vec::with_capacity(unique.len());
+        let mut links = locations.then(TestLinks::new);
         for chunk in unique.chunks(u64::BITS as usize) {
-            for (scope, count) in self.scopes(chunk)? {
+            for (scope, count) in self.scopes(chunk, answers.len(), links.as_mut())? {
                 let id = match ids.entry(scope) {
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
@@ -337,7 +349,38 @@ impl Map {
             }
         }
         let (plan_ids, linked_counts): (Vec<_>, Vec<_>) = names.iter().map(|name| answers[positions[name]]).unzip();
-        Ok(json!({"plans":plans,"plan_ids":plan_ids,"linked_counts":linked_counts}))
+        let mut result = json!({"plans":plans,"plan_ids":plan_ids,"linked_counts":linked_counts});
+        if let Some(links) = links {
+            let mut inputs = vec![Vec::new(); unique.len()];
+            for (i, name) in names.iter().enumerate() {
+                inputs[positions[name]].push(i);
+            }
+            // Tests reached by exactly the same changes share one list of input positions.
+            let mut groups = HashMap::new();
+            let mut members = Vec::new();
+            let mut tests = Vec::with_capacity(links.len());
+            for (at, words) in links {
+                let group = *groups.entry(words).or_insert_with_key(|words| {
+                    let mut indices = Vec::new();
+                    for &(offset, mut bits) in words {
+                        while bits != 0 {
+                            indices.extend_from_slice(&inputs[offset + bits.trailing_zeros() as usize]);
+                            bits &= bits - 1;
+                        }
+                    }
+                    indices.sort_unstable();
+                    members.push(indices);
+                    members.len() - 1
+                });
+                let node = &self.nodes[at];
+                tests.push(
+                    json!({"repo":node.repo,"file":node.file,"line":node.lines.start(),"name":node.name,"group":group}),
+                );
+            }
+            result["groups"] = json!(members);
+            result["tests"] = Value::Array(tests);
+        }
+        Ok(result)
     }
 
     fn answer(&mut self, line: &str) -> Result<Value> {
@@ -350,10 +393,10 @@ impl Map {
             ["find", words @ ..] if !words.is_empty() => self.find(words).map(Value::String),
             ["show", names @ ..] if !names.is_empty() => self.show(names).map(Value::String),
             ["impact", name] => self.impact(Some(name)).map(Value::String),
-            ["checks-each", names @ ..] if !names.is_empty() => self.checks_each(names),
+            [kind @ ("checks-each" | "checks-map"), names @ ..] if !names.is_empty() => self.checks_each(names, *kind=="checks-map"),
             [kind @ ("tests" | "checks"), names @ ..] if !names.is_empty() => self.tests(names, *kind == "checks"),
             _ => Err(
-                "expected find WORDS, show NAME.., impact NAME, tests NAME.., checks-each NAME.. or checks [NAME..]"
+                "expected find WORDS, show NAME.., impact NAME, tests NAME.., checks-each NAME.., checks-map NAME.. or checks [NAME..]"
                     .into(),
             ),
         }
@@ -1453,6 +1496,61 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         }
         let error = map.answer(&format!("checks-each {} missing another", names.join(" "))).unwrap_err();
         assert!(error.to_string().starts_with("no missing"));
+    }
+
+    #[test]
+    fn checks_map_keeps_test_membership_across_chunks_and_duplicate_inputs() {
+        let mut map = small();
+        map.nodes[3].text = "#[test]\nfn selling() {}".into();
+        let empty = map.answer("checks-map sell").unwrap();
+        assert_eq!(empty["groups"], json!([]));
+        assert_eq!(empty["tests"], json!([]));
+        let mut names = Vec::new();
+        for i in 0..132 {
+            let name = format!("job{i}");
+            let at = map.add(node(&name, "", Kind::Code));
+            map.users.push(BTreeSet::new());
+            if i % 3 != 0 {
+                map.users[at].insert(0);
+            }
+            if i % 7 == 0 {
+                map.users[at].insert(at - 1);
+                map.users[at - 1].insert(at);
+            }
+            let t = map.add(node(&format!("check{i}"), "#[test]\nfn check() {}", Kind::Test));
+            map.users.push(BTreeSet::new());
+            map.users[at].insert(t);
+            names.push(name);
+        }
+        names.insert(64, "job1".into());
+        names.extend(["job1".into(), "job65".into(), "check3".into()]);
+        for n in [1, 7, 8, 63, 64, 65, 66, 128, names.len()] {
+            let line = names[..n].join(" ");
+            let mut batch = map.answer(&format!("checks-map {line}")).unwrap();
+            let tests = batch.as_object_mut().unwrap().remove("tests").unwrap();
+            let groups = batch.as_object_mut().unwrap().remove("groups").unwrap();
+            assert_eq!(batch, map.answer(&format!("checks-each {line}")).unwrap());
+            let mut actual = vec![Vec::new(); n];
+            for mut test in tests.as_array().unwrap().clone() {
+                let group = test.as_object_mut().unwrap().remove("group").unwrap().as_u64().unwrap() as usize;
+                for i in groups[group].as_array().unwrap() {
+                    actual[i.as_u64().unwrap() as usize].push(test.clone());
+                }
+            }
+            for (name, mut got) in names.iter().zip(actual) {
+                let mut expected = map.answer(&format!("tests {name}")).unwrap()["linked"].take();
+                let expected = expected.as_array_mut().unwrap();
+                for test in expected.iter_mut() {
+                    test.as_object_mut().unwrap().remove("distance");
+                }
+                got.sort_by_key(Value::to_string);
+                expected.sort_by_key(Value::to_string);
+                assert_eq!(&got, expected);
+            }
+        }
+        assert!(map.answer("checks-map").is_err());
+        assert!(map.answer("checks-map job1 missing job2").is_err());
+        assert!(map.answer("checks-map job1").is_ok());
     }
 
     #[test]

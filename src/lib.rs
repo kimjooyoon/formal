@@ -50,7 +50,7 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
             ("show NAME..", "the code, the test or the definition with this name, instead of its whole file"),
             (
                 "query -",
-                "read find WORDS, show NAME.., impact NAME, tests NAME.. (test locations), checks-each NAME.. (independent plans) or checks [NAME..] (commands for names or dirty files) from stdin on one repository snapshot. One JSON answer or error per line. Restart after edits",
+                "read find WORDS, show NAME.., impact NAME, tests NAME.. (test locations), checks-each NAME.. (independent plans), checks-map NAME.. (plans and test membership) or checks [NAME..] (commands for names or dirty files) from stdin on one repository snapshot. One JSON answer or error per line. Restart after edits",
             ),
             ("unused", "what no code in any of these repositories uses"),
             ("time [SESSION]", "where the time of an agent's session went"),
