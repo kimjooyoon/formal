@@ -1,5 +1,3 @@
-//! `check`: do the specifications hold, and do the generated files follow from them?
-
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -7,10 +5,8 @@ use std::process::{Command, Stdio};
 
 use crate::{Result, digest, docs, files, setup, ship, write};
 
-/// Holds the fingerprint of the last state that passed.
 const PASSED: &str = "target/passed";
 
-/// Unless `fresh`, a state that has passed on this machine passes again unread, and AnTT uses its cache.
 pub fn check(fresh: bool) -> Result<String> {
     setup::installed()?;
     let state = fingerprint()?;
@@ -26,7 +22,6 @@ pub fn check(fresh: bool) -> Result<String> {
     Ok("ok".into())
 }
 
-/// A hash of every file that a verdict depends on, and of the tools that give it.
 fn fingerprint() -> Result<String> {
     let (mut texts, mut tools) = (Vec::new(), Vec::new());
     for extension in ["antt", "json", "smt2", "rt", "rs", "md", "txt"] {
@@ -41,8 +36,6 @@ fn fingerprint() -> Result<String> {
     Ok(digest((texts, tools)))
 }
 
-/// The theorems. AnTT prints warnings also when it accepts. They count as
-/// problems here, so that a passing check prints nothing to read.
 fn prove(fresh: bool) -> Result<()> {
     let antt = Command::new(Path::new(setup::ANTT).canonicalize()?)
         .args(["check", docs::SPECS])
@@ -57,8 +50,6 @@ fn prove(fresh: bool) -> Result<()> {
     Err(format!("{}: {}\n{}", docs::SPECS, antt.status, findings.join("\n")).into())
 }
 
-/// One Z3 model. Its last assertion is the question and the others are premises.
-/// An `unsat` says something only if the premises alone can be met.
 fn ask(path: &str) -> Result<()> {
     let model = fs::read_to_string(path)?;
     let expected = model
@@ -69,7 +60,6 @@ fn ask(path: &str) -> Result<()> {
     if model.matches("(check-sat)").count() != 1 || model.contains("(echo ") {
         return Err(format!("{path}: has to ask (check-sat), once, and print nothing else").into());
     }
-    // (Z3 isn't told the expected answer)
     let model = model.replace(&format!("(set-info :status {expected})"), "");
     let found = z3(&model)?;
     if found != expected {
@@ -83,7 +73,6 @@ fn ask(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// What Z3 answers.
 fn z3(model: &str) -> Result<String> {
     let mut z3 = Command::new(setup::Z3)
         .args(["-smt2", "-in"])
@@ -95,7 +84,6 @@ fn z3(model: &str) -> Result<String> {
     Ok(String::from_utf8(z3.wait_with_output()?.stdout)?.trim().to_string())
 }
 
-/// The generated files, and that there are no other documents.
 fn compare() -> Result<()> {
     let outputs = docs::outputs()?;
     for (path, text) in &outputs {

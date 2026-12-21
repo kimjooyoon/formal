@@ -1,6 +1,3 @@
-//! `measure` in a small repository that uses another one. If the published version were measured with code that isn't
-//! published, all would look well.
-
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -53,7 +50,6 @@ fn what_got_worse_is_seen() {
     run(&here, "cargo", &["generate-lockfile"]);
     commit(&here);
 
-    // (with a cache of its own: else this program would replace the one that all agents here use)
     let cache = format!("XDG_CACHE_HOME={}", around.join("cache").display());
     let measure = || {
         let args = [&*cache, env!("CARGO_BIN_EXE_formal"), "measure", "cost", "HEAD"];
@@ -65,7 +61,6 @@ fn what_got_worse_is_seen() {
     theirs(10);
     ours(10);
     assert_eq!(measure(), "cost: 20 ms, WORSE (10)", "this one did");
-    // The folder with the old version follows what is published.
     commit(&here);
     ours(0);
     assert_eq!(measure(), "cost: 10 ms, better (20)");

@@ -1,6 +1,3 @@
-//! Many mistakes in one build: every function that gets some has its body once for each of them and once as it is, and
-//! a setting of the process says which runs. So `weaken` compiles once, and tries the mistakes side by side.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::Range;
@@ -11,16 +8,12 @@ use crate::map::Map;
 use crate::ship::{TEST, in_turns};
 use crate::{Result, cargo};
 
-/// The setting with the number of the mistake that is on.
 pub const SWITCH: &str = "FORMAL_MISTAKE";
 
-/// How many run side by side. (Most tests use several threads themselves.)
 const RUNNING: usize = 4;
 
-/// How often mistakes that don't compile are taken out.
 const TRIES: usize = 6;
 
-/// The first file of the library gets this.
 const ASKED: &str = "
 #[doc(hidden)]
 pub fn formal_mistake(number: usize) -> bool {
@@ -31,10 +24,8 @@ pub fn formal_mistake(number: usize) -> bool {
 ";
 const ROOTS: [&str; 2] = ["src/lib.rs", "src/main.rs"];
 
-/// A run of the tests: whether all passed, and else which didn't.
 pub type Outcome = (bool, String);
 
-/// What the tests say of the mistakes that can be in one build. What isn't in the result has to be tried alone.
 pub fn together(
     attacks: &[Attack],
     map: &Map,
@@ -51,7 +42,6 @@ pub fn together(
             Err(_) => return Ok(BTreeMap::new()),
         }
     }
-    // For each file and function, the mistakes in it.
     let mut places: BTreeMap<(&str, usize, usize), Vec<usize>> = BTreeMap::new();
     for (number, attack) in attacks.iter().enumerate() {
         let Some((at, _)) = &attack.at else { continue };
@@ -80,7 +70,6 @@ pub fn together(
             is_built = true;
             break;
         }
-        // (an error outside of them is about having two bodies, so that function has none)
         let mut out: BTreeSet<usize> = BTreeSet::new();
         for (file, line) in &wrong {
             let hit = made.get(file).and_then(|whose| whose.iter().find(|(lines, _)| lines.contains(line)));
@@ -93,7 +82,6 @@ pub fn together(
     }
     let all: Vec<usize> = places.into_values().flatten().collect();
     let mut done = BTreeMap::new();
-    // (if it fails with all switched off, it says nothing)
     if is_built && test(0)?.0 {
         let outcomes = in_turns(all.len(), RUNNING, &|at| test(all[at] + 1))?;
         done.extend(all.into_iter().zip(outcomes));
@@ -104,8 +92,6 @@ pub fn together(
     Ok(done)
 }
 
-/// The lines between the braces of a function, as rustfmt writes it, or of a closure in it if two bodies would give two
-/// types. Not for `const`, which can't ask for a setting.
 fn body(lines: &[&str], around: Range<usize>, at: usize) -> Option<Range<usize>> {
     let around = around.start..around.end.min(lines.len());
     let is_start = |line: &str| {
@@ -126,7 +112,6 @@ fn body(lines: &[&str], around: Range<usize>, at: usize) -> Option<Range<usize>>
     (lines[around.end - 1].trim() == "}" && start < around.end - 1).then_some(start..around.end - 1)
 }
 
-/// The file with all bodies, and which lines of it (from 1 on) belong to which mistakes.
 #[allow(clippy::type_complexity)]
 fn switched<'a>(
     text: &str,
@@ -151,7 +136,6 @@ fn switched<'a>(
         new.push("{".into());
         new.extend(as_is(body.clone()));
         new.push("}".into());
-        // (found only if none of those above has the line)
         whose.push((whole..new.len() + 2, numbers.clone()));
         next = body.end;
     }
@@ -159,7 +143,6 @@ fn switched<'a>(
     (new.join("\n") + "\n", whose)
 }
 
-/// The places of the errors if the tests in this folder don't compile.
 pub fn errors(folder: &Path, near: &[String]) -> Result<BTreeSet<(String, usize)>> {
     let args = [&TEST[..], &["--no-run", "--message-format", "short"]].concat();
     let done = cargo(folder, near, &args).output()?;
@@ -219,7 +202,6 @@ const fn fixed() -> u32 {
         assert_eq!(of("    1 + 1"), None);
     }
 
-    /// One mistake compiles, one doesn't, and one is where nothing can be switched.
     #[test]
     fn what_cant_be_switched_is_left_for_later() {
         let (around, map) = crate::map::tests::example("switch");
@@ -241,7 +223,6 @@ const fn fixed() -> u32 {
         assert_eq!(done, BTreeMap::from([(1, (false, "2".to_string()))]));
         let before = fs::read_to_string(folder.join(ROOTS[0])).unwrap();
         assert_eq!((built.borrow().len(), built.borrow().last()), (3, Some(&before)), "twice built, and put back");
-        // If the tests fail with all switched off, nothing is known.
         let test = |_: usize| Ok((false, String::new()));
         assert!(together(&attacks, &map, &folder, &put, &errors, &test).unwrap().is_empty());
         fs::remove_dir_all(around).unwrap();

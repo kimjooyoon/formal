@@ -1,27 +1,3 @@
-//! `gen`: writes documents and Rust constants from the formal sources.
-//!
-//! A document is made of blocks, which are comments in the formal sources:
-//!
-//! ```text
-//! --@doc docs/FINDINGS.ko.md 20
-//! -- Text in Markdown, with {{value Numbers.target_percent}} filled in.
-//! ```
-//!
-//! The number orders the blocks of one document. A block ends at the first line
-//! that isn't a comment. Blocks can hold these references, and a reference to
-//! something that doesn't exist is an error:
-//!
-//! - `{{value MODULE.NAME}}`: the number that AnTT computes for a definition
-//! - `{{def MODULE.NAME}}`: a link to a definition or theorem
-//! - `{{file PATH}}`: a link to a file or folder of this repository
-//!
-//! A document can also be in another language of lines, like `plan.needs`. Its comments start with `#`, and
-//! references become names there instead of links.
-//!
-//! A module of the specification with the line `--@rust src/rules.rs` also becomes that Rust
-//! file: a constant for each `abbrev pub` number or string, and a list of names for each
-//! `pub data` whose constructors take nothing.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -30,10 +6,8 @@ use std::process::Command;
 use crate::{Result, files, hook, output, setup, ship, write};
 
 pub const SPECS: &str = "spec/antt/src";
-/// Marks a module that becomes a Rust file.
 const RUST: &str = "--@rust ";
 
-/// Where blocks may stand, and how a comment starts there.
 const SOURCES: [(&str, &str); 4] = [("antt", "--"), ("smt2", ";"), ("rt", "//"), ("rs", "//")];
 
 pub fn generate() -> Result<String> {
@@ -53,7 +27,6 @@ pub fn generate() -> Result<String> {
     Ok(written.iter().map(|path| format!("wrote {path}")).collect::<Vec<_>>().join("\n"))
 }
 
-/// The text of every generated file, by path.
 pub fn outputs() -> Result<BTreeMap<String, String>> {
     let blocks = blocks()?;
     let modules = modules()?;
@@ -62,7 +35,6 @@ pub fn outputs() -> Result<BTreeMap<String, String>> {
     for module in &modules {
         outputs.insert(module.rust.clone(), constants(module, &values)?);
     }
-    // A document may link to one that this run is about to write.
     let exists =
         |path: &str| modules.iter().any(|m| m.rust == path) || blocks.contains_key(path) || Path::new(path).exists();
     for (path, blocks) in &blocks {
@@ -72,7 +44,6 @@ pub fn outputs() -> Result<BTreeMap<String, String>> {
         let mut text = if is_markdown { format!("<!-- {from} -->\n\n") } else { format!("# {from}\n") };
         let mut in_table = None;
         for (source, body) in blocks.values() {
-            // Rows of one table may come from several sources.
             if is_markdown && in_table.is_some_and(|in_table| !(in_table && body.starts_with('|'))) {
                 text.push('\n');
             }
@@ -87,7 +58,6 @@ pub fn outputs() -> Result<BTreeMap<String, String>> {
 
 type Blocks = BTreeMap<String, BTreeMap<u32, (String, String)>>;
 
-/// For each document, its blocks in order: the source and the text of each.
 fn blocks() -> Result<Blocks> {
     let mut blocks = Blocks::new();
     for (extension, comment) in SOURCES {
@@ -117,8 +87,6 @@ fn blocks() -> Result<Blocks> {
 
 type Values = BTreeMap<String, String>;
 
-/// Every value that the constants and the documents use. Each takes a run of AnTT, so
-/// they run side by side.
 fn values(modules: &[Module], blocks: &Blocks) -> Result<Values> {
     let texts = blocks.values().flat_map(|blocks| blocks.values()).map(|(_, body)| body);
     let in_documents =
@@ -131,7 +99,6 @@ fn values(modules: &[Module], blocks: &Blocks) -> Result<Values> {
     Ok(names.into_iter().zip(values).collect())
 }
 
-/// Replaces the references in a block of the document at `path`.
 fn fill(text: &str, path: &str, values: &Values, exists: &dyn Fn(&str) -> bool) -> Result<String> {
     let links = path.ends_with(".md");
     let up = "../".repeat(path.matches('/').count());
@@ -158,7 +125,6 @@ fn fill(text: &str, path: &str, values: &Values, exists: &dyn Fn(&str) -> bool) 
     Ok(filled + rest)
 }
 
-/// The file and the short name of `MODULE.NAME`, if it is declared there.
 fn definition(name: &str) -> Result<(String, &str)> {
     let (module, name) = name.split_once('.').ok_or(format!("{name}: write MODULE.NAME"))?;
     let file = format!("{SPECS}/{module}.antt");
@@ -170,8 +136,6 @@ fn definition(name: &str) -> Result<(String, &str)> {
     if declared { Ok((file, name)) } else { Err(format!("{file} doesn't declare {name}").into()) }
 }
 
-/// The value of `MODULE.NAME`: a number, or a string in quotes. AnTT computes it, unless its
-/// definition is one already. (`check` has AnTT accept the file in any case.)
 fn value(name: &str) -> Result<String> {
     let (file, name) = definition(name)?;
     let text = fs::read_to_string(&file)?;
@@ -198,7 +162,6 @@ fn with_commas(digits: &str) -> Result<String> {
     Ok(grouped)
 }
 
-/// A module of the specification that becomes a Rust file.
 struct Module {
     name: String,
     text: String,
@@ -217,7 +180,6 @@ fn modules() -> Result<Vec<Module>> {
     Ok(modules)
 }
 
-/// The name and the type of a constant, if this line declares one.
 fn constant(line: &str) -> Option<(&str, &str)> {
     let (name, kind) = line.strip_prefix("abbrev pub ")?.split_once(" : ")?;
     Some((
@@ -230,19 +192,13 @@ fn constant(line: &str) -> Option<(&str, &str)> {
     ))
 }
 
-/// The Rust file of a module, with the comments of the module.
 fn constants(module: &Module, values: &Values) -> Result<String> {
-    let mut text = format!("// Generated by `cargo formal gen` from {SPECS}/{}.antt.\n", module.name);
-    let mut comment = String::new();
+    let mut text = String::new();
     let mut lines = module.text.lines().peekable();
     while let Some(line) = lines.next() {
-        if let Some(words) = line.strip_prefix("-- ") {
-            comment += &format!("/// {words}\n");
-            continue;
-        }
         if let Some((name, kind)) = constant(line) {
             let value = &values[&format!("{}.{name}", module.name)];
-            text += &format!("\n{comment}pub const {}: {kind} = {value};\n", name.to_uppercase());
+            text += &format!("pub const {}: {kind} = {value};\n", name.to_uppercase());
         } else if let Some((name, _)) = line.strip_prefix("pub data ").and_then(|l| l.split_once(" : ")) {
             let mut names = Vec::new();
             while let Some((constructor, kind)) =
@@ -258,9 +214,8 @@ fn constants(module: &Module, values: &Values) -> Result<String> {
                 names.push(format!("\"{}\"", constructor.trim().trim_end_matches('_')));
             }
             let (count, names) = (names.len(), names.join(", "));
-            text += &format!("\n{comment}pub const {}S: [&str; {count}] = [{names}];\n", name.to_uppercase());
+            text += &format!("pub const {}S: [&str; {count}] = [{names}];\n", name.to_uppercase());
         }
-        comment.clear();
     }
     Ok(text)
 }

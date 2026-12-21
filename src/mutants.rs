@@ -1,5 +1,3 @@
-//! Attacks that nobody has to write: small mistakes in the lines of code that changed.
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -7,7 +5,6 @@ use std::path::Path;
 use crate::attack::Attack;
 use crate::{Result, git};
 
-/// What can be mistaken for what. (With spaces around it, so that types and arrows stay what they are.)
 const MISTAKES: [(&str, &str); 16] = [
     (" < ", " <= "),
     (" <= ", " < "),
@@ -27,7 +24,6 @@ const MISTAKES: [(&str, &str); 16] = [
     ("false", "true"),
 ];
 
-/// Mistakes in what changed since this commit, at most so many, from all over the change.
 pub fn since(folder: &Path, commit: &str, most: usize) -> Result<Vec<Attack>> {
     let mut all = Vec::new();
     for (file, hunks) in changed(folder, commit, &["src/*.rs"])? {
@@ -36,7 +32,6 @@ pub fn since(folder: &Path, commit: &str, most: usize) -> Result<Vec<Attack>> {
             all.extend(mistakes(&file, &fs::read_to_string(folder.join(&file))?, &lines));
         }
     }
-    // (evenly, so that no part of the change is left out)
     let (count, step) = (all.len(), all.len().div_ceil(most).max(1));
     if step > 1 {
         eprintln!("{count} mistakes are possible, and every {step}. is tried");
@@ -44,17 +39,14 @@ pub fn since(folder: &Path, commit: &str, most: usize) -> Result<Vec<Attack>> {
     Ok(all.into_iter().step_by(step).collect())
 }
 
-/// A file, and for each place that changed the first line and how many there are now.
 type Changed = (String, Vec<(usize, usize)>);
 
-/// What changed in these files since this commit: for each, the first line of every place and how many lines it has now.
 pub fn changed(folder: &Path, commit: &str, paths: &[&str]) -> Result<Vec<Changed>> {
     let git = |args: &[&str]| git(folder, args);
     let diff = git(&[&["diff", "-U0", "--no-color", "--no-ext-diff", commit, "--"], paths].concat())?;
     let (mut file, mut changed) = (String::new(), Vec::<Changed>::new());
     for line in diff.lines() {
         if line.starts_with("+++ ") {
-            // (what is deleted has no lines now)
             file = line.strip_prefix("+++ b/").unwrap_or_default().into();
         } else if let Some((from, count)) = line.strip_prefix("@@ ").and_then(added).filter(|_| !file.is_empty()) {
             match changed.last_mut().filter(|(last, _)| *last == file) {
@@ -69,14 +61,12 @@ pub fn changed(folder: &Path, commit: &str, paths: &[&str]) -> Result<Vec<Change
     Ok(changed)
 }
 
-/// The first new line and their number, of `-1,2 +3,4 @@`.
 fn added(hunk: &str) -> Option<(usize, usize)> {
     let place = hunk.split(' ').find_map(|word| word.strip_prefix('+'))?;
     let (from, count) = place.split_once(',').unwrap_or((place, "1"));
     Some((from.parse().ok()?, count.parse().ok()?))
 }
 
-/// The mistakes that can be made in these lines of a file, as far as its own tests.
 fn mistakes(file: &str, text: &str, lines: &BTreeSet<usize>) -> Vec<Attack> {
     let mut found = Vec::new();
     let code = text.lines().enumerate().take_while(|(_, line)| *line != "#[cfg(test)]");
@@ -96,7 +86,6 @@ fn mistakes(file: &str, text: &str, lines: &BTreeSet<usize>) -> Vec<Attack> {
         };
         for (right, wrong) in MISTAKES {
             for (place, _) in line.match_indices(right) {
-                // (not in a string, and not in a comment after the code)
                 let before = &line[..place];
                 if before.matches('"').count() % 2 == 0 && !before.contains("//") {
                     let new = format!("{before}{wrong}{}", &line[place + right.len()..]);
@@ -104,7 +93,6 @@ fn mistakes(file: &str, text: &str, lines: &BTreeSet<usize>) -> Vec<Attack> {
                 }
             }
         }
-        // A statement that is forgotten.
         let is_whole = ["()", "[]", "{}"].iter().all(|pair| {
             let count = |at: usize| start.matches(&pair[at..=at]).count();
             count(0) == count(1)

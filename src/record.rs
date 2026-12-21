@@ -1,8 +1,3 @@
-//! How long the tools take, in one file that never grows: a few numbers for each tool in each repository.
-//!
-//! A new time goes into the numbers that are there, so nothing has to be collected or thrown away later. When all
-//! places are taken, the tool that took the least time so far joins the others in the first place.
-
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -13,19 +8,15 @@ use crate::{Result, rules, setup};
 const PLACE: usize = 32;
 const NAME: usize = 16;
 const PLACES: usize = rules::RECORD_BYTES as usize / PLACE;
-/// A time this new counts as one part of so many in `recent`.
 const RECENT: f32 = 8.0;
-/// A tool is judged after so many uses, and one that took more seconds than this in all is worth some work.
 const ENOUGH: u32 = 8;
 const LONG: f32 = 600.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Record {
     name: [u8; NAME],
-    /// How often it worked.
     worked: u32,
     failed: u32,
-    /// Seconds, of all that worked, and mostly of the last ones.
     mean: f32,
     recent: f32,
 }
@@ -84,7 +75,6 @@ impl Record {
     }
 }
 
-/// Does the work, and records its time under this name and that of the folder.
 pub fn timed<T>(name: &str, folder: &Path, work: impl FnOnce() -> Result<T>) -> Result<T> {
     let start = Instant::now();
     let done = work();
@@ -92,7 +82,6 @@ pub fn timed<T>(name: &str, folder: &Path, work: impl FnOnce() -> Result<T>) -> 
     done
 }
 
-/// Records a time, or a failure. If it can't, the work that was timed is done all the same.
 pub fn record(name: &str, folder: &Path, seconds: Option<f32>) {
     let Ok(folder) = folder.canonicalize() else { return };
     let name = format!("{name} {}", folder.file_name().unwrap_or_default().to_string_lossy());
@@ -113,7 +102,6 @@ fn read(file: &File) -> Result<Vec<Record>> {
 }
 
 fn add(file: &File, name: &str, seconds: Option<f32>) -> Result<()> {
-    // (it is released when the file is closed)
     file.lock()?;
     let write = |at: usize, record: &Record| file.write_all_at(&record.bytes(), (at * PLACE) as u64);
     let mut records = read(file)?;
@@ -146,7 +134,6 @@ fn all() -> Result<Vec<Record>> {
     if path.exists() { read(&open(&path)?) } else { Ok(Vec::new()) }
 }
 
-/// The tools by purpose, and then what should be done about them.
 pub fn tools(names: impl Iterator<Item = (&'static str, &'static str)>) -> Result<String> {
     Ok(judged(names, &all()?).join("\n"))
 }
@@ -155,7 +142,6 @@ fn judged(names: impl Iterator<Item = (&'static str, &'static str)>, records: &[
     let (mut lines, mut advice, mut last) = (Vec::<String>::new(), Vec::new(), "");
     for (purpose, name) in names {
         let mut sum = Record::new(name);
-        // (the same tool in all repositories)
         records.iter().filter(|r| r.name().split(' ').next() == Some(name)).for_each(|r| sum.join(r));
         let (all, failed) = (sum.worked + sum.failed, sum.failed);
         if purpose != last {
@@ -166,7 +152,6 @@ fn judged(names: impl Iterator<Item = (&'static str, &'static str)>, records: &[
             0 => format!("  {name}: no record"),
             _ => format!("  {name}: {all} times, {failed} failed, {:.2} s each, {:.0} s in all", sum.mean, sum.total()),
         });
-        // (a check that fails has done its work, but whoever runs it often pays for it)
         if all >= ENOUGH && failed * 4 > all {
             advice.push((sum.total(), format!("{name} fails {failed} of {all} times: say earlier what is wrong")));
         }
@@ -179,7 +164,6 @@ fn judged(names: impl Iterator<Item = (&'static str, &'static str)>, records: &[
     lines
 }
 
-/// The tools that have become much slower.
 pub fn slower() -> Result<Vec<String>> {
     let is_slower = |r: &&Record| r.worked as f32 >= 2.0 * RECENT && r.recent > 1.0 && r.recent > 2.0 * r.mean;
     let line = |r: &Record| format!("{} has become slow: {:.1} s, and {:.1} s before", r.name(), r.recent, r.mean);
@@ -241,7 +225,6 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    /// `cargo formal measure speed`
     #[test]
     #[ignore = "a measurement"]
     fn speed() {

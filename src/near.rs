@@ -1,5 +1,3 @@
-//! Cargo with the packages that a repository uses as they are in the folders next to it, also unpublished.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +6,6 @@ use serde_json::json;
 
 use crate::{Result, Scratch, cargo, ship, worktree};
 
-/// The packages of the `Cargo.lock` here whose repository is next to this one. This tool isn't among them.
 fn near() -> Result<Vec<PathBuf>> {
     let main = worktree::main_checkout()?;
     let around = main.parent().ok_or("no folder around this one")?;
@@ -21,7 +18,6 @@ fn patch(folder: &Path, name: &str, address: &str) -> String {
     format!("patch.{address:?}.{name}.path={:?}", folder.display().to_string())
 }
 
-/// Settings for Cargo that take the packages of this lock file from these folders.
 fn settings(lock: &[u8], near: &[PathBuf]) -> Result<Vec<String>> {
     let used = ship::sources(&String::from_utf8_lossy(lock));
     let mut settings = Vec::new();
@@ -34,7 +30,6 @@ fn settings(lock: &[u8], near: &[PathBuf]) -> Result<Vec<String>> {
     Ok(settings)
 }
 
-/// Compute package names and code fingerprints once per checkout for the entire graph.
 pub type Sources = BTreeMap<PathBuf, (String, String)>;
 
 pub fn sources(folders: &[PathBuf]) -> Result<Sources> {
@@ -42,7 +37,6 @@ pub fn sources(folders: &[PathBuf]) -> Result<Sources> {
     Ok(ship::side_by_side(folders.iter().map(|folder| || source(folder)).collect())?.into_iter().collect())
 }
 
-/// Include the state of exactly those neighbours whose code the index uses.
 pub fn seen(folder: &Path, near: &Sources) -> Result<(String, String)> {
     let used = ship::sources(&fs::read_to_string(folder.join("Cargo.lock"))?);
     let mut args = Vec::new();
@@ -56,12 +50,10 @@ pub fn seen(folder: &Path, near: &Sources) -> Result<(String, String)> {
     Ok((json!({"cargo": {"extraArgs": args, "metadataExtraArgs": args}}).to_string(), state))
 }
 
-/// The same for this repository and all its neighbours.
 pub fn all() -> Result<Vec<String>> {
     settings(&fs::read("Cargo.lock")?, &near()?)
 }
 
-/// Does this with such settings, and leaves `Cargo.lock` as it was.
 fn with<T>(folder: &Path, near: &[PathBuf], work: impl FnOnce(&[String]) -> Result<T>) -> Result<T> {
     let lock = folder.join("Cargo.lock");
     let before = fs::read(&lock)?;
@@ -71,7 +63,6 @@ fn with<T>(folder: &Path, near: &[PathBuf], work: impl FnOnce(&[String]) -> Resu
     done
 }
 
-/// Runs Cargo here with all neighbours.
 pub fn local(args: &[&str]) -> Result<String> {
     let near = near()?;
     let done = with(Path::new("."), &near, |settings| ship::cargo(Path::new("."), settings, args))?;
@@ -79,7 +70,6 @@ pub fn local(args: &[&str]) -> Result<String> {
     Ok(format!("ok: {done}, with {}", names.join(" ")))
 }
 
-/// What Cargo prints here with all neighbours, or as it is in another folder, if it succeeds.
 pub fn said(folder: Option<&Path>, args: &[&str]) -> Result<String> {
     let near = if folder.is_some() { Vec::new() } else { near()? };
     let folder = folder.unwrap_or(Path::new("."));
@@ -97,7 +87,6 @@ pub fn said(folder: Option<&Path>, args: &[&str]) -> Result<String> {
     })
 }
 
-/// Tests a repository with those of these that it uses.
 pub fn test(folder: &Path, near: &[PathBuf]) -> Result<String> {
     with(folder, near, |settings| ship::test(folder, settings))
 }
@@ -107,7 +96,6 @@ mod tests {
     use super::*;
     use crate::git;
 
-    /// What is known of code goes out of date when a repository that it uses changes, and not with any other.
     #[test]
     fn the_code_that_is_seen_is_that_of_the_neighbours() {
         let around = crate::tests::folder("near");

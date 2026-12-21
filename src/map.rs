@@ -1,9 +1,3 @@
-//! What uses what, over all repositories next to this one: functions, types, tests, specifications, records of plans
-//! and documents. rust-analyzer gives the names, also those from one repository in another. Nothing is written by hand.
-//!
-//! What is reached by a change isn't therefore wrong (arXiv 2609.25130). So `impact` tells what is near, and apart from
-//! that the tests that were changed or taken out: as all tests pass, no other promise of a test can have ended.
-
 use serde::Serialize;
 #[cfg(test)]
 use serde_json::{Value, json};
@@ -18,7 +12,6 @@ use std::sync::OnceLock;
 
 use crate::{Result, docs, files, git, measure, mutants, near, output, rules, ship, write};
 
-/// What something is.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Code,
@@ -32,7 +25,6 @@ struct Node {
     file: String,
     lines: RangeInclusive<usize>,
     name: String,
-    /// What is said of it, and then all of it.
     about: String,
     text: String,
     kind: Kind,
@@ -43,35 +35,26 @@ impl Node {
         self.kind == Kind::Code && self.text.lines().any(|line| function(line).is_some())
     }
 
-    /// (a text in a test can have such a line as well)
     fn is_promise(&self) -> bool {
         start(&self.text).any(|line| line == "#[test]")
     }
 }
 
-/// The nodes, and for each those that use it.
 #[derive(Default)]
 pub struct Map {
-    /// A query session can answer a clean worktree check before reading any code.
     deferred: bool,
     nodes: Vec<Node>,
     users: Vec<BTreeSet<usize>>,
     folders: BTreeMap<String, PathBuf>,
-    /// The repository that this runs in.
     here: String,
-    /// Node numbers sorted by final name component. No copies of qualified paths.
     by_name: OnceLock<Vec<usize>>,
-    /// Integration test files are a repository-wide fallback for dynamic calls.
     integration: OnceLock<BTreeMap<String, BTreeSet<String>>>,
     promises: OnceLock<Vec<bool>>,
-    /// Built only for text searches. Each word gives the matching nodes and their weighted frequencies.
     terms: OnceLock<HashMap<String, Vec<(usize, f64)>>>,
 }
 
-/// How many results are shown.
 const SHOWN: usize = 8;
 
-/// What nobody uses in any repository, and what only tests use. The compiler can't see that of what is public.
 pub fn unused() -> Result<String> {
     Ok(Map::load()?.without_users().join("\n"))
 }
@@ -82,18 +65,14 @@ struct Scope<'a> {
     measurements: BTreeMap<&'a String, BTreeSet<&'a String>>,
 }
 
-// For each linked test, keep only nonempty words of the input bitset.
 type TestLinks = BTreeMap<usize, Vec<(usize, u64)>>;
 
-// Keep wire fields in the same lexical order as the original JSON objects.
-// The graph owns the strings for the entire time the reply is being written.
 #[derive(Serialize)]
 struct CommandLine<'a> {
     argv: Vec<&'a str>,
     repo: &'a str,
 }
 
-// Keep only node numbers and the distance or group until serialization.
 struct Locations<'a> {
     nodes: &'a [Node],
     rows: Vec<(usize, usize)>,
@@ -129,6 +108,8 @@ impl Serialize for Locations<'_> {
 
 #[derive(Default, Serialize)]
 struct Plan<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    graph_ids: Vec<String>,
     checks: Vec<CommandLine<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     files: Option<BTreeSet<String>>,
@@ -160,9 +141,7 @@ enum Answer<'a> {
 }
 
 impl Map {
-    /// Finds what these words are about.
     pub fn find(&self, words: &[&str]) -> Result<String> {
-        // (documents and plans speak of everything, so they get only some of the places)
         let mut texts = 0;
         let found = self.search(&words.join(" ")).into_iter().filter(|at| {
             texts += usize::from(self.nodes[*at].kind == Kind::Text);
@@ -172,7 +151,6 @@ impl Map {
         if found.is_empty() { Err("nothing is about that".into()) } else { Ok(found.join("\n")) }
     }
 
-    /// What uses this, or what changed since it was published.
     pub fn impact(&self, name: Option<&str>) -> Result<String> {
         let Some(name) = name else { return self.changes(&format!("origin/{}", rules::BASE_BRANCH)) };
         let from = self.called(name)?;
@@ -181,7 +159,6 @@ impl Map {
         Ok(lines.join("\n"))
     }
 
-    /// All of this, as it stands in its files. So nobody has to read a whole file for it.
     pub fn show(&self, names: &[&str]) -> Result<String> {
         let show = |at: usize| {
             let Node { repo, file, lines, text, .. } = &self.nodes[at];
@@ -213,7 +190,6 @@ impl Map {
         Ok(self.plan(Some(&from), compact))
     }
 
-    /// Include every definition in a dirty file. A missing file has no current references.
     fn pending(&mut self) -> Result<Plan<'_>> {
         let mut files = BTreeSet::new();
         let mut deleted = BTreeSet::new();
@@ -247,6 +223,7 @@ impl Map {
             }
         }
         let mut plan = self.plan(unindexed.is_empty().then_some(from.as_slice()), true);
+        plan.graph_ids = crate::graph::affected(&self.folders, &files);
         plan.files = Some(files);
         plan.unindexed = Some(unindexed);
         Ok(plan)
@@ -291,7 +268,6 @@ impl Map {
     }
 
     fn commands<'a>(&'a self, Scope { repos, measurements }: &Scope<'a>, linked: Option<Locations<'a>>) -> Plan<'a> {
-        // Keep the full fallback for dynamic launches and targets outside Cargo conventions.
         let files = self.integration.get_or_init(|| {
             let mut files = BTreeMap::<String, BTreeSet<String>>::new();
             for node in &self.nodes {
@@ -329,8 +305,6 @@ impl Map {
         Plan { checks, integration_files: integration, linked, measurements, ..Plan::default() }
     }
 
-    // Each bit is one independent change. Forward only new bits, coalescing
-    // pending arrivals so a cycle or a diamond never counts a test twice.
     fn scopes(
         &self,
         names: &[&str],
@@ -394,7 +368,6 @@ impl Map {
         Ok(scopes)
     }
 
-    // Preserve first-use order for plans as well as the original input positions.
     fn checks_each(&self, names: &[&str], locations: bool) -> Result<Answer<'_>> {
         let mut unique = Vec::new();
         let mut positions = HashMap::new();
@@ -426,7 +399,6 @@ impl Map {
             for (i, name) in names.iter().enumerate() {
                 inputs[positions[name]].push(i);
             }
-            // Tests reached by exactly the same changes share one list of input positions.
             let mut groups = HashMap::new();
             let mut members = Vec::new();
             let mut tests = Vec::with_capacity(links.len());
@@ -476,7 +448,6 @@ impl Map {
         }
     }
 
-    /// One read-only snapshot. A bad question must not hide any later answers.
     pub fn query(&mut self, input: impl BufRead, output: impl Write) -> Result<String> {
         #[derive(Serialize)]
         #[serde(rename_all = "lowercase")]
@@ -484,8 +455,6 @@ impl Map {
             Answer(Answer<'a>),
             Error(String),
         }
-        // A row fits only if the writer has not already streamed a prefix.
-        // In particular, never retain just the tail of a large test map.
         struct Stream<W> {
             sink: W,
             sent: bool,
@@ -518,8 +487,6 @@ impl Map {
             output.get_mut().sent = false;
             serde_json::to_writer(&mut output, &row)?;
             output.write_all(b"\n")?;
-            // Named plans depend only on this graph. Bare checks must read
-            // Git again, and errors must be retried even within a session.
             if !output.get_ref().sent
                 && key.len() <= 1024
                 && matches!(row, Row::Answer(Answer::Plan(Plan { files: None, .. }) | Answer::Batch { .. }))
@@ -581,7 +548,6 @@ impl Map {
             .collect()
     }
 
-    /// Everything that has this name, or ends with it.
     fn called(&self, name: &str) -> Result<Vec<usize>> {
         let found = self.matches(name);
         if found.is_empty() { Err(format!("no {name}\nnext: cargo formal find WORDS").into()) } else { Ok(found) }
@@ -609,7 +575,6 @@ impl Map {
         Ok(())
     }
 
-    /// Puts together what the indexes and the specifications of these repositories say.
     fn read(here: &Path, folders: &[PathBuf], indexes: Vec<fs::File>) -> Result<Self> {
         let mut map = Self { here: called(here), ..Self::default() };
         let (mut ids, mut uses) = (HashMap::new(), Uses::new());
@@ -643,7 +608,6 @@ impl Map {
         self.nodes.len() - 1
     }
 
-    /// The definitions in the Rust files of a repository, and what each uses.
     fn code(&mut self, repo: &str, folder: &Path, index: &[u8], ids: &mut Ids, uses: &mut Uses) -> Result<()> {
         let executable = |name: &str| format!("{repo} bin {name}");
         for document in fields(index).filter(|(field, _)| *field == 2).map(|(_, document)| document) {
@@ -656,7 +620,6 @@ impl Map {
             let text = fs::read_to_string(path)?;
             let lines: Vec<&str> = text.lines().collect();
             let mut all: Vec<Occurrence> = of(2).filter_map(Occurrence::read).collect();
-            // (every file there is a program of its own, whose names could be those of the library)
             let binary = match file.as_str() {
                 "src/main.rs" => Some(repo),
                 path => path
@@ -678,7 +641,6 @@ impl Map {
                     }
                 });
             }
-            // The index uses one-based lines here. Build the enclosing definition once per line.
             let mut owners = vec![None; lines.len() + 1];
             for found in all.iter().filter(|found| found.is_definition && !found.symbol.ends_with('/')) {
                 let Some(inside) = found.inside.clone() else { continue };
@@ -691,7 +653,6 @@ impl Map {
                 let about = start(&text).filter_map(|line| line.strip_prefix("///")).map(str::trim);
                 let about = about.collect::<Vec<_>>().join(" ");
                 let name = shown(&found.symbol);
-                // (also what helps tests)
                 let is_test = start(&text).any(|line| line == "#[test]")
                     || name.contains("tests::")
                     || file.starts_with("tests/");
@@ -714,7 +675,6 @@ impl Map {
             }
             for found in all.into_iter().filter(|found| !found.is_definition) {
                 if let Some(&Some((_, user))) = owners.get(found.line) {
-                    // Only follow real env! references, never examples in strings or comments.
                     if file.starts_with("tests/")
                         && found.symbol.ends_with(" macros/builtin/env!")
                         && let Some(line) = lines.get(found.line - 1)
@@ -737,7 +697,6 @@ impl Map {
         Ok(())
     }
 
-    /// The definitions of the specifications, the records of a plan and the documents that they make.
     fn specs(&mut self, repo: &str, folder: &Path, ids: &mut Ids, uses: &mut Uses) -> Result<()> {
         let root = folder.join(docs::SPECS);
         if !root.is_dir() {
@@ -750,7 +709,6 @@ impl Map {
             let text = fs::read_to_string(&path)?;
             let mut document = None;
             let mut start = 1;
-            // (a definition ends at an empty line, as does a block of a document)
             for part in text.split("\n\n") {
                 let lines: Vec<&str> = part.lines().collect();
                 let first = lines.iter().position(|line| !line.starts_with("--"));
@@ -775,7 +733,6 @@ impl Map {
                 if let Some(name) = first.and_then(|at| defined(lines[at])) {
                     let at = add(format!("{module}.{name}"), start..=end, part, Kind::Spec);
                     ids.insert(format!("{repo} {module}.{name}"), at);
-                    // (the constants of the program come from here)
                     let constant = format!("{} 0.1.0 rules/{}.", repo, name.to_uppercase());
                     if let Some(constant) = ids.get(&constant) {
                         uses.entry(format!("{repo} {module}.{name}")).or_default().push(*constant);
@@ -801,7 +758,6 @@ impl Map {
             for word in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.') {
                 let word = word.trim_matches('.');
 
-                // (in a text, a word alone is only a word)
                 if word.contains('.') {
                     uses.entry(format!("{repo} {word}")).or_default().push(from + at);
                 } else if node.kind == Kind::Spec {
@@ -812,7 +768,6 @@ impl Map {
         Ok(())
     }
 
-    /// Who calls a method of a trait may call every version of it. If the trait isn't ours, who uses the type may.
     fn through_traits(&mut self, ids: &Ids) {
         let mut methods: HashMap<&str, Vec<usize>> = HashMap::new();
         for (symbol, &at) in ids {
@@ -837,7 +792,6 @@ impl Map {
 
     fn line(&self, at: usize) -> String {
         let node = &self.nodes[at];
-        // (a record begins with its name)
         let about = if node.about.is_empty() { &node.text } else { &node.about };
         let about = about.lines().find(|line| !line.starts_with("#[")).unwrap_or_default().trim();
         let about = about.split_inclusive(". ").next().unwrap_or_default();
@@ -847,7 +801,6 @@ impl Map {
         format!("{}/{}:{} {name}: {about}", node.repo, node.file, node.lines.start())
     }
 
-    /// Everything that uses these, also through others, the nearest first, each with how far it is.
     fn all_users(&self, from: &[usize]) -> Vec<(usize, usize)> {
         let mut found = Vec::new();
         self.visit_users(from, |at, far| found.push((at, far)));
@@ -868,7 +821,6 @@ impl Map {
         }
     }
 
-    /// The smallest thing in this repository that has this line.
     pub fn around(&self, file: &str, line: usize) -> Option<RangeInclusive<usize>> {
         let is_around = |node: &&Node| node.repo == self.here && node.file == file && node.lines.contains(&line);
         let around = self.nodes.iter().filter(is_around).map(|node| node.lines.clone());
@@ -914,14 +866,12 @@ impl Map {
         lines
     }
 
-    /// What changed in all repositories since it was published, and what that reaches.
     fn changes(&self, published: &str) -> Result<String> {
         let (mut changed, mut gone) = (Vec::new(), Vec::new());
         for (repo, folder) in &self.folders {
             for (file, hunks) in mutants::changed(folder, published, &["src", "tests", docs::SPECS])? {
                 let touches = |lines: &RangeInclusive<usize>| {
                     hunks.iter().any(|(from, count)| match count {
-                        // (something was taken out after this line)
                         0 => lines.contains(from) && from < lines.end(),
                         _ => from <= lines.end() && from + count > *lines.start(),
                     })
@@ -938,7 +888,6 @@ impl Map {
             };
             gone.extend(names("-").difference(&names("+")).cloned());
         }
-        // (a type isn't changed by what is in it)
         let holds = |at: &usize| {
             let node = &self.nodes[*at];
             let is_in = |other: &&usize| {
@@ -976,8 +925,6 @@ impl Map {
         Ok(lines.join("\n"))
     }
 
-    /// The nodes that are about these words, the best first: rare words count more, and more in a name than in what is
-    /// said of it, and there more than elsewhere. What is next to something good is better for it (arXiv 2606.18855).
     fn search(&self, words: &str) -> Vec<usize> {
         let wanted: BTreeSet<String> = split(words).collect();
         let terms = self.terms.get_or_init(|| {
@@ -1019,33 +966,27 @@ impl Map {
     }
 }
 
-/// The name of a repository.
 fn called(folder: &Path) -> String {
     folder.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-/// The number of each symbol, and who uses which.
 type Ids = HashMap<String, usize>;
 type Uses = HashMap<String, Vec<usize>>;
 
-/// Some names, and how many more there are.
 fn few(names: &[impl AsRef<str>]) -> String {
     let more = names.len().saturating_sub(SHOWN);
     let list = names.iter().take(SHOWN).map(AsRef::as_ref).collect::<Vec<_>>().join(", ");
     if more > 0 { format!("{list} and {more} more") } else { list }
 }
 
-/// Is this a comment or an attribute, as they stand above a definition?
 fn is_above(line: &str) -> bool {
     line.starts_with("//") || line.starts_with("#[")
 }
 
-/// The comments and attributes that a definition starts with.
 fn start(text: &str) -> impl Iterator<Item = &str> {
     text.lines().map(str::trim).take_while(|line| is_above(line))
 }
 
-/// The name that a line of a specification defines.
 fn defined(line: &str) -> Option<&str> {
     let line = line.strip_prefix("abbrev ").unwrap_or(line);
     let line = line.strip_prefix("pub ").unwrap_or(line);
@@ -1054,14 +995,12 @@ fn defined(line: &str) -> Option<&str> {
     Some(name.split(' ').next().unwrap_or(name)).filter(|name| !name.is_empty())
 }
 
-/// The name of the function that starts on this line.
 fn function(line: &str) -> Option<&str> {
     let (before, rest) = line.split_once("fn ")?;
     let is_start = before.trim().split(' ').all(|word| ["", "pub", "const", "unsafe", "pub(crate)"].contains(&word));
     rest.split(['(', '<']).next().filter(|_| is_start)
 }
 
-/// The words of a text, in small letters and without endings, also those in a name like `JudgeWindow` or `pay_judge`.
 fn split(text: &str) -> impl Iterator<Item = String> + '_ {
     let words = text.split(|c: char| !c.is_alphanumeric()).flat_map(|word| {
         let mut rest = word;
@@ -1092,7 +1031,6 @@ fn split(text: &str) -> impl Iterator<Item = String> + '_ {
     )
 }
 
-/// Allow Log::entry for Log<T>::entry, including nested type arguments.
 fn unqualified_generics(path: &str) -> Option<String> {
     let mut plain = String::new();
     let mut depth = 0usize;
@@ -1113,21 +1051,18 @@ fn unqualified_generics(path: &str) -> Option<String> {
     (depth == 0).then_some(plain)
 }
 
-/// `ledger/impl#[Ledger]purse().` is `ledger::Ledger::purse`.
 fn shown(symbol: &str) -> String {
     let name = symbol.splitn(3, ' ').nth(2).unwrap_or(symbol).replace("impl#", "").replace("().", "");
     let parts = name.split(['/', '#', '[', ']', '`']).filter(|part| !part.is_empty());
     parts.collect::<Vec<_>>().join("::").trim_end_matches('.').to_string()
 }
 
-/// Where rust-analyzer writes what it knows, and of which code that is. `clean` deletes it with the build.
 const INDEX: &str = "target/map.scip";
 const INDEXED: &str = "target/map.state";
 const PREVIOUS: &str = "target/map.previous.scip";
 const PREVIOUS_STATE: &str = "target/map.previous.state";
 const SETTINGS: &str = "target/map.json";
 
-/// Makes the index anew if the code changed, or that of a repository which it uses.
 fn index(folder: &Path, near: &near::Sources) -> Result<fs::File> {
     let (settings, state) = near::seen(folder, near)?;
     cached_index(folder, &state, |path| {
@@ -1144,8 +1079,6 @@ fn index(folder: &Path, near: &near::Sources) -> Result<fs::File> {
     })
 }
 
-// Each worker holds just one repository lock. Open the result before unlocking:
-// another process may publish a different snapshot before the graph reads it.
 fn cached_index(folder: &Path, state: &str, build: impl FnOnce(&str) -> Result<()>) -> Result<fs::File> {
     fs::create_dir_all(folder.join("target"))?;
     let lock =
@@ -1165,8 +1098,6 @@ fn cached_index(folder: &Path, state: &str, build: impl FnOnce(&str) -> Result<(
     remove(&next)?;
     let previous = folder.join(PREVIOUS);
     let previous_state = folder.join(PREVIOUS_STATE);
-    // A revert or branch switch can reuse the previous snapshot without
-    // copying it. Keep the two most recently used states under the same lock.
     if fs::read_to_string(&previous_state).is_ok_and(|key| key == state) && previous.is_file() {
         fs::rename(&previous, &next)?;
     } else if let Err(error) = build(&name) {
@@ -1174,7 +1105,6 @@ fn cached_index(folder: &Path, state: &str, build: impl FnOnce(&str) -> Result<(
         return Err(error);
     }
     let ready = fs::File::open(&next)?;
-    // An interrupted publication must never pair the old key with new bytes.
     if indexed.is_file() && file.is_file() {
         remove(&previous_state)?;
         fs::rename(&file, previous)?;
@@ -1188,7 +1118,6 @@ fn cached_index(folder: &Path, state: &str, build: impl FnOnce(&str) -> Result<(
     Ok(ready)
 }
 
-// Nested definitions own their references. Keep the first index entry on equal spans.
 fn mark_owner(owners: &mut [Option<(usize, usize)>], lines: RangeInclusive<usize>, at: usize) {
     if lines.is_empty() {
         return;
@@ -1201,22 +1130,18 @@ fn mark_owner(owners: &mut [Option<(usize, usize)>], lines: RangeInclusive<usize
     }
 }
 
-/// A place in a file where a symbol stands.
 struct Occurrence<'a> {
     symbol: Cow<'a, str>,
     line: usize,
     column: usize,
     is_definition: bool,
-    /// For a definition, all its lines.
     inside: Option<RangeInclusive<usize>>,
 }
 
 impl<'a> Occurrence<'a> {
-    /// Reads one of the index, but for names that mean something only in their function.
     fn read(bytes: &'a [u8]) -> Option<Self> {
         let of = |wanted: u64| fields(bytes).find(|(field, _)| *field == wanted).map(|(_, bytes)| bytes);
         let symbol = String::from_utf8_lossy(of(2)?.strip_prefix(b"rust-analyzer cargo ")?);
-        // (a place is the first line, the column, the last line if it is another, and the column)
         let place = |bytes: &[u8]| {
             let (mut numbers, mut rest) = (Vec::new(), bytes);
             while let Some(number) = number(&mut rest) {
@@ -1237,7 +1162,6 @@ impl<'a> Occurrence<'a> {
     }
 }
 
-/// The fields of a message of Protocol Buffers: their numbers and bytes.
 fn fields(mut bytes: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
     std::iter::from_fn(move || {
         let key = number(&mut bytes)?;
@@ -1259,7 +1183,6 @@ fn fields(mut bytes: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
     })
 }
 
-/// Takes a number from the front, seven bits in a byte.
 fn number(bytes: &mut &[u8]) -> Option<u64> {
     let mut value = 0;
     for at in 0..10 {
@@ -1375,7 +1298,6 @@ pub mod tests {
         Node { repo: "here".into(), file: "src/lib.rs".into(), lines: 1..=1, text: about.clone(), name, about, kind }
     }
 
-    /// `fee` is used by `pay`, that by `sell` and by a test.
     fn small() -> Map {
         let nodes = vec![
             node("ledger::fee", "What is kept of a payment.", Kind::Code),
@@ -1427,7 +1349,6 @@ pub mod tests {
         assert_eq!(function("// a fn that"), None);
     }
 
-    /// Field 1 is 300, field 2 the text `ab`, and then the bytes end too early.
     #[test]
     fn an_index_that_is_cut_off_is_read_as_far_as_it_goes() {
         let bytes = [8, 172, 2, 18, 2, b'a', b'b', 18, 9, 1];
@@ -1484,13 +1405,10 @@ it_is_small = omega
 -- problem high by ann \"Money.rate is high\"
 ";
 
-    /// A field of an index.
     fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
         [&[number << 3 | 2, bytes.len() as u8 & 127 | 128, (bytes.len() >> 7) as u8], bytes].concat()
     }
 
-    /// What rust-analyzer says of a file in which these symbols stand on the lines that have these texts. A definition
-    /// goes to the first brace that closes as far left.
     fn indexed(file: &str, text: &str, all: &[(&str, &str, bool)]) -> Vec<u8> {
         let lines: Vec<&str> = text.lines().collect();
         let mut document = field(1, file.as_bytes());
@@ -1512,7 +1430,6 @@ it_is_small = omega
         field(2, &document)
     }
 
-    /// Two repositories, of which one uses the other, as they are in a new folder.
     pub fn example(name: &str) -> (PathBuf, Map) {
         let around = crate::tests::folder(&format!("map-{name}"));
         let folders = ["lower", "upper"].map(|name| around.join(name));
@@ -1988,7 +1905,6 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         fs::remove_dir_all(around).unwrap();
     }
 
-    /// From a number in a specification to a test in another repository, through a trait.
     #[test]
     fn a_number_reaches_a_test_of_another_repository() {
         let (around, mut map) = example("reach");
@@ -2038,7 +1954,6 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         let git = |folder: &Path, args: &[&str]| {
             git(folder, &[&["-c", "user.name=test", "-c", "user.email=test@localhost"], args].concat()).unwrap()
         };
-        // (it was committed with another fee, and with a function that isn't there any more)
         let older = LOWER.replace("n * RATE", "n") + "\nfn gone() {}\n";
         for (folder, text) in folders.iter().zip([&*older, UPPER]) {
             let now = fs::read(folder.join("src/lib.rs")).unwrap();
@@ -2058,7 +1973,6 @@ tests that it reaches: upper 1; nearest tests: a_page_shows_the_fee\ntaken out: 
         assert_eq!(pending["checks"].as_array().unwrap().len(), 2);
         assert_eq!(pending["linked_count"], 1);
         assert_eq!(map.changes("HEAD").unwrap(), wanted);
-        // What isn't tested, and a test that says something else.
         fs::write(folders[0].join("src/lib.rs"), older.replace("fn old() {", "fn old()  {")).unwrap();
         fs::write(folders[1].join("src/lib.rs"), UPPER.replace("    page(&Shop);", "    page( &Shop);")).unwrap();
         let wanted = "changed: old\nno test reaches: old\npromises that are new or others now: a_page_shows_the_fee";
@@ -2066,7 +1980,6 @@ tests that it reaches: upper 1; nearest tests: a_page_shows_the_fee\ntaken out: 
         folders.iter().for_each(|folder| _ = git(folder, &["checkout", "-q", "."]));
         assert_eq!(map.changes("HEAD").unwrap(), "");
         assert_eq!(map.answer("checks").unwrap()["checks"], json!([]));
-        // These test repositories have no remote, so building the graph would fail.
         let mut session = Map { folders: map.folders.clone(), deferred: true, ..Map::default() };
         assert_eq!(session.answer("checks").unwrap(), map.answer("checks").unwrap());
         assert!(session.deferred);
@@ -2079,7 +1992,6 @@ tests that it reaches: upper 1; nearest tests: a_page_shows_the_fee\ntaken out: 
         assert_eq!(unknown["unindexed"], json!(["lower/src/lib.rs", "upper/a b\nc"]));
         assert_eq!(unknown["files"], json!(["lower/src/lib.rs", "upper/a b\nc"]));
         assert_eq!(unknown["checks"].as_array().unwrap().len(), 2);
-        // A failed neighbour must never look like a clean or partially covered workspace.
         fs::rename(&folders[1], around.join("moved")).unwrap();
         assert!(map.answer("checks").is_err());
         fs::remove_dir_all(around).unwrap();

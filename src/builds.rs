@@ -1,10 +1,3 @@
-//! `clean`: what builds leave on the disk.
-//!
-//! Every repository and worktree in which this tool runs is on a list in the user's
-//! cache. `clean FOLDER` puts any other Cargo project on it, so one command, from
-//! anywhere, manages them all. A `target` folder above the limit is deleted, and
-//! Cargo makes it again when it is needed.
-
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,13 +8,11 @@ fn list() -> Result<PathBuf> {
     Ok(setup::cache()?.join("builds"))
 }
 
-/// The folders on the list that are still there.
 pub fn known() -> Result<Vec<PathBuf>> {
     let list = fs::read_to_string(list()?).unwrap_or_default();
     Ok(list.lines().map(PathBuf::from).filter(|folder| folder.exists()).collect())
 }
 
-/// Puts a folder on the list.
 pub fn manage(folder: &Path) -> Result<()> {
     let folder = folder.canonicalize().map_err(|e| format!("{}: {e}", folder.display()))?;
     if !folder.join("Cargo.toml").exists() {
@@ -34,7 +25,6 @@ pub fn manage(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Deletes the builds above the limit, and says what it did.
 pub fn clean() -> Result<Vec<String>> {
     let mut said = Vec::new();
     for target in known()?.into_iter().map(|folder| folder.join("target")) {
@@ -49,12 +39,10 @@ pub fn clean() -> Result<Vec<String>> {
     Ok(said)
 }
 
-/// Deletes a folder if Cargo made it and isn't using it.
 fn delete(target: &Path) -> Result<()> {
     if target.is_symlink() || !fs::read_to_string(target.join("CACHEDIR.TAG")).is_ok_and(|tag| tag.contains("cargo")) {
         return Err("Cargo didn't make it".into());
     }
-    // Cargo holds a lock in each profile's folder while it builds. Held here until all is gone.
     let mut held = Vec::new();
     for path in locks(target, 2)? {
         let lock = File::open(path)?;
@@ -64,7 +52,6 @@ fn delete(target: &Path) -> Result<()> {
     Ok(fs::remove_dir_all(target)?)
 }
 
-/// Cargo's lock files: in `target/PROFILE`, or `target/TRIPLE/PROFILE`.
 fn locks(folder: &Path, depth: usize) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(folder)? {
@@ -79,7 +66,6 @@ fn locks(folder: &Path, depth: usize) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// The bytes in a folder. What a running build deletes meanwhile counts as nothing.
 fn size(folder: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(folder) else { return 0 };
     let about = entries.flatten().filter_map(|entry| Some((entry.path(), entry.metadata().ok()?)));

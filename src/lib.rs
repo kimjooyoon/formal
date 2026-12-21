@@ -1,8 +1,3 @@
-//! Checks formal specifications, and generates documents and code from them.
-//!
-//! A repository that uses this has a program of one line, `fn main() -> ExitCode { formal::main() }`,
-//! and the alias `cargo formal` for it. `cargo formal help` lists the tools. They say only what the caller needs.
-
 mod attack;
 mod builds;
 mod check;
@@ -31,17 +26,15 @@ use std::process::{Command, ExitCode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-/// How many mistakes `weaken` tries by itself.
 const MISTAKES: usize = 160;
 
-/// What the tools are for, and for each what to write and what it does.
 const TOOLS: [(&str, &[(&str, &str)]); 6] = [
     (
         "know",
         &[
             (
-                "graph [--list|ID..]",
-                "return root IDs, all IDs or the dependency-first JSON slice for the requested tasks",
+                "graph [--nav [ID]|--state [ID..]|--edit|--list|ID..|-]",
+                "return root IDs, all IDs or the dependency-first JSON slice for the requested tasks. With - read [--linked] [REPO/]ID... lines and return one answer or error per line. Restart after edits",
             ),
             ("status", "what isn't as usual here; a session starts with it"),
             (
@@ -136,8 +129,6 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
     ("run by itself", &[("hook", "for Claude Code, which runs it by itself")]),
 ];
 
-/// Prints a line of what the caller needs to go on, and nothing if that is nothing. What is wrong comes with the
-/// command that helps, if there is one. A hook hands errors to the agent by the exit code 2 and the error output.
 pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -163,6 +154,9 @@ pub fn main() -> ExitCode {
 }
 
 fn dispatch(args: &[&str]) -> Result<String> {
+    if args.is_empty() && Path::new("spec/graph.json").is_file() {
+        return graph::query(&["--nav"]);
+    }
     if let [] | ["help", ..] = args {
         return help(args.get(1).copied());
     }
@@ -175,7 +169,6 @@ fn dispatch(args: &[&str]) -> Result<String> {
     }
     enter(&here)?;
     let work = || run_tool(args, &here);
-    // (copies that were broken on purpose say nothing about the tool)
     if matches!(args[0], "time" | "tools") || std::env::var_os("FORMAL_ROOT").is_some() {
         work()
     } else {
@@ -183,7 +176,6 @@ fn dispatch(args: &[&str]) -> Result<String> {
     }
 }
 
-/// The tools by purpose, or how to call this one.
 fn help(name: Option<&str>) -> Result<String> {
     let Some(name) = name else {
         let names = |of: &str| names().filter(|(purpose, _)| *purpose == of).map(|(_, name)| name).collect::<Vec<_>>();
@@ -195,12 +187,10 @@ fn help(name: Option<&str>) -> Result<String> {
     if lines.is_empty() { Err(format!("no tool {name}").into()) } else { Ok(lines.join("\n")) }
 }
 
-/// The name in a call.
 fn first(call: &str) -> &str {
     call.split(' ').next().unwrap_or(call)
 }
 
-/// The purpose and the name of each tool.
 fn names() -> impl Iterator<Item = (&'static str, &'static str)> {
     let mut names: Vec<_> =
         TOOLS.iter().flat_map(|(purpose, tools)| tools.iter().map(move |(call, _)| (*purpose, first(call)))).collect();
@@ -208,7 +198,6 @@ fn names() -> impl Iterator<Item = (&'static str, &'static str)> {
     names.into_iter()
 }
 
-/// Goes to the root of the worktree that holds this folder. All paths are relative to it.
 fn enter(folder: &Path) -> Result<()> {
     if let Ok(root) = std::env::var("FORMAL_ROOT") {
         return Ok(std::env::set_current_dir(root)?);
@@ -249,7 +238,6 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
             for name in with {
                 folders.push(here.join(name).canonicalize().map_err(|e| format!("{name}: {e}"))?);
             }
-            // (afterwards nothing is unpublished)
             let reached = map::Map::load().and_then(|map| map.impact(None)).unwrap_or_default();
             Ok(format!("{}\n{reached}", ship::ship(message, &folders)?).trim_end().into())
         }
@@ -273,7 +261,6 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
     }
 }
 
-/// What isn't as usual. Nothing, if all is.
 fn status() -> Result<String> {
     let git = |args: &[&str]| git(Path::new("."), args);
     let mut lines = Vec::new();
@@ -295,7 +282,6 @@ fn status() -> Result<String> {
     Ok(lines.join("\n"))
 }
 
-// Command's Debug output includes explicit environment variables, including credentials.
 fn command_error(command: &Command, error: impl std::fmt::Display) -> String {
     let mut message = format!("{:?}: {error}", command.get_program());
     for (key, value) in command.get_envs() {
@@ -308,13 +294,11 @@ fn command_error(command: &Command, error: impl std::fmt::Display) -> String {
     message
 }
 
-/// Runs a command that has to succeed, and shows what it prints.
 fn run(command: &mut Command) -> Result<()> {
     let status = command.status().map_err(|e| command_error(command, e))?;
     if status.success() { Ok(()) } else { Err(command_error(command, status).into()) }
 }
 
-/// What a command that has to succeed prints, without the last line break.
 fn output(command: &mut Command) -> Result<String> {
     let output = command.output().map_err(|e| command_error(command, e))?;
     if !output.status.success() {
@@ -323,7 +307,6 @@ fn output(command: &mut Command) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim_end().to_string())
 }
 
-/// Writes a file, and makes the folder that it is in if there is none.
 fn write(path: &Path, text: impl AsRef<[u8]>) -> Result<()> {
     std::fs::create_dir_all(path.parent().ok_or("no folder")?)?;
     Ok(std::fs::write(path, text)?)
@@ -333,12 +316,9 @@ fn git(folder: &Path, args: &[&str]) -> Result<String> {
     output(Command::new("git").arg("-C").arg(folder).args(args))
 }
 
-/// A folder for what a command and its tests leave behind. It is gone with this: else the next ones could find it, and it
-/// would fill the disk.
 struct Scratch(std::path::PathBuf);
 
 impl Scratch {
-    /// Nobody else may use this name in this folder at the same time.
     fn new(folder: &Path, name: impl std::fmt::Display, command: &mut Command) -> Result<Scratch> {
         let path = std::path::absolute(folder)?.join(format!("target/scratch-{name}"));
         _ = std::fs::remove_dir_all(&path);
@@ -354,31 +334,26 @@ impl Drop for Scratch {
     }
 }
 
-/// Cargo in this folder, with these settings.
 fn cargo(folder: &Path, config: &[String], args: &[&str]) -> Command {
     let mut command = Command::new("cargo");
-    // (Cargo forgets settings before its command if there are others after it)
     command.current_dir(folder).arg(args[0]);
     config.iter().for_each(|config| _ = command.args(["--config", config]));
     command.args(&args[1..]);
     command
 }
 
-/// The files of a repository, also those that are new, sorted.
 fn tracked(folder: &Path) -> Result<Vec<String>> {
     let listing = git(folder, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
     let files: std::collections::BTreeSet<&str> = listing.split_terminator('\0').collect();
     Ok(files.into_iter().filter(|file| folder.join(file).is_file()).map(str::to_string).collect())
 }
 
-/// What tells one state of something from another.
 fn digest(what: impl Hash) -> String {
     let mut hasher = DefaultHasher::new();
     what.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
-/// The files below a folder with this extension, sorted.
 fn files(folder: &Path, extension: &str) -> Result<Vec<String>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(folder)? {
@@ -386,7 +361,6 @@ fn files(folder: &Path, extension: &str) -> Result<Vec<String>> {
         let path = entry.path();
         let name = entry.file_name();
         if entry.file_type()?.is_dir() {
-            // (another checkout, such as a worktree, isn't a part of this one)
             let is_other = path.join(".git").exists();
             if !is_other && ![".tools", ".git", "target"].iter().any(|skipped| name == *skipped) {
                 found.extend(files(&path, extension)?);
@@ -403,7 +377,6 @@ fn files(folder: &Path, extension: &str) -> Result<Vec<String>> {
 pub mod tests {
     use super::*;
 
-    /// A new and empty folder for one test.
     pub fn folder(name: &str) -> std::path::PathBuf {
         let folder = std::env::temp_dir().join(format!("formal-{name}-{}", std::process::id()));
         _ = std::fs::remove_dir_all(&folder);

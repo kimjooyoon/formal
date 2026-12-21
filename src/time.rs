@@ -1,5 +1,3 @@
-//! `time`: where the time of an agent's session went, from what Claude Code writes down of it.
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,7 +13,6 @@ struct Call {
     does: String,
 }
 
-/// Reads this session file, or else the newest one of this folder or of one above it.
 pub fn time(file: Option<&Path>) -> Result<String> {
     let file = file.map_or_else(newest, |file| Ok(file.to_path_buf()))?;
     report(&fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?)
@@ -46,7 +43,6 @@ fn report(lines: &str) -> Result<String> {
         let Some(now) = line["timestamp"].as_str().and_then(seconds) else { continue };
         let parts = line["message"]["content"].as_array().map_or(&[][..], Vec::as_slice);
         let is_answer = parts.iter().any(|part| part["type"] == "tool_result");
-        // (until the user writes, nobody works)
         if line["type"] == "assistant" || is_answer {
             total += now - last.unwrap_or(now);
         }
@@ -62,7 +58,6 @@ fn report(lines: &str) -> Result<String> {
         }
     }
     let long = |call: &Call| call.end - call.start;
-    // Calls that ran side by side count once.
     calls.sort_by(|a, b| a.start.total_cmp(&b.start));
     let (mut waited, mut until) = (0.0, 0.0f64);
     for call in &calls {
@@ -89,20 +84,17 @@ fn report(lines: &str) -> Result<String> {
     Ok(said.join("\n"))
 }
 
-/// The seconds since 1970 of a time like `2026-12-19T07:50:53.280Z`.
 fn seconds(time: &str) -> Option<f64> {
     let (date, clock) = time.strip_suffix('Z')?.split_once('T')?;
     let numbers = |text: &str, by| text.split(by).map(|n: &str| n.parse::<f64>().ok()).collect::<Option<Vec<_>>>();
     let [year, month, day] = numbers(date, '-')?[..] else { return None };
     let [hour, minute, second] = numbers(clock, ':')?[..] else { return None };
-    // (the year starts in March, so that the leap day is its last)
     let (year, month) = if month > 2.0 { (year, month - 3.0) } else { (year - 1.0, month + 9.0) };
     let leaps = (year / 4.0).floor() - (year / 100.0).floor() + (year / 400.0).floor();
     let days = 365.0 * year + leaps + ((153.0 * month + 2.0) / 5.0).floor() + day - 719_469.0;
     Some(((days * 24.0 + hour) * 60.0 + minute) * 60.0 + second)
 }
 
-/// Why this call of the shell should run in the background, if it should: an agent can work on meanwhile.
 pub fn too_long(input: &Value) -> Option<String> {
     if input["run_in_background"] == true {
         return None;
@@ -137,7 +129,6 @@ mod tests {
         let answer =
             |at, id: &str, bad| line("user", at, json!({"type": "tool_result", "tool_use_id": id, "is_error": bad}));
         let text = |at| line("user", at, json!({"type": "text"}));
-        // Two calls at once, then the user is away for five minutes.
         let session = [
             text(0),
             call(10, "a"),

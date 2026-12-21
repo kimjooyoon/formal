@@ -1,8 +1,3 @@
-//! `trial`: how a program does with an agent that has never seen it. What it guesses wrong is what to improve.
-//!
-//! `spec/trial/brief.txt` says what the agent is to do, with PLACE for how to call the program. The other files there are
-//! what it starts with. The program writes each call and its answer to `FOLDER.calls`, since that file is there.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,10 +5,8 @@ use std::path::{Path, PathBuf};
 use crate::{Result, near, setup};
 
 const BRIEF: &str = "brief.txt";
-/// How many trials are shown next to each other.
 const SHOWN: usize = 6;
 
-/// Where the trials of this repository are, and its program.
 fn home() -> Result<(PathBuf, PathBuf)> {
     let name = std::env::current_dir()?.file_name().unwrap_or_default().to_os_string();
     Ok((setup::cache()?.join("trials").join(&name), Path::new("target/release").join(name)))
@@ -23,7 +16,6 @@ fn count(trials: &Path) -> usize {
     (1..).take_while(|n: &usize| trials.join(n.to_string()).exists()).count()
 }
 
-/// Gets one ready, with the program as it is now, and gives the words for the agent.
 pub fn new() -> Result<String> {
     near::local(&["build", "--release"])?;
     let (trials, program) = home()?;
@@ -41,14 +33,12 @@ fn ready(spec: &Path, program: &Path, trials: &Path) -> Result<String> {
             fs::copy(file.path(), place.join(file.file_name()))?;
         }
     }
-    // (what is built later is another program)
     let copy = folder.join(program.file_name().unwrap_or_default());
     fs::copy(program, &copy)?;
     fs::write(folder.join("place.calls"), "")?;
     Ok(brief.replace("PLACE", &format!("{} {}", copy.display(), place.display())))
 }
 
-/// How the last ones went, and what went wrong in the last.
 pub fn show() -> Result<String> {
     shown(&home()?.0)
 }
@@ -66,7 +56,6 @@ fn shown(trials: &Path) -> Result<String> {
     if lines.is_empty() { Err("no trials yet\nnext: cargo formal trial new".into()) } else { Ok(lines.join("\n")) }
 }
 
-/// How many calls there were, and which errors, each with the call before it.
 fn read(said: &str) -> (usize, BTreeMap<String, usize>) {
     let (mut calls, mut errors, mut call) = (0, BTreeMap::new(), "");
     for line in said.lines() {

@@ -1,10 +1,3 @@
-//! From a change to a green CI: `test`, `ship` and `new`.
-//!
-//! What is shipped are packages of one family, each in its own repository, and in folders next to each other. A change
-//! goes the whole way at once: every repository that uses changed code is tested with it before anything is pushed,
-//! and then moved to it. (No code uses this tool: a repository gets a new one when it is shipped.) Those that don't use each other go side by side. Nothing
-//! waits for a CI but `ci`.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,19 +10,14 @@ use crate::{
     Result, Scratch, attack, builds, check, digest, docs, git, near, output, record, rules, tracked, worktree, write,
 };
 
-/// Compiling with all optimizations takes longer than most tests. A repository whose tests compute a lot says so in its
-/// `[profile.dev]`.
 pub const TEST: [&str; 3] = ["test", "--config", "profile.dev.debug=false"];
 const CLIPPY: [&str; 8] =
     ["clippy", "--target-dir", "target/clippy", "--release", "--all-targets", "--", "-D", "warnings"];
 
-/// This package.
 pub const TOOL: &str = env!("CARGO_PKG_NAME");
 
-/// How many lines of what is wrong an agent gets: the first errors mostly cause the others.
 const SHOWN: usize = 24;
 
-/// Runs Cargo, and gives its time and what it compiled, or else what is wrong.
 pub fn cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> {
     record::timed(args[0], folder, || run_cargo(folder, config, args))
 }
@@ -70,12 +58,10 @@ fn run_cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> 
     Err(format!("cargo {} in {}\n{news}", args[0], folder.display()).into())
 }
 
-/// Checks the Rust code here, if there is more than this tool.
 pub fn test(folder: &Path, config: &[String]) -> Result<String> {
     if !folder.join("src").exists() {
         return Ok("ok".into());
     }
-    // What passed on this machine, or in an earlier run of the CI, passes again.
     let (state, tested) = (code(folder)?, folder.join("target/tested"));
     if config.is_empty() {
         if fs::read_to_string(&tested).is_ok_and(|tested| tested == state) {
@@ -83,7 +69,6 @@ pub fn test(folder: &Path, config: &[String]) -> Result<String> {
         }
         cargo(folder, &[], &["fmt", "--check"])?;
     }
-    // (two builds in one folder would wait for each other)
     let works = [&CLIPPY[..], &TEST].map(|args| move || cargo(folder, config, args));
     let done = side_by_side(works.into()).map_err(|errors| once(&errors.to_string()))?;
     if config.is_empty() {
@@ -92,7 +77,6 @@ pub fn test(folder: &Path, config: &[String]) -> Result<String> {
     Ok(format!("ok: {}", done.join(", ")))
 }
 
-/// Code that doesn't compile fails twice, for Clippy and for the tests. This leaves every error out but the first time.
 fn once(errors: &str) -> String {
     let is_error = |line: &str| line.starts_with("error");
     let (mut seen, mut is_new) = (BTreeSet::new(), true);
@@ -103,19 +87,16 @@ fn once(errors: &str) -> String {
     new.collect::<Vec<_>>().join("\n")
 }
 
-/// A hash of the compiler and of every file that the tests can depend on. This tool isn't among them.
 fn code(folder: &Path) -> Result<String> {
     let is_tool =
         |package: &str| ["formal", "tools"].iter().any(|tool| package.starts_with(&format!("\nname = \"{tool}\"\n")));
     hash(folder, &is_tool)
 }
 
-/// The same without the commits of other repositories: what it is when those are next to it.
 pub fn own_code(folder: &Path) -> Result<String> {
     hash(folder, &|package| package.contains("\nsource = \"git+") || package.starts_with("\nname = \"tools\"\n"))
 }
 
-/// Leaves out some packages of `Cargo.lock`.
 fn hash(folder: &Path, is_left_out: &dyn Fn(&str) -> bool) -> Result<String> {
     thread::scope(|scope| {
         let compiler =
@@ -134,8 +115,6 @@ fn hash(folder: &Path, is_left_out: &dyn Fn(&str) -> bool) -> Result<String> {
     })
 }
 
-/// Publishes this repository and these other ones, and moves all that use one of them to what is new. It doesn't wait
-/// for the CI, so that whoever calls it can go on.
 pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     if message.trim().is_empty() {
         return Err("say what changed: cargo formal ship MESSAGE".into());
@@ -155,11 +134,9 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     let tested = codes()?;
     let mut works: Vec<Box<dyn FnOnce() -> Result<()> + Send>> = Vec::new();
     for folder in &all {
-        // (nothing is put on top of what is broken, but what is given may be the repair)
         if !given.contains(folder) {
             works.push(Box::new(|| watch(folder).map(drop)));
         }
-        // (one alone is tested while it is checked)
         if all.len() > 1 {
             works.push(Box::new(|| near::test(folder, &all).map(drop)));
         }
@@ -167,7 +144,6 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     side_by_side(works)?;
     let mut shipped = BTreeMap::new();
     for wave in &waves {
-        // What was tested next to the others is the same with their commits, unless somebody wrote meanwhile.
         let is_tested = all.len() > 1 && codes()? == tested;
         let push = |folder: &PathBuf| {
             let (folder, shipped) = (folder.clone(), &shipped);
@@ -189,7 +165,6 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     Ok(format!("pushed {}\nnext: cargo formal ci, which waits for the CI", names.join(" ")))
 }
 
-/// Tests all that changed, here and next to this, and all that use it. Nothing is published.
 pub fn local() -> Result<String> {
     let mut changed = Vec::new();
     for folder in around()? {
@@ -202,7 +177,6 @@ pub fn local() -> Result<String> {
     Ok(side_by_side(all.iter().map(|folder| || test(folder)).collect())?.join("\n"))
 }
 
-/// This repository and those next to it.
 pub fn around() -> Result<Vec<PathBuf>> {
     let here = Path::new(".").canonicalize()?;
     let around = here.parent().ok_or("no folder around this one")?;
@@ -212,12 +186,10 @@ pub fn around() -> Result<Vec<PathBuf>> {
     Ok(all)
 }
 
-/// Waits until the CI of the pushed commits has ended, here and in all repositories next to this one.
 pub fn ci() -> Result<String> {
     Ok(side_by_side(around()?.iter().map(|folder| || watched(folder)).collect())?.join("\n"))
 }
 
-/// Settings for Git that take these commits from the folders where they were made.
 fn from_here(command: &mut Command, shipped: &Shipped) -> Result<()> {
     command.env("CARGO_NET_GIT_FETCH_WITH_CLI", "true").env("GIT_CONFIG_COUNT", shipped.len().to_string());
     for (at, (folder, _)) in shipped.values().enumerate() {
@@ -227,22 +199,17 @@ fn from_here(command: &mut Command, shipped: &Shipped) -> Result<()> {
     Ok(())
 }
 
-/// What was pushed: the folder and the commit of each package.
 type Shipped = BTreeMap<String, (PathBuf, String)>;
 
-/// These repositories and all that use code that changed in them, in the order in which they have to be pushed.
 fn family(given: &[PathBuf]) -> Result<Vec<Vec<PathBuf>>> {
-    // (in a worktree, `.git` is a file; its main checkout is enough)
     let known = builds::known()?.into_iter().filter(|folder| folder.join(".git").is_dir());
     let all: BTreeSet<PathBuf> = given.iter().cloned().chain(known).collect();
     let (mut addresses, mut locks) = (BTreeMap::new(), Vec::new());
     for folder in all {
-        // Build cleanup also tracks local review clones. Never publish to their filesystem remotes.
         let remote = address(&folder).ok();
         if !given.contains(&folder) && remote.as_deref().and_then(github_name).is_none() {
             continue;
         }
-        // (as committed: a build with a local copy of a repository takes its address out)
         let lock = git(&folder, &["show", "HEAD:Cargo.lock"]).unwrap_or_default();
         if let Some(address) = remote {
             addresses.insert(address, folder.clone());
@@ -263,7 +230,6 @@ fn family(given: &[PathBuf]) -> Result<Vec<Vec<PathBuf>>> {
     waves(uses)
 }
 
-/// Is there code here that isn't on GitHub?
 fn has_new_code(folder: &Path) -> Result<bool> {
     let base = format!("origin/{}", rules::BASE_BRANCH);
     git(folder, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
@@ -272,15 +238,12 @@ fn has_new_code(folder: &Path) -> Result<bool> {
     Ok(changed.lines().chain(new.lines()).any(is_code))
 }
 
-/// Can the tests depend on this file?
 fn is_code(file: &str) -> bool {
     !["spec/", "tools/", ".github/"].iter().any(|other| file.starts_with(other)) && !file.ends_with(".md")
 }
 
-/// Which repositories each one uses, also through others.
 type Uses = BTreeMap<PathBuf, BTreeSet<PathBuf>>;
 
-/// What is in one wave only uses what is in those before.
 fn waves(mut left: Uses) -> Result<Vec<Vec<PathBuf>>> {
     let mut waves = Vec::new();
     while !left.is_empty() {
@@ -295,7 +258,6 @@ fn waves(mut left: Uses) -> Result<Vec<Vec<PathBuf>>> {
     Ok(waves)
 }
 
-/// Moves a repository to what is shipped already, and pushes it with its own version of this tool.
 fn push_there(folder: &Path, shipped: &Shipped, is_tested: bool, message: &str) -> Result<String> {
     git(folder, &["pull", "-q", "--ff-only", "origin", rules::BASE_BRANCH])?;
     let commit = |(name, (_, commit)): (&String, &(PathBuf, String))| (name.clone(), commit.clone());
@@ -309,7 +271,6 @@ fn push_there(folder: &Path, shipped: &Shipped, is_tested: bool, message: &str) 
     if is_tested {
         write(&folder.join("target/tested"), code(folder)?)?;
     }
-    // (if that version is this program, it needn't be built there)
     let here = sources(&fs::read_to_string("Cargo.lock")?).remove(TOOL).map(|(_, commit)| commit);
     let is_this = shipped.contains_key(TOOL) || here.is_some() && here.as_ref() == moved.get(TOOL);
     let (program, first) = if is_this { (std::env::current_exe()?, None) } else { ("cargo".into(), Some("formal")) };
@@ -330,8 +291,6 @@ fn watched(folder: &Path) -> Result<String> {
     Ok(format!("ok: {} {}, CI {seconds} s", package(folder)?, git(folder, &["rev-parse", "--short", "HEAD"])?))
 }
 
-/// The part of `ship` for this repository alone: generates and checks all that is here, and pushes it. It doesn't wait
-/// for the CI.
 pub fn push(message: &str) -> Result<String> {
     let here = Path::new(".");
     git(here, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
@@ -355,7 +314,6 @@ pub fn push(message: &str) -> Result<String> {
     Ok("ok".into())
 }
 
-/// Does all of these at once, and gives what came of them, or else every error.
 pub fn side_by_side<T: Send, W: FnOnce() -> Result<T> + Send>(works: Vec<W>) -> Result<Vec<T>> {
     let results: Vec<_> = thread::scope(|scope| {
         let running: Vec<_> = works.into_iter().map(|work| scope.spawn(|| work().map_err(|e| e.to_string()))).collect();
@@ -365,7 +323,6 @@ pub fn side_by_side<T: Send, W: FnOnce() -> Result<T> + Send>(works: Vec<W>) -> 
     if errors.is_empty() { Ok(results.into_iter().flatten().collect()) } else { Err(errors.join("\n").into()) }
 }
 
-/// Does this for every number below `count`, so many at once, and gives what came of each.
 pub fn in_turns<T: Send>(count: usize, at_once: usize, work: &(dyn Fn(usize) -> Result<T> + Sync)) -> Result<Vec<T>> {
     let next = AtomicUsize::new(0);
     let worker = || {
@@ -383,12 +340,10 @@ fn github_name(url: &str) -> Option<&str> {
     (valid(owner) && valid(repo)).then_some(name)
 }
 
-/// Waits for what GitHub runs for the commit that is here, and gives the seconds that it took.
 fn watch(folder: &Path) -> Result<u64> {
     let (url, commit) = (address(folder)?, git(folder, &["rev-parse", "HEAD"])?);
     let name = github_name(&url).ok_or("CI requires a GitHub origin")?;
     let owner = name.split('/').next().unwrap_or_default();
-    // The account that owns the repository, if it is logged in, and not whichever is active.
     let token = output(Command::new("gh").args(["auth", "token", "-u", owner]));
     let gh = |args: &[&str]| {
         let mut command = Command::new("gh");
@@ -404,7 +359,6 @@ fn watch(folder: &Path) -> Result<u64> {
     for _ in 0..300 {
         let runs = gh(&["run", "list", "--commit", &commit, "--json", FIELDS, "--jq", ROW])?;
         let runs: Vec<Vec<&str>> = runs.lines().map(|run| run.split('\t').collect()).collect();
-        // (a workflow may start a little after the first one)
         quiet = if runs.iter().all(|run| run[0] == "completed") { quiet + 1 } else { 0 };
         if quiet >= if runs.is_empty() { 20 } else { 2 } {
             if runs.is_empty() {
@@ -422,7 +376,6 @@ fn watch(folder: &Path) -> Result<u64> {
     Err(format!("{name}: the CI is still running after 15 minutes").into())
 }
 
-/// Where a repository is on GitHub, as `Cargo.lock` writes it.
 fn address(folder: &Path) -> Result<String> {
     Ok(git(folder, &["remote", "get-url", "origin"])?.trim_end_matches(".git").to_string())
 }
@@ -431,8 +384,6 @@ pub fn package(folder: &Path) -> Result<String> {
     Ok(address(folder)?.rsplit('/').next().unwrap_or_default().to_string())
 }
 
-/// Moves packages in `Cargo.lock` to these commits, and no other ones. Cargo chooses anew for what the package uses, and
-/// may go back to a commit that it fetched long ago.
 fn update(folder: &Path, moved: &BTreeMap<String, String>, shipped: &Shipped) -> Result<()> {
     let lock = || -> Result<BTreeMap<String, String>> {
         let all = sources(&fs::read_to_string(folder.join("Cargo.lock"))?);
@@ -442,21 +393,18 @@ fn update(folder: &Path, moved: &BTreeMap<String, String>, shipped: &Shipped) ->
     wanted.extend(moved.clone());
     for _ in 0..=wanted.len() {
         let now = lock()?;
-        // (the moved ones first, since they are what changes the others)
         let wrong = |name: &&String| now.get(*name).is_some_and(|commit| *commit != wanted[*name]);
         let mut all = moved.keys().chain(wanted.keys());
         let Some(wrong) = all.find(wrong) else { return Ok(()) };
         record::timed("update", folder, || {
             let mut cargo = Command::new("cargo");
             from_here(&mut cargo, shipped)?;
-            // (what was fetched is in Cargo's own copy then, also for the builds)
             output(cargo.current_dir(folder).args(["update", wrong, "--precise", &wanted[wrong]]))
         })?;
     }
     Err(format!("{}: Cargo.lock doesn't keep its commits", folder.display()).into())
 }
 
-/// The packages of a `Cargo.lock` that come from Git, with their addresses and commits.
 pub fn sources(lock: &str) -> BTreeMap<String, (String, String)> {
     let quoted = |line: &str| line.split('"').nth(1).map(str::to_string);
     let package = |package: &str| {
@@ -468,7 +416,6 @@ pub fn sources(lock: &str) -> BTreeMap<String, (String, String)> {
     lock.split("[[package]]").filter_map(package).collect()
 }
 
-/// Makes a repository next to this one, with the same setup. Nothing is published.
 pub fn new(name: &str, description: &str) -> Result<String> {
     worktree::check_name(name)?;
     let folder = Path::new("..").canonicalize()?.join(name);
@@ -508,7 +455,6 @@ pub fn new(name: &str, description: &str) -> Result<String> {
         write(&folder.join(path), text)?;
     }
     git(&folder, &["init", "-q", "-b", rules::BASE_BRANCH])?;
-    // The same author and login as here.
     let settings = git(Path::new("."), &["config", "--local", "--get-regexp", "^(user|credential)\\."])?;
     for (key, value) in settings.lines().map(|line| line.split_once(' ').unwrap_or((line, ""))) {
         git(&folder, &["config", "--local", "--add", key, value])?;
@@ -519,7 +465,6 @@ pub fn new(name: &str, description: &str) -> Result<String> {
     Ok(format!("{}\nnext: make {owner}/{name} on GitHub, then cargo formal ship MESSAGE", folder.display()))
 }
 
-/// The tools are a package of their own, so that tests of the code don't compile them.
 const TOOLS: &str = "\
 [package]
 name = \"tools\"

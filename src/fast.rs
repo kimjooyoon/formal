@@ -1,6 +1,3 @@
-//! Runs what `cargo NAME` runs, for the aliases of a repository, without the time that Cargo takes to find out that
-//! there is nothing to build. That is most of a short call.
-
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -9,10 +6,8 @@ use std::time::SystemTime;
 
 use crate::{Result, digest};
 
-/// What Cargo looks at, but for the code.
 const SETUP: [&str; 5] = ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml", "tools/Cargo.toml"];
 
-/// Becomes the program of this alias. Returns only if there is no such alias, or if something is wrong.
 pub fn run(name: &str, args: &[&str]) -> Result<()> {
     let here = std::env::current_dir()?;
     let Some(root) = here.ancestors().find(|folder| folder.join(".cargo/config.toml").is_file()) else { return Ok(()) };
@@ -30,7 +25,6 @@ pub fn run(name: &str, args: &[&str]) -> Result<()> {
         let start = SystemTime::now();
         let mut build = Command::new("cargo");
         build.args(["build", "--quiet", "--release", "--package", package]).current_dir(root);
-        // (a build that goes elsewhere is Cargo's to find)
         if std::env::var_os("CARGO_TARGET_DIR").is_some() || !build.status()?.success() {
             return Err(Command::new("cargo").arg(name).args(args).exec().into());
         }
@@ -41,12 +35,10 @@ pub fn run(name: &str, args: &[&str]) -> Result<()> {
     Err(Command::new(program).args(first).args(args).exec().into())
 }
 
-/// The sizes and times of the program and of all files that it was built from, if none changed after `start`.
 fn state(root: &Path, program: &Path, start: SystemTime) -> Option<String> {
     let mut seen = Vec::new();
     let built_from = fs::read_to_string(program.with_extension("d")).ok()?;
     let code = built_from.lines().next()?.split_once(": ").map_or("", |(_, files)| files);
-    // (a name with a space is written with `\ `)
     let code = code.replace("\\ ", "\0");
     let files = code.split(' ').filter(|file| !file.is_empty()).map(|file| root.join(file.replace('\0', " ")));
     for file in files.chain(SETUP.map(|file| root.join(file))) {
@@ -84,7 +76,6 @@ mod tests {
         }
         fs::remove_file(&code)?;
         assert!(!states.contains(&state(&root, &program, later())), "a file that is gone");
-        // What changed while Cargo was building may not be in the program.
         fs::write(&code, "code")?;
         assert_eq!(state(&root, &program, SystemTime::now() - Duration::from_secs(9)), None);
         Ok(fs::remove_dir_all(root)?)
