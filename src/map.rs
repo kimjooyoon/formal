@@ -253,26 +253,89 @@ impl Map {
         json!({"integration_files":integration,"checks":checks,"measurements":measurements})
     }
 
-    // Keep one entry per input position, sharing command lists even when
-    // different symbols reach different numbers of tests in the same repos.
+    // Each bit is one independent change. Forward only new bits, coalescing
+    // pending arrivals so a cycle or a diamond never counts a test twice.
+    fn scopes(&self, names: &[&str]) -> Result<Vec<(Scope<'_>, usize)>> {
+        if names.len() < 8 {
+            return names.iter().map(|name| Ok(self.scope(Some(&self.called(name)?), None))).collect();
+        }
+        let mut seen = vec![0u64; self.nodes.len()];
+        let mut pending = vec![0u64; self.nodes.len()];
+        let mut queue = VecDeque::new();
+        let mut visit = |at: usize, bits: u64, queue: &mut VecDeque<usize>, pending: &mut [u64]| {
+            let fresh = bits & !seen[at];
+            if fresh != 0 {
+                if pending[at] == 0 {
+                    queue.push_back(at);
+                }
+                seen[at] |= fresh;
+                pending[at] |= fresh;
+            }
+        };
+        for (i, name) in names.iter().enumerate() {
+            for at in self.called(name)? {
+                visit(at, 1 << i, &mut queue, &mut pending);
+            }
+        }
+        while let Some(at) = queue.pop_front() {
+            let bits = std::mem::take(&mut pending[at]);
+            for &user in &self.users[at] {
+                visit(user, bits, &mut queue, &mut pending);
+            }
+        }
+        let promises = self.promises.get_or_init(|| self.nodes.iter().map(Node::is_promise).collect());
+        let mut scopes: Vec<_> = names.iter().map(|_| (Scope::default(), 0)).collect();
+        let mut repos = BTreeMap::<_, u64>::new();
+        for (at, mut bits) in seen.into_iter().enumerate().filter(|(_, bits)| *bits != 0) {
+            let node = &self.nodes[at];
+            *repos.entry(&node.repo).or_default() |= bits;
+            if promises[at] {
+                let measured = start(&node.text).any(|line| line == measure::MARK);
+                while bits != 0 {
+                    let (scope, count) = &mut scopes[bits.trailing_zeros() as usize];
+                    *count += 1;
+                    if measured {
+                        scope.measurements.entry(&node.repo).or_default().insert(&node.name);
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+        for (repo, mut bits) in repos {
+            while bits != 0 {
+                scopes[bits.trailing_zeros() as usize].0.repos.insert(repo);
+                bits &= bits - 1;
+            }
+        }
+        Ok(scopes)
+    }
+
+    // Preserve first-use order for plans as well as the original input positions.
     fn checks_each(&self, names: &[&str]) -> Result<Value> {
+        let mut unique = Vec::new();
+        let mut positions = HashMap::new();
+        for &name in names {
+            positions.entry(name).or_insert_with(|| {
+                unique.push(name);
+                unique.len() - 1
+            });
+        }
         let mut ids = BTreeMap::new();
         let mut plans = Vec::new();
-        let mut plan_ids = Vec::with_capacity(names.len());
-        let mut linked_counts = Vec::with_capacity(names.len());
-        for name in names {
-            let from = self.called(name)?;
-            let (scope, count) = self.scope(Some(&from), None);
-            linked_counts.push(count);
-            let id = match ids.entry(scope) {
-                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    plans.push(self.commands(entry.key(), None));
-                    *entry.insert(plans.len() - 1)
-                }
-            };
-            plan_ids.push(id);
+        let mut answers = Vec::with_capacity(unique.len());
+        for chunk in unique.chunks(u64::BITS as usize) {
+            for (scope, count) in self.scopes(chunk)? {
+                let id = match ids.entry(scope) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        plans.push(self.commands(entry.key(), None));
+                        *entry.insert(plans.len() - 1)
+                    }
+                };
+                answers.push((id, count));
+            }
         }
+        let (plan_ids, linked_counts): (Vec<_>, Vec<_>) = names.iter().map(|name| answers[positions[name]]).unzip();
         Ok(json!({"plans":plans,"plan_ids":plan_ids,"linked_counts":linked_counts}))
     }
 
@@ -1332,6 +1395,41 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
             assert_eq!(plan, map.answer(&format!("checks {name}")).unwrap());
         }
         fs::remove_dir_all(around).unwrap();
+    }
+
+    #[test]
+    fn parallel_scopes_match_individual_walks_through_cycles_across_word_boundaries() {
+        let mut map = small();
+        let mut names = Vec::new();
+        for i in 0..137 {
+            let name = format!("item{i}");
+            let text = match i % 9 {
+                0 => format!("#[test]\n{}\nfn {name}() {{}}", measure::MARK),
+                1 => format!("#[test]\nfn {name}() {{}}"),
+                _ => String::new(),
+            };
+            let mut item = node(&name, &text, if text.is_empty() { Kind::Code } else { Kind::Test });
+            item.repo = format!("r{}", i % 5);
+            let at = map.add(item);
+            map.users.push(BTreeSet::from([at, at - 1, at / 2]));
+            if i % 3 == 0 {
+                map.users[at - 1].insert(at);
+            }
+            names.push(name);
+        }
+        names.insert(65, "item0".into());
+        names.push("item64".into());
+        for n in [7, 8, 63, 64, 65, 128, names.len()] {
+            let batch = map.answer(&format!("checks-each {}", names[..n].join(" "))).unwrap();
+            for (i, name) in names[..n].iter().enumerate() {
+                let id = batch["plan_ids"][i].as_u64().unwrap() as usize;
+                let mut plan = batch["plans"][id].clone();
+                plan["linked_count"] = batch["linked_counts"][i].clone();
+                assert_eq!(plan, map.answer(&format!("checks {name}")).unwrap());
+            }
+        }
+        let error = map.answer(&format!("checks-each {} missing another", names.join(" "))).unwrap_err();
+        assert!(error.to_string().starts_with("no missing"));
     }
 
     #[test]
