@@ -101,3 +101,51 @@ mod tests {
         assert_eq!(summarize(&both, &[]).unwrap(), json!({"passed":2}));
     }
 }
+
+#[test]
+fn workspace_verification_runs_locked_checks_before_measurements() {
+    use crate::{git, write};
+    let folder = crate::tests::folder("verify");
+    git(&folder, &["init", "-q"]).unwrap();
+    let workspace = || {
+        let mut map = Map::default();
+        map.folders.insert("fixture".into(), folder.clone());
+        map.add(super::Node {
+            repo: "fixture".into(),
+            file: "src/lib.rs".into(),
+            lines: 1..=1,
+            name: "rate".into(),
+            about: String::new(),
+            text: format!("#[test]\n{}\nfn rate() {{}}", measure::MARK),
+            kind: super::Kind::Test,
+        });
+        map.users.push(Default::default());
+        map
+    };
+    let clean = workspace().verify().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&clean).unwrap(), json!({"checks":[],"files":[],"measurements":[]}));
+    write(&folder.join("Cargo.toml"), "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n[workspace]\n")
+        .unwrap();
+    let source = folder.join("src/lib.rs");
+    let run = |body: &str| {
+        write(
+            &source,
+            format!(
+                "#[test]\nfn gate(){{{body}}}\n#[test]\n{}\nfn rate(){{std::fs::write(\"ran\", b\"\").unwrap();println!(\"measured time 0.2 ms\");}}",
+                measure::MARK
+            ),
+        )
+        .unwrap();
+        workspace().verify()
+    };
+    write(&source, "").unwrap();
+    crate::output(Command::new("cargo").current_dir(&folder).args(["generate-lockfile", "--offline"])).unwrap();
+    assert!(run("panic!()").unwrap_err().to_string().contains("gate"));
+    assert!(!folder.join("ran").exists());
+    let result: Value = serde_json::from_str(&run("").unwrap()).unwrap();
+    assert!(folder.join("ran").is_file());
+    assert_eq!(result["checks"][0]["passed"], 1);
+    assert_eq!(result["measurements"][0]["exact"], json!(["rate"]));
+    assert_eq!(result["measurements"][0]["measured"], json!([["time", 0.2, "ms"]]));
+    std::fs::remove_dir_all(folder).unwrap();
+}
