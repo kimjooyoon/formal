@@ -4,6 +4,8 @@
 //! What is reached by a change isn't therefore wrong (arXiv 2609.25130). So `impact` tells what is near, and apart from
 //! that the tests that were changed or taken out: as all tests pass, no other promise of a test can have ended.
 
+use serde::Serialize;
+#[cfg(test)]
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -83,6 +85,80 @@ struct Scope<'a> {
 // For each linked test, keep only nonempty words of the input bitset.
 type TestLinks = BTreeMap<usize, Vec<(usize, u64)>>;
 
+// Keep wire fields in the same lexical order as the original JSON objects.
+// The graph owns the strings for the entire time the reply is being written.
+#[derive(Serialize)]
+struct CommandLine<'a> {
+    argv: Vec<&'a str>,
+    repo: &'a str,
+}
+
+// Keep only node numbers and the distance or group until serialization.
+struct Locations<'a> {
+    nodes: &'a [Node],
+    rows: Vec<(usize, usize)>,
+    grouped: bool,
+}
+
+impl Serialize for Locations<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Location<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            distance: Option<usize>,
+            file: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            group: Option<usize>,
+            line: usize,
+            name: &'a str,
+            repo: &'a str,
+        }
+        serializer.collect_seq(self.rows.iter().map(|&(at, value)| {
+            let node = &self.nodes[at];
+            Location {
+                distance: (!self.grouped).then_some(value),
+                file: &node.file,
+                group: self.grouped.then_some(value),
+                line: *node.lines.start(),
+                name: &node.name,
+                repo: &node.repo,
+            }
+        }))
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Plan<'a> {
+    checks: Vec<CommandLine<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<BTreeSet<String>>,
+    integration_files: BTreeSet<&'a String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linked: Option<Locations<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linked_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measurements: Option<Vec<CommandLine<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unindexed: Option<BTreeSet<String>>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Answer<'a> {
+    Text(String),
+    Plan(Plan<'a>),
+    Batch {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        groups: Option<Vec<Vec<usize>>>,
+        linked_counts: Vec<usize>,
+        plan_ids: Vec<usize>,
+        plans: Vec<Plan<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tests: Option<Locations<'a>>,
+    },
+}
+
 impl Map {
     /// Finds what these words are about.
     pub fn find(&self, words: &[&str]) -> Result<String> {
@@ -115,7 +191,7 @@ impl Map {
         Ok(all.into_iter().flatten().map(show).collect::<Vec<_>>().join("\n\n"))
     }
 
-    fn tests(&self, names: &[&str], compact: bool) -> Result<Value> {
+    fn tests(&self, names: &[&str], compact: bool) -> Result<Plan<'_>> {
         let mut from = Vec::new();
         let mut missing = BTreeSet::new();
         for name in names {
@@ -138,7 +214,7 @@ impl Map {
     }
 
     /// Include every definition in a dirty file. A missing file has no current references.
-    fn pending(&mut self) -> Result<Value> {
+    fn pending(&mut self) -> Result<Plan<'_>> {
         let mut files = BTreeSet::new();
         let mut deleted = BTreeSet::new();
         let status = self.folders.iter().map(|(repo, folder)| {
@@ -171,49 +247,50 @@ impl Map {
             }
         }
         let mut plan = self.plan(unindexed.is_empty().then_some(from.as_slice()), true);
-        plan["files"] = json!(files);
-        plan["unindexed"] = json!(unindexed);
+        plan.files = Some(files);
+        plan.unindexed = Some(unindexed);
         Ok(plan)
     }
 
-    fn plan(&self, from: Option<&[usize]>, compact: bool) -> Value {
-        let mut linked = Vec::new();
-        let (scope, count) = self.scope(from, (!compact).then_some(&mut linked));
-        let mut plan = self.commands(&scope, (!compact).then_some(linked));
-        if compact {
-            plan["linked_count"] = json!(count);
-        }
+    fn plan(&self, from: Option<&[usize]>, compact: bool) -> Plan<'_> {
+        let mut linked = (!compact).then(|| Locations { nodes: &self.nodes, rows: Vec::new(), grouped: false });
+        let (scope, count) = self.scope(from, linked.as_mut());
+        let mut plan = self.commands(&scope, linked);
+        plan.linked_count = compact.then_some(count);
         plan
     }
 
-    fn scope(&self, from: Option<&[usize]>, mut linked: Option<&mut Vec<Value>>) -> (Scope<'_>, usize) {
+    fn scope(&self, from: Option<&[usize]>, mut linked: Option<&mut Locations<'_>>) -> (Scope<'_>, usize) {
         let promises = self.promises.get_or_init(|| self.nodes.iter().map(Node::is_promise).collect());
         let mut count = 0;
-        let mut measurements = BTreeMap::<_, BTreeSet<_>>::new();
-        let mut repos = BTreeSet::new();
-        let reached = if let Some(from) = from {
-            self.all_users(from)
-        } else {
-            repos.extend(self.folders.keys());
-            (0..self.nodes.len()).map(|at| (at, 0)).collect()
-        };
-        for (at, distance) in from.unwrap_or_default().iter().map(|&at| (at, 0)).chain(reached) {
+        let mut scope = Scope::default();
+        let mut record = |at: usize, distance| {
             let node = &self.nodes[at];
-            repos.insert(&node.repo);
+            scope.repos.insert(&node.repo);
             if promises[at] {
                 count += 1;
                 if let Some(linked) = &mut linked {
-                    linked.push(json!({"repo":node.repo,"file":node.file,"line":node.lines.start(),
-                    "name":node.name,"distance":distance}));
+                    linked.rows.push((at, distance));
                 } else if start(&node.text).any(|line| line == measure::MARK) {
-                    measurements.entry(&node.repo).or_default().insert(&node.name);
+                    scope.measurements.entry(&node.repo).or_default().insert(&node.name);
                 }
             }
+        };
+        if let Some(from) = from {
+            for &at in from {
+                record(at, 0);
+            }
+            self.visit_users(from, record);
+        } else {
+            for at in 0..self.nodes.len() {
+                record(at, 0);
+            }
+            scope.repos.extend(self.folders.keys());
         }
-        (Scope { repos, measurements }, count)
+        (scope, count)
     }
 
-    fn commands(&self, Scope { repos, measurements }: &Scope<'_>, linked: Option<Vec<Value>>) -> Value {
+    fn commands<'a>(&'a self, Scope { repos, measurements }: &Scope<'a>, linked: Option<Locations<'a>>) -> Plan<'a> {
         // Keep the full fallback for dynamic launches and targets outside Cargo conventions.
         let files = self.integration.get_or_init(|| {
             let mut files = BTreeMap::<String, BTreeSet<String>>::new();
@@ -227,38 +304,29 @@ impl Map {
         let integration: BTreeSet<_> = repos.iter().filter_map(|repo| files.get(*repo)).flatten().collect();
         let checks = repos
             .iter()
-            .map(|repo| {
-                json!({"repo":repo,
-            "argv":["cargo","test","--locked","--all-targets"]})
-            })
-            .collect::<Vec<_>>();
-
-        let mut result = json!({"integration_files":integration});
-        result["checks"] = Value::Array(checks);
-        if let Some(linked) = linked {
-            result["linked"] = Value::Array(linked);
-            return result;
-        }
-        let measurements = measurements
-            .iter()
-            .map(|(repo, names)| {
-                let mut argv = vec![
-                    "cargo",
-                    "test",
-                    "--locked",
-                    "--all-targets",
-                    "--",
-                    "--ignored",
-                    "--exact",
-                    "--nocapture",
-                    "--test-threads=1",
-                ];
-                argv.extend(names.iter().map(|name| name.as_str()));
-                json!({"repo":repo, "argv":argv})
-            })
-            .collect::<Vec<_>>();
-        result["measurements"] = Value::Array(measurements);
-        result
+            .map(|repo| CommandLine { repo, argv: vec!["cargo", "test", "--locked", "--all-targets"] })
+            .collect();
+        let measurements = linked.is_none().then(|| {
+            measurements
+                .iter()
+                .map(|(repo, names)| {
+                    let mut argv = vec![
+                        "cargo",
+                        "test",
+                        "--locked",
+                        "--all-targets",
+                        "--",
+                        "--ignored",
+                        "--exact",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ];
+                    argv.extend(names.iter().map(|name| name.as_str()));
+                    CommandLine { repo, argv }
+                })
+                .collect()
+        });
+        Plan { checks, integration_files: integration, linked, measurements, ..Plan::default() }
     }
 
     // Each bit is one independent change. Forward only new bits, coalescing
@@ -327,7 +395,7 @@ impl Map {
     }
 
     // Preserve first-use order for plans as well as the original input positions.
-    fn checks_each(&self, names: &[&str], locations: bool) -> Result<Value> {
+    fn checks_each(&self, names: &[&str], locations: bool) -> Result<Answer<'_>> {
         let mut unique = Vec::new();
         let mut positions = HashMap::new();
         for &name in names {
@@ -353,9 +421,7 @@ impl Map {
             }
         }
         let (plan_ids, linked_counts): (Vec<_>, Vec<_>) = names.iter().map(|name| answers[positions[name]]).unzip();
-        let mut result = json!({"plan_ids":plan_ids,"linked_counts":linked_counts});
-        result["plans"] = Value::Array(plans);
-        if let Some(links) = links {
+        let (groups, tests) = if let Some(links) = links {
             let mut inputs = vec![Vec::new(); unique.len()];
             for (i, name) in names.iter().enumerate() {
                 inputs[positions[name]].push(i);
@@ -377,29 +443,32 @@ impl Map {
                     members.push(indices);
                     members.len() - 1
                 });
-                let node = &self.nodes[at];
-                tests.push(
-                    json!({"repo":node.repo,"file":node.file,"line":node.lines.start(),"name":node.name,"group":group}),
-                );
+                tests.push((at, group));
             }
-            result["groups"] = json!(members);
-            result["tests"] = Value::Array(tests);
-        }
-        Ok(result)
+            (Some(members), Some(Locations { nodes: &self.nodes, rows: tests, grouped: true }))
+        } else {
+            (None, None)
+        };
+        Ok(Answer::Batch { groups, linked_counts, plan_ids, plans, tests })
     }
 
+    #[cfg(test)]
     fn answer(&mut self, line: &str) -> Result<Value> {
+        Ok(serde_json::to_value(self.reply(line)?)?)
+    }
+
+    fn reply(&mut self, line: &str) -> Result<Answer<'_>> {
         let words: Vec<_> = line.split_whitespace().collect();
         if words.as_slice() == ["checks"] {
-            return self.pending();
+            return self.pending().map(Answer::Plan);
         }
         self.ensure_index()?;
         match words.as_slice() {
-            ["find", words @ ..] if !words.is_empty() => self.find(words).map(Value::String),
-            ["show", names @ ..] if !names.is_empty() => self.show(names).map(Value::String),
-            ["impact", name] => self.impact(Some(name)).map(Value::String),
+            ["find", words @ ..] if !words.is_empty() => self.find(words).map(Answer::Text),
+            ["show", names @ ..] if !names.is_empty() => self.show(names).map(Answer::Text),
+            ["impact", name] => self.impact(Some(name)).map(Answer::Text),
             [kind @ ("checks-each" | "checks-map"), names @ ..] if !names.is_empty() => self.checks_each(names, *kind=="checks-map"),
-            [kind @ ("tests" | "checks"), names @ ..] if !names.is_empty() => self.tests(names, *kind == "checks"),
+            [kind @ ("tests" | "checks"), names @ ..] if !names.is_empty() => self.tests(names, *kind == "checks").map(Answer::Plan),
             _ => Err(
                 "expected find WORDS, show NAME.., impact NAME, tests NAME.., checks-each NAME.., checks-map NAME.. or checks [NAME..]"
                     .into(),
@@ -409,14 +478,19 @@ impl Map {
 
     /// One read-only snapshot. A bad question must not hide any later answers.
     pub fn query(&mut self, input: impl BufRead, output: impl Write) -> Result<String> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Row<'a> {
+            Answer(Answer<'a>),
+            Error(String),
+        }
         let mut output = std::io::BufWriter::new(output);
         for line in input.lines() {
-            // Move large test maps into the envelope instead of copying every location.
-            let row = match self.answer(&line?) {
-                Ok(answer) => ("answer", answer),
-                Err(error) => ("error", Value::String(error.to_string())),
+            let row = match self.reply(&line?) {
+                Ok(answer) => Row::Answer(answer),
+                Err(error) => Row::Error(error.to_string()),
             };
-            serde_json::to_writer(&mut output, &BTreeMap::from([row]))?;
+            serde_json::to_writer(&mut output, &row)?;
             output.write_all(b"\n")?;
             output.flush()?;
         }
@@ -736,19 +810,23 @@ impl Map {
 
     /// Everything that uses these, also through others, the nearest first, each with how far it is.
     fn all_users(&self, from: &[usize]) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        self.visit_users(from, |at, far| found.push((at, far)));
+        found
+    }
+
+    fn visit_users(&self, from: &[usize], mut visit: impl FnMut(usize, usize)) {
         let mut seen = vec![false; self.nodes.len()];
         for &at in from {
             seen[at] = true;
         }
         let mut next: VecDeque<(usize, usize)> = from.iter().map(|at| (*at, 0)).collect();
-        let mut found = Vec::new();
         while let Some((at, far)) = next.pop_front() {
             for user in self.users[at].iter().filter(|user| !std::mem::replace(&mut seen[**user], true)) {
-                found.push((*user, far + 1));
+                visit(*user, far + 1);
                 next.push_back((*user, far + 1));
             }
         }
-        found
     }
 
     /// The smallest thing in this repository that has this line.
@@ -1394,6 +1472,22 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         assert_eq!(rows[7]["answer"]["linked"], json!([]));
         assert_eq!(rows[7]["answer"]["integration_files"], json!([]));
         fs::remove_dir_all(around).unwrap();
+    }
+
+    #[test]
+    fn wire_rows_keep_distances_groups_and_omitted_fields_distinct() {
+        let mut map = small();
+        map.nodes[3].text = "#[test]\nfn selling() {}".into();
+        let mut bytes = Vec::new();
+        map.query(&b"tests fee\nchecks-map pay fee pay\nchecks-each sell\n"[..], &mut bytes).unwrap();
+        let check = r#"{"argv":["cargo","test","--locked","--all-targets"],"repo":"here"}"#;
+        let expected = [
+            r#"{"answer":{"checks":[CHECK],"integration_files":[],"linked":[{"distance":2,"file":"src/lib.rs","line":1,"name":"tests::selling","repo":"here"}]}}"#,
+            r#"{"answer":{"groups":[[0,1,2]],"linked_counts":[1,1,1],"plan_ids":[0,0,0],"plans":[{"checks":[CHECK],"integration_files":[],"measurements":[]}],"tests":[{"file":"src/lib.rs","group":0,"line":1,"name":"tests::selling","repo":"here"}]}}"#,
+            r#"{"answer":{"linked_counts":[0],"plan_ids":[0],"plans":[{"checks":[CHECK],"integration_files":[],"measurements":[]}]}}"#,
+            "",
+        ].join("\n").replace("CHECK",check);
+        assert_eq!(String::from_utf8(bytes).unwrap(), expected);
     }
 
     #[test]
