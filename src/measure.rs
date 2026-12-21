@@ -30,6 +30,10 @@ pub fn measure(name: &str, commit: &str) -> Result<String> {
 }
 
 fn number(line: &str) -> Option<(&str, f32, &str)> {
+    metric(line)
+}
+
+pub(crate) fn metric<T: std::str::FromStr>(line: &str) -> Option<(&str, T, &str)> {
     let mut words = line.split_once("measured ")?.1.split(' ');
     Some((words.next()?, words.next()?.parse().ok()?, words.next()?))
 }

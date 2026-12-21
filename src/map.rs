@@ -1,3 +1,5 @@
+mod verify;
+
 use serde::Serialize;
 #[cfg(test)]
 use serde_json::{Value, json};
@@ -69,6 +71,8 @@ type TestLinks = BTreeMap<usize, Vec<(usize, u64)>>;
 
 #[derive(Serialize)]
 struct CommandLine<'a> {
+    #[serde(skip)]
+    exact: usize,
     argv: Vec<&'a str>,
     repo: &'a str,
 }
@@ -280,7 +284,7 @@ impl Map {
         let integration: BTreeSet<_> = repos.iter().filter_map(|repo| files.get(*repo)).flatten().collect();
         let checks = repos
             .iter()
-            .map(|repo| CommandLine { repo, argv: vec!["cargo", "test", "--locked", "--all-targets"] })
+            .map(|repo| CommandLine { exact: 0, repo, argv: vec!["cargo", "test", "--locked", "--all-targets"] })
             .collect();
         let measurements = linked.is_none().then(|| {
             measurements
@@ -298,7 +302,7 @@ impl Map {
                         "--test-threads=1",
                     ];
                     argv.extend(names.iter().map(|name| name.as_str()));
-                    CommandLine { repo, argv }
+                    CommandLine { exact: names.len(), repo, argv }
                 })
                 .collect()
         });

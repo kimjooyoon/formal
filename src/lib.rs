@@ -73,6 +73,7 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
     (
         "try",
         &[
+            ("verify", "run the current workspace checks and exact measurements, returning JSON"),
             ("test", "check the Rust code: format, clippy, tests"),
             (
                 "local",
@@ -141,6 +142,10 @@ pub fn main() -> ExitCode {
                 println!("{done}");
             }
             ExitCode::SUCCESS
+        }
+        Err(error) if args == ["verify"] => {
+            println!("{}", serde_json::json!({"error":error.to_string()}));
+            ExitCode::FAILURE
         }
         Err(error) if args == ["hook"] => {
             eprintln!("{error}");
@@ -215,6 +220,7 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["status"] => status(),
         ["time"] => time::time(None),
         ["time", file] => time::time(Some(&here.join(file))),
+        ["verify"] => map::Map::workspace()?.verify(),
         ["query", "-"] => map::Map::workspace()?.query(std::io::stdin().lock(), std::io::stdout().lock()),
         ["find", words @ ..] if !words.is_empty() => map::Map::load()?.find(words),
         ["impact"] => map::Map::load()?.impact(None),
