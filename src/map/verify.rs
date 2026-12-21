@@ -6,17 +6,64 @@ use std::process::Command;
 use std::time::Instant;
 
 impl Map {
+    pub(crate) fn verify_all(mut self, extra: &[&str]) -> Result<String> {
+        let parent = Path::new("..").canonicalize()?;
+        for &name in extra {
+            let folder = parent.join(name).canonicalize()?;
+            if folder.parent() != Some(&parent)
+                || super::called(&folder) != name
+                || !folder.join(".git").is_dir()
+                || !folder.join("Cargo.toml").is_file()
+            {
+                return Err(format!("expected a sibling Cargo repository: {name}").into());
+            }
+            self.folders.insert(name.to_string(), folder);
+        }
+        let repos: Vec<_> = self.folders.keys().collect();
+        let args = [
+            "cargo",
+            "test",
+            "--locked",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "--format",
+            "pretty",
+            "--color",
+            "never",
+        ];
+        let checked = ship::in_turns(repos.len(), repos.len().min(4), &|i| {
+            let repo = repos[i];
+            let job = CommandLine { repo, argv: args.to_vec(), exact: 0 };
+            let mut names = Vec::new();
+            let report = execute(&self.folders[repo], &job, Some(&mut names))?;
+            Ok((report, names))
+        })?;
+        let mut measurements = Vec::new();
+        let mut checks = Vec::new();
+        for (repo, (report, names)) in repos.into_iter().zip(checked) {
+            checks.push(report);
+            if !names.is_empty() {
+                let mut argv = args.to_vec();
+                argv.extend(["--ignored", "--exact", "--nocapture", "--test-threads=1"]);
+                argv.extend(names.iter().map(String::as_str));
+                measurements.push(execute(&self.folders[repo], &CommandLine { repo, argv, exact: names.len() }, None)?);
+            }
+        }
+        Ok(json!({"scope":"all","checks":checks,"measurements":measurements}).to_string())
+    }
+
     pub(crate) fn verify(mut self) -> Result<String> {
         let folders = self.folders.clone();
         let plan = self.pending()?;
-        let run = |job: &CommandLine<'_>| execute(&folders[job.repo], job);
+        let run = |job: &CommandLine<'_>| execute(&folders[job.repo], job, None);
         let checks = ship::in_turns(plan.checks.len(), plan.checks.len().min(4), &|i| run(&plan.checks[i]))?;
         let measurements = plan.measurements.iter().flatten().map(run).collect::<Result<Vec<_>>>()?;
         Ok(json!({"files":plan.files,"checks":checks,"measurements":measurements}).to_string())
     }
 }
 
-fn execute(folder: &Path, job: &CommandLine<'_>) -> Result<Value> {
+fn execute(folder: &Path, job: &CommandLine<'_>, discover: Option<&mut Vec<String>>) -> Result<Value> {
     let (program, args) = job.argv.split_first().ok_or("empty check")?;
     let exact = &args[args.len() - job.exact..];
     if exact.iter().any(|name| name.starts_with('-')) {
@@ -32,9 +79,32 @@ fn execute(folder: &Path, job: &CommandLine<'_>) -> Result<Value> {
         return Err(format!("{} {:?} {} {failed:?} {tail}", job.repo, job.argv, output.status).into());
     }
     let mut report = summarize(&stdout, exact).map_err(|e| format!("{}: {e}", job.repo))?;
+    if let Some(names) = discover {
+        let (found, count) = measurement_names(&stdout).map_err(|e| format!("{}: {e}", job.repo))?;
+        *names = found;
+        report["ignored"] = json!(count);
+    }
     report["repo"] = json!(job.repo);
     report["ms"] = json!(start.elapsed().as_millis());
     Ok(report)
+}
+
+fn measurement_names(out: &str) -> Result<(Vec<String>, usize)> {
+    let mut count = 0;
+    let mut ignored = std::collections::BTreeMap::new();
+    for line in out.lines() {
+        let Some((name, reason)) = line.strip_prefix("test ").and_then(|s| s.split_once(" ... ignored")) else {
+            continue;
+        };
+        count += 1;
+        let marked = reason == ", a measurement";
+        if let Some(previous) = ignored.insert(name, marked)
+            && (previous || marked)
+        {
+            return Err(format!("ambiguous measurement: {name}").into());
+        }
+    }
+    Ok((ignored.into_iter().filter(|(_, marked)| *marked).map(|(name, _)| name.into()).collect(), count))
 }
 
 fn summarize(out: &str, exact: &[&str]) -> Result<Value> {
@@ -80,6 +150,18 @@ fn summarize(out: &str, exact: &[&str]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_unambiguous_measurements_run() {
+        let line = "test module::rate ... ignored, a measurement";
+        let other = "test module::rate ... ignored, requires a device";
+        for output in [format!("{line}\n{line}"), format!("{line}\n{other}"), format!("{other}\n{line}")] {
+            assert!(measurement_names(&output).is_err());
+        }
+        let report =
+            format!("{line}\ntest skip ... ignored\ntest other ... ignored, a measurement extra\ntest b ... ok");
+        assert_eq!(measurement_names(&report).unwrap(), (vec!["module::rate".to_string()], 3));
+    }
 
     #[test]
     fn exact_tests_must_run_even_when_cargo_succeeds() {
@@ -141,11 +223,19 @@ fn workspace_verification_runs_locked_checks_before_measurements() {
     write(&source, "").unwrap();
     crate::output(Command::new("cargo").current_dir(&folder).args(["generate-lockfile", "--offline"])).unwrap();
     assert!(run("panic!()").unwrap_err().to_string().contains("gate"));
+    assert!(workspace().verify_all(&[]).unwrap_err().to_string().contains("gate"));
     assert!(!folder.join("ran").exists());
     let result: Value = serde_json::from_str(&run("").unwrap()).unwrap();
     assert!(folder.join("ran").is_file());
     assert_eq!(result["checks"][0]["passed"], 1);
     assert_eq!(result["measurements"][0]["exact"], json!(["rate"]));
     assert_eq!(result["measurements"][0]["measured"], json!([["time", 0.2, "ms"]]));
+    std::fs::remove_file(folder.join("ran")).unwrap();
+    let all: Value = serde_json::from_str(&workspace().verify_all(&[]).unwrap()).unwrap();
+    assert_eq!(all["scope"], "all");
+    assert_eq!(all["checks"][0]["ignored"], 1);
+    assert_eq!(all["measurements"][0]["exact"], json!(["rate"]));
+    assert!(folder.join("ran").is_file());
+    assert!(workspace().verify_all(&[".."]).is_err());
     std::fs::remove_dir_all(folder).unwrap();
 }

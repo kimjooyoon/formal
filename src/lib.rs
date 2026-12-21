@@ -74,6 +74,10 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
         "try",
         &[
             ("verify", "run the current workspace checks and exact measurements, returning JSON"),
+            (
+                "verify --all [SIBLING...]",
+                "run locked tests in all managed sibling workspaces plus named siblings, then exact measurements, returning JSON",
+            ),
             ("test", "check the Rust code: format, clippy, tests"),
             (
                 "local",
@@ -143,7 +147,7 @@ pub fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Err(error) if args == ["verify"] => {
+        Err(error) if args.first() == Some(&"verify") => {
             println!("{}", serde_json::json!({"error":error.to_string()}));
             ExitCode::FAILURE
         }
@@ -221,6 +225,7 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["time"] => time::time(None),
         ["time", file] => time::time(Some(&here.join(file))),
         ["verify"] => map::Map::workspace()?.verify(),
+        ["verify", "--all", extra @ ..] => map::Map::workspace()?.verify_all(extra),
         ["query", "-"] => map::Map::workspace()?.query(std::io::stdin().lock(), std::io::stdout().lock()),
         ["find", words @ ..] if !words.is_empty() => map::Map::load()?.find(words),
         ["impact"] => map::Map::load()?.impact(None),
