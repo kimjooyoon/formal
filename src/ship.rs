@@ -117,16 +117,21 @@ pub fn own_code(folder: &Path) -> Result<String> {
 
 /// Leaves out some packages of `Cargo.lock`.
 fn hash(folder: &Path, is_left_out: &dyn Fn(&str) -> bool) -> Result<String> {
-    let mut state = vec![output(Command::new("rustc").current_dir(folder).arg("-vV"))?.into_bytes()];
-    for file in tracked(folder)?.into_iter().filter(|file| is_code(file)) {
-        let mut text = fs::read(folder.join(&file))?;
-        if file == "Cargo.lock" {
-            let lock = String::from_utf8(text)?;
-            text = lock.split("[[package]]").filter(|package| !is_left_out(package)).collect::<String>().into();
+    thread::scope(|scope| {
+        let compiler =
+            scope.spawn(|| output(Command::new("rustc").current_dir(folder).arg("-vV")).map_err(|e| e.to_string()));
+        let mut state = vec![Vec::new()];
+        for file in tracked(folder)?.into_iter().filter(|file| is_code(file)) {
+            let mut text = fs::read(folder.join(&file))?;
+            if file == "Cargo.lock" {
+                let lock = String::from_utf8(text)?;
+                text = lock.split("[[package]]").filter(|package| !is_left_out(package)).collect::<String>().into();
+            }
+            state.extend([file.into_bytes(), text]);
         }
-        state.extend([file.into_bytes(), text]);
-    }
-    Ok(digest(state))
+        state[0] = compiler.join().expect("no panic")?.into_bytes();
+        Ok(digest(state))
+    })
 }
 
 /// Publishes this repository and these other ones, and moves all that use one of them to what is new. It doesn't wait

@@ -5,6 +5,7 @@
 //! that the tests that were changed or taken out: as all tests pass, no other promise of a test can have ended.
 
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, Write};
@@ -449,7 +450,7 @@ impl Map {
     /// Puts together what the indexes and the specifications of these repositories say.
     fn read(here: &Path, folders: &[PathBuf]) -> Result<Self> {
         let mut map = Self { here: called(here), ..Self::default() };
-        let (mut ids, mut uses) = (HashMap::new(), Vec::new());
+        let (mut ids, mut uses) = (HashMap::new(), Uses::new());
         for folder in folders {
             let repo = called(folder);
             map.folders.insert(repo.clone(), folder.clone());
@@ -460,9 +461,9 @@ impl Map {
             map.specs(&repo, folder, &mut ids, &mut uses)?;
         }
         map.users = vec![BTreeSet::new(); map.nodes.len()];
-        for (user, used) in uses {
+        for (used, users) in uses {
             if let Some(used) = ids.get(&used) {
-                map.users[*used].insert(user);
+                map.users[*used].extend(users);
             }
         }
         map.through_traits(&ids);
@@ -503,13 +504,13 @@ impl Map {
                 .iter()
                 .any(|prefix| file.strip_prefix(prefix).is_some_and(|path| !path.contains('/')))
             {
-                let own: HashSet<String> =
+                let own: HashSet<_> =
                     all.iter().filter(|found| found.is_definition).map(|found| found.symbol.clone()).collect();
                 all.iter_mut().filter(|found| own.contains(&found.symbol)).for_each(|found| {
                     if let Some((package, rest)) = found.symbol.split_once(' ')
                         && let Some((_, item)) = rest.split_once(' ')
                     {
-                        found.symbol = format!("{package} {file} {item}");
+                        found.symbol = format!("{package} {file} {item}").into();
                     }
                 });
             }
@@ -539,7 +540,7 @@ impl Map {
                     text,
                     kind: if is_test { Kind::Test } else { Kind::Code },
                 });
-                ids.entry(found.symbol.clone()).or_insert(at);
+                ids.entry(found.symbol.to_string()).or_insert(at);
                 if self.nodes[at].name == "main"
                     && let Some(name) = binary
                 {
@@ -560,9 +561,11 @@ impl Map {
                             .strip_prefix("\"CARGO_BIN_EXE_")
                             .and_then(|s| s.split_once('"').map(|(name, _)| name))
                     {
-                        uses.push((user, executable(name)));
+                        uses.entry(executable(name)).or_default().push(user);
+                    } else if let Some(users) = uses.get_mut(found.symbol.as_ref()) {
+                        users.push(user);
                     } else {
-                        uses.push((user, found.symbol));
+                        uses.insert(found.symbol.into_owned(), vec![user]);
                     }
                 }
             }
@@ -576,7 +579,7 @@ impl Map {
         if !root.is_dir() {
             return Ok(());
         }
-        let (from, mut texts) = (self.nodes.len(), Vec::new());
+        let (from, mut modules) = (self.nodes.len(), Vec::new());
         for path in files(&root, "antt")? {
             let module = path.rsplit('/').next().unwrap_or(&path).trim_end_matches(".antt").to_string();
             let file = format!("{}/{module}.antt", docs::SPECS);
@@ -588,7 +591,7 @@ impl Map {
                 let lines: Vec<&str> = part.lines().collect();
                 let first = lines.iter().position(|line| !line.starts_with("--"));
                 let mut add = |name: String, lines: RangeInclusive<usize>, text: &str, kind| {
-                    texts.push((module.clone(), text.to_string()));
+                    modules.push(module.clone());
                     let about = text.lines().map_while(|line| line.strip_prefix("--")).map(str::trim);
                     let about = about.collect::<Vec<_>>().join(" ");
                     self.add(Node {
@@ -611,7 +614,7 @@ impl Map {
                     // (the constants of the program come from here)
                     let constant = format!("{} 0.1.0 rules/{}.", repo, name.to_uppercase());
                     if let Some(constant) = ids.get(&constant) {
-                        uses.push((*constant, format!("{repo} {module}.{name}")));
+                        uses.entry(format!("{repo} {module}.{name}")).or_default().push(*constant);
                     }
                 } else if let (None, Some(document)) = (first, &document) {
                     if document.ends_with(".md") {
@@ -628,13 +631,17 @@ impl Map {
                 start += part.matches('\n').count() + 2;
             }
         }
-        for (at, (module, text)) in texts.into_iter().enumerate() {
+        for (at, module) in modules.into_iter().enumerate() {
+            let node = &self.nodes[from + at];
+            let text = &node.text;
             for word in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.') {
                 let word = word.trim_matches('.');
-                let name = if word.contains('.') { word.to_string() } else { format!("{module}.{word}") };
+
                 // (in a text, a word alone is only a word)
-                if word.contains('.') || self.nodes[from + at].kind == Kind::Spec {
-                    uses.push((from + at, format!("{repo} {name}")));
+                if word.contains('.') {
+                    uses.entry(format!("{repo} {word}")).or_default().push(from + at);
+                } else if node.kind == Kind::Spec {
+                    uses.entry(format!("{repo} {module}.{word}")).or_default().push(from + at);
                 }
             }
         }
@@ -643,24 +650,24 @@ impl Map {
 
     /// Who calls a method of a trait may call every version of it. If the trait isn't ours, who uses the type may.
     fn through_traits(&mut self, ids: &Ids) {
-        let mut more = Vec::new();
+        let mut methods: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (symbol, &at) in ids {
+            let tail = symbol.rsplit(['/', ' ']).next().unwrap();
+            if tail.contains('#') {
+                methods.entry(tail).or_default().push(at);
+            }
+        }
         for (symbol, at) in ids {
             let Some((before, rest)) = symbol.split_once("impl#[") else { continue };
             let Some((of, rest)) = rest.split_once("][") else { continue };
             let Some((name, method)) = rest.rsplit_once(']') else { continue };
             let plain = |name: &str| name.trim_matches('`').split('<').next().unwrap_or_default().to_string();
             let ends = format!("{}#{method}", plain(name));
-            let ours: Vec<usize> = ids
-                .iter()
-                .filter(|(other, _)| other.rsplit(['/', ' ']).next() == Some(&*ends))
-                .map(|(_, at)| *at)
-                .collect();
-            let kind = ids.get(&format!("{before}{}#", plain(of)));
-            let callers = if ours.is_empty() { kind.into_iter().copied().collect() } else { ours };
-            more.extend(callers.into_iter().map(|caller| (*at, caller)));
-        }
-        for (method, caller) in more {
-            self.users[method].insert(caller);
+            if let Some(callers) = methods.get(ends.as_str()) {
+                self.users[*at].extend(callers);
+            } else if let Some(&kind) = ids.get(&format!("{before}{}#", plain(of))) {
+                self.users[*at].insert(kind);
+            }
         }
     }
 
@@ -851,7 +858,7 @@ fn called(folder: &Path) -> String {
 
 /// The number of each symbol, and who uses which.
 type Ids = HashMap<String, usize>;
-type Uses = Vec<(usize, String)>;
+type Uses = HashMap<String, Vec<usize>>;
 
 /// Some names, and how many more there are.
 fn few(names: &[impl AsRef<str>]) -> String {
@@ -978,8 +985,8 @@ fn mark_owner(owners: &mut [Option<(usize, usize)>], lines: RangeInclusive<usize
 }
 
 /// A place in a file where a symbol stands.
-struct Occurrence {
-    symbol: String,
+struct Occurrence<'a> {
+    symbol: Cow<'a, str>,
     line: usize,
     column: usize,
     is_definition: bool,
@@ -987,11 +994,11 @@ struct Occurrence {
     inside: Option<RangeInclusive<usize>>,
 }
 
-impl Occurrence {
+impl<'a> Occurrence<'a> {
     /// Reads one of the index, but for names that mean something only in their function.
-    fn read(bytes: &[u8]) -> Option<Self> {
+    fn read(bytes: &'a [u8]) -> Option<Self> {
         let of = |wanted: u64| fields(bytes).find(|(field, _)| *field == wanted).map(|(_, bytes)| bytes);
-        let symbol = String::from_utf8_lossy(of(2)?.strip_prefix(b"rust-analyzer cargo ")?).into_owned();
+        let symbol = String::from_utf8_lossy(of(2)?.strip_prefix(b"rust-analyzer cargo ")?);
         // (a place is the first line, the column, the last line if it is another, and the column)
         let place = |bytes: &[u8]| {
             let (mut numbers, mut rest) = (Vec::new(), bytes);
@@ -1069,6 +1076,22 @@ pub mod tests {
         ];
         let users = [&[1][..], &[2, 3], &[], &[], &[]].map(|users| users.iter().copied().collect());
         Map { nodes, users: users.into(), ..Map::default() }
+    }
+
+    #[test]
+    fn trait_methods_link_every_matching_definition_or_the_type() {
+        let mut map = small();
+        map.users.iter_mut().for_each(BTreeSet::clear);
+        let ids = Ids::from([
+            ("a impl#[Box<T>][Read<T>]get().".into(), 0),
+            ("b other/Read#get().".into(), 1),
+            ("c Read#get().".into(), 2),
+            ("a impl#[Box<T>][Write]put().".into(), 3),
+            ("a Box#".into(), 4),
+        ]);
+        map.through_traits(&ids);
+        assert_eq!(map.users[0], BTreeSet::from([1, 2]));
+        assert_eq!(map.users[3], BTreeSet::from([4]));
     }
 
     #[test]
