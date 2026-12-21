@@ -1086,6 +1086,8 @@ fn shown(symbol: &str) -> String {
 /// Where rust-analyzer writes what it knows, and of which code that is. `clean` deletes it with the build.
 const INDEX: &str = "target/map.scip";
 const INDEXED: &str = "target/map.state";
+const PREVIOUS: &str = "target/map.previous.scip";
+const PREVIOUS_STATE: &str = "target/map.previous.state";
 const SETTINGS: &str = "target/map.json";
 
 /// Makes the index anew if the code changed, or that of a repository which it uses.
@@ -1124,15 +1126,28 @@ fn cached_index(folder: &Path, state: &str, build: impl FnOnce(&str) -> Result<(
         _ => Ok(()),
     };
     remove(&next)?;
-    if let Err(error) = build(&name) {
+    let previous = folder.join(PREVIOUS);
+    let previous_state = folder.join(PREVIOUS_STATE);
+    // A revert or branch switch can reuse the previous snapshot without
+    // copying it. Keep the two most recently used states under the same lock.
+    if fs::read_to_string(&previous_state).is_ok_and(|key| key == state) && previous.is_file() {
+        fs::rename(&previous, &next)?;
+    } else if let Err(error) = build(&name) {
         remove(&next)?;
         return Err(error);
     }
     let ready = fs::File::open(&next)?;
     // An interrupted publication must never pair the old key with new bytes.
-    remove(&indexed)?;
-    fs::rename(next, file)?;
-    fs::write(indexed, state)?;
+    if indexed.is_file() && file.is_file() {
+        remove(&previous_state)?;
+        fs::rename(&file, previous)?;
+        fs::rename(&indexed, previous_state)?;
+    } else {
+        remove(&indexed)?;
+    }
+    fs::rename(&next, file)?;
+    fs::write(&next, state)?;
+    fs::rename(next, indexed)?;
     Ok(ready)
 }
 
@@ -1252,6 +1267,48 @@ pub mod tests {
         let mut bytes = String::new();
         latest.read_to_string(&mut bytes).unwrap();
         assert_eq!(bytes, "two");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn reverting_edits_promotes_the_matching_index_and_evicts_the_oldest() {
+        let folder = crate::tests::folder("index-revert");
+        let mut builds = Vec::new();
+        for state in ["a", "b", "a", "c", "a", "b"] {
+            let mut index = cached_index(&folder, state, |path| {
+                builds.push(state);
+                Ok(fs::write(folder.join(path), format!("index {state}"))?)
+            })
+            .unwrap();
+            let mut text = String::new();
+            index.read_to_string(&mut text).unwrap();
+            assert_eq!(text, format!("index {state}"));
+            assert_eq!(fs::read_to_string(folder.join(INDEXED)).unwrap(), state);
+            assert_eq!(fs::read_to_string(folder.join(INDEX)).unwrap(), text);
+        }
+        assert_eq!(builds, ["a", "b", "c", "b"]);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn failed_build_keeps_both_indexes_and_incomplete_pairs_are_never_reused() {
+        let folder = crate::tests::folder("index-pairs");
+        let write = |state: &str| cached_index(&folder, state, |path| Ok(fs::write(folder.join(path), state)?));
+        write("a").unwrap();
+        write("b").unwrap();
+        assert!(cached_index(&folder, "c", |_| Err("failed".into())).is_err());
+        for state in ["a", "b"] {
+            cached_index(&folder, state, |_| panic!("lost {state}")).unwrap();
+        }
+        fs::remove_file(folder.join(PREVIOUS)).unwrap();
+        assert!(cached_index(&folder, "a", |_| Err("missing data".into())).is_err());
+        write("a").unwrap();
+        assert_eq!(fs::read_to_string(folder.join(INDEX)).unwrap(), "a");
+        fs::remove_file(folder.join(PREVIOUS_STATE)).unwrap();
+        assert!(cached_index(&folder, "b", |_| Err("missing key".into())).is_err());
+        write("b").unwrap();
+        assert_eq!(fs::read_to_string(folder.join(INDEX)).unwrap(), "b");
+        assert_eq!(fs::read_to_string(folder.join(PREVIOUS)).unwrap(), "a");
         fs::remove_dir_all(folder).unwrap();
     }
 
