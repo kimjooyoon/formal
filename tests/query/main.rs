@@ -4,6 +4,7 @@ mod fresh;
 mod handoff;
 mod index;
 mod layouts;
+mod phases;
 mod real;
 mod scope;
 mod symbols;
@@ -216,6 +217,10 @@ impl Place {
     fn open_in(&self, repo: &str) -> Session {
         self.index(repo);
         Session::open(&self.0.join(repo), &self.envs())
+    }
+
+    fn open_as_is(&self) -> Session {
+        Session::open(&self.0.join("upper"), &self.envs())
     }
 
     // What rust-analyzer would say of the sources as they are now.
