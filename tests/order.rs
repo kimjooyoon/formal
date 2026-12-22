@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 use std::{env, fs};
 
@@ -114,6 +114,7 @@ const FUNCTIONS: usize = 6;
 // The calibration sees mistakes in the first ones alone.
 const KNOWN: usize = 4;
 const UNSEEN: usize = 5;
+const SLOWER: &str = "        std::thread::sleep(std::time::Duration::from_millis(100));\n";
 
 // Tests `y_N` and `z_N` see the same of `f_N`, `z_N` sooner; the 60 others see nothing and come before them.
 fn package(place: &Place, wait: u32) {
@@ -129,7 +130,8 @@ fn package(place: &Place, wait: u32) {
         code += &format!("{}{}}}\n\n", start(n), body("c"));
         let least = if n == UNSEEN { 3 } else { 2 };
         let line = format!("        assert!(!f_{n}({least}, 2));\n");
-        test(format!("y_{n}"), &format!("{wait}{line}"));
+        // Far more than a line can be read too late on a busy machine.
+        test(format!("y_{n}"), &format!("{SLOWER}{wait}{line}"));
         test(format!("z_{n}"), &line);
     }
     place.write("src/lib.rs", &(code + &tests + "}\n"));
@@ -176,6 +178,8 @@ fn what_the_first_tests_miss_all_tests_judge() {
     example(&place, 10);
     let kept = fs::read_to_string(place.kept()).unwrap();
     let order: serde_json::Value = serde_json::from_str(&kept).unwrap();
+    let ms = |kind: &str, n: usize| order["seen"][format!("tests::{kind}_{n}")][0].as_i64().unwrap();
+    println!("margin {}", (0..KNOWN).map(|n| ms("y", n) - ms("z", n)).min().unwrap());
     let first: Vec<&str> = order["first"].as_array().unwrap().iter().map(|test| test.as_str().unwrap()).collect();
     assert!(!first.is_empty() && first.iter().all(|test| test.contains("::z_")), "{first:?}");
     let vectors = order["seen"].as_object().unwrap();
@@ -277,4 +281,55 @@ fn weaken_order_here() {
     println!("answered weaken.here.calibration = {shown}");
     place.git(&["checkout", "-q", "-B", "main", judged]);
     compare("here", &place, calibrated, 5, calibration);
+}
+
+// The test of this file beside copies of itself, as when several agents test at once.
+#[test]
+#[ignore = "a measurement"]
+fn weaken_order_crowded() {
+    const AT_ONCE: usize = 16;
+    const ROUNDS: usize = 5;
+    // Behind these the copies wait, and nobody else does.
+    const BUSY: usize = 12;
+    let (mut failed, mut causes) = (0, BTreeMap::<String, usize>::new());
+    let mut margins = Vec::new();
+    let is_over = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..BUSY {
+            scope.spawn(|| {
+                while !is_over.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::hint::black_box(0);
+                }
+            });
+        }
+        for _ in 0..ROUNDS {
+            let start = |_| {
+                let mut test = Command::new("nice");
+                test.args(["-n", "19"]).arg(env::current_exe().unwrap());
+                test.args(["--nocapture", "--exact", "what_the_first_tests_miss_all_tests_judge"])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            };
+            let all: Vec<_> = (0..AT_ONCE).map(start).collect();
+            for test in all {
+                let done = test.wait_with_output().unwrap();
+                failed += usize::from(!done.status.success());
+                let said = String::from_utf8_lossy(&done.stdout).into_owned();
+                margins.extend(said.lines().find_map(|line| line.split_once("margin ")?.1.parse::<i64>().ok()));
+                let mut lines = said.lines().skip_while(|line| !line.contains("panicked at"));
+                if let Some(place) = lines.next() {
+                    let why = lines.take(3).collect::<Vec<_>>().join(" ");
+                    *causes.entry(format!("{} {why}", place.rsplit("panicked at ").next().unwrap())).or_default() += 1;
+                }
+            }
+        }
+        is_over.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    causes.iter().for_each(|(cause, count)| println!("{count} {cause}"));
+    println!("under mode=shared processes={AT_ONCE} sessions={AT_ONCE} at_once={AT_ONCE} span=test");
+    println!("measured weaken.crowded.failed {failed} of-{}-runs", AT_ONCE * ROUNDS);
+    margins.sort_unstable();
+    let shown = [0, margins.len() / 20, margins.len() / 2].map(|at| margins[at].to_string()).join(" ");
+    println!("answered weaken.crowded.margin least, p5 and median = {shown} ms of {} runs", margins.len());
 }

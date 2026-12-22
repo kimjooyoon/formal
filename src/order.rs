@@ -60,7 +60,8 @@ pub fn keep(folder: &Path, all: &BTreeMap<usize, Vec<Ended>>, name: impl Fn(usiz
     let as_is = all.get(&0).ok_or("the tests didn't run")?;
     let tried: Vec<_> = all.iter().filter(|(mistake, ended)| **mistake > 0 && !ended.is_empty()).collect();
     let mut seen = BTreeMap::new();
-    for Ended { test, ms, .. } in as_is {
+    for Ended { test, .. } in as_is {
+        let ms = usual(all.values().flatten().filter(|ended| ended.test == *test).map(|ended| ended.ms));
         let of = |ended: &Vec<Ended>| {
             let mut here = ended.iter().filter(|ended| ended.test == *test).peekable();
             if here.peek().is_none() {
@@ -71,7 +72,7 @@ pub fn keep(folder: &Path, all: &BTreeMap<usize, Vec<Ended>>, name: impl Fn(usiz
                 'F'
             }
         };
-        seen.insert(test.clone(), (*ms, tried.iter().map(|(_, ended)| of(ended)).collect::<String>()));
+        seen.insert(test.clone(), (ms, tried.iter().map(|(_, ended)| of(ended)).collect::<String>()));
     }
     let first = represent(&seen);
     let said = format!("ok: {} of {} tests first, by {} mistakes", first.len(), seen.len(), tried.len());
@@ -80,6 +81,13 @@ pub fn keep(folder: &Path, all: &BTreeMap<usize, Vec<Ended>>, name: impl Fn(usiz
     let order = Order { toolchain: toolchain(folder)?, tests, first, mistakes, seen };
     write(Path::new(KEPT), serde_json::to_string(&order)?)?;
     Ok(said)
+}
+
+// A line that a busy machine reads late makes one test look slow and the next one fast, but not in most runs.
+fn usual(times: impl Iterator<Item = u64>) -> u64 {
+    let mut times: Vec<u64> = times.collect();
+    times.sort_unstable();
+    times.get(times.len() / 2).copied().unwrap_or_default()
 }
 
 // Of the tests that notice the same mistakes, the fastest.
@@ -101,6 +109,7 @@ mod tests {
         let seen = [("a", 9, "F."), ("b", 2, "F."), ("c", 1, ".."), ("d", 5, "F?"), ("e", 7, "?F"), ("f", 0, "?.")];
         let seen = seen.map(|(test, ms, vector)| (test.to_string(), (ms, vector.to_string()))).into();
         assert_eq!(represent(&seen), ["e", "b", "d"], "by what they see");
+        assert_eq!((usual([0, 90, 10, 11, 12].into_iter()), usual([].into_iter())), (11, 0), "two were read late");
     }
 
     #[test]
