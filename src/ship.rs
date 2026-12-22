@@ -9,6 +9,7 @@ use std::{
     iter,
 };
 
+use crate::steady::{Versions, conflict, steady};
 use crate::{
     Result, Scratch, attack, builds, check, digest, docs, git, near, output, record, rules, tracked, worktree, write,
 };
@@ -22,12 +23,13 @@ const LINUX: &str = "x86_64-unknown-linux-gnu";
 pub const TOOL: &str = env!("CARGO_PKG_NAME");
 
 const SHOWN: usize = 24;
+const TRIES: usize = 2;
 
 pub fn cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> {
-    record::timed(args[0], folder, || run_cargo(folder, config, args))
+    record::timed(args[0], folder, || run_cargo(folder, config, args, SHOWN))
 }
 
-fn run_cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> {
+fn run_cargo(folder: &Path, config: &[String], args: &[&str], most: usize) -> Result<String> {
     let start = Instant::now();
     let mut command = crate::cargo(folder, config, args);
     let _scratch = Scratch::new(folder, format!("{}-{}", args[0], std::process::id()), &mut command)?;
@@ -59,7 +61,7 @@ fn run_cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> 
         let seconds = start.elapsed().as_millis() as f64 / 1000.0;
         return Ok(format!("{} {seconds} s {}", args[0], compiled.join(" ")).trim_end().into());
     }
-    let news = news[..news.len().min(SHOWN)].join("\n");
+    let news = news[..news.len().min(most)].join("\n");
     Err(format!("cargo {} in {}\n{news}", args[0], folder.display()).into())
 }
 
@@ -68,9 +70,9 @@ pub fn test(folder: &Path, config: &[String]) -> Result<String> {
         return Ok("ok".into());
     }
     let is_alone = !near::is_patched(config);
-    let (state, tested) = (code(folder)?, folder.join("target/tested"));
+    let tested = folder.join("target/tested");
     if is_alone {
-        if fs::read_to_string(&tested).is_ok_and(|tested| tested == state) {
+        if fs::read_to_string(&tested).is_ok_and(|tested| code(folder).is_ok_and(|now| digest(now) == tested)) {
             return Ok("ok".into());
         }
         cargo(folder, &[], &["fmt", "--check"])?;
@@ -81,11 +83,14 @@ pub fn test(folder: &Path, config: &[String]) -> Result<String> {
         let linux = linux(folder, config)?;
         Ok([clippy, linux].into_iter().filter(|said| !said.is_empty()).collect::<Vec<_>>().join(", "))
     };
-    let works: [Box<dyn FnOnce() -> Result<String> + Send>; 2] =
-        [Box::new(lint), Box::new(|| cargo(folder, config, &TEST))];
-    let done = side_by_side(works.into()).map_err(|errors| once(&errors.to_string()))?;
+    let work = || {
+        let works: [Box<dyn FnOnce() -> Result<String> + Send>; 2] =
+            [Box::new(lint), Box::new(|| cargo(folder, config, &TEST))];
+        side_by_side(works.into()).map_err(|errors| once(&errors.to_string()).into())
+    };
+    let (state, done) = steady(TRIES, || code(folder), work)?;
     if is_alone {
-        fs::write(tested, state)?;
+        fs::write(tested, digest(state))?;
     }
     Ok(format!("ok: {}", done.join(", ")))
 }
@@ -97,7 +102,8 @@ fn linux(folder: &Path, config: &[String]) -> Result<String> {
         return Ok(String::new());
     }
     let args = ["check", "--target", LINUX, "--target-dir", "target/clippy", "--release", "--tests"];
-    match cargo(folder, config, &args) {
+    // The reason stands after all that the build scripts of others say.
+    match record::timed("linux", folder, || run_cargo(folder, config, &args, usize::MAX)) {
         Ok(said) => Ok(format!("linux {said}")),
         Err(error) => judged(&error.to_string()),
     }
@@ -126,10 +132,10 @@ fn once(errors: &str) -> String {
     new.collect::<Vec<_>>().join("\n")
 }
 
-fn code(folder: &Path) -> Result<String> {
+fn code(folder: &Path) -> Result<Versions> {
     let is_tool =
         |package: &str| ["formal", "tools"].iter().any(|tool| package.starts_with(&format!("\nname = \"{tool}\"\n")));
-    hash(folder, &is_tool)
+    versions(folder, &is_tool)
 }
 
 pub fn own_code(folder: &Path) -> Result<String> {
@@ -137,20 +143,24 @@ pub fn own_code(folder: &Path) -> Result<String> {
 }
 
 fn hash(folder: &Path, is_left_out: &dyn Fn(&str) -> bool) -> Result<String> {
+    Ok(digest(versions(folder, is_left_out)?))
+}
+
+fn versions(folder: &Path, is_left_out: &dyn Fn(&str) -> bool) -> Result<Versions> {
     thread::scope(|scope| {
         let compiler =
             scope.spawn(|| output(Command::new("rustc").current_dir(folder).arg("-vV")).map_err(|e| e.to_string()));
-        let mut state = vec![Vec::new()];
+        let mut versions = Versions::new();
         for file in tracked(folder)?.into_iter().filter(|file| is_code(file)) {
             let mut text = fs::read(folder.join(&file))?;
             if file == "Cargo.lock" {
                 let lock = String::from_utf8(text)?;
                 text = lock.split("[[package]]").filter(|package| !is_left_out(package)).collect::<String>().into();
             }
-            state.extend([file.into_bytes(), text]);
+            versions.insert(file, digest(text));
         }
-        state[0] = compiler.join().expect("no panic")?.into_bytes();
-        Ok(digest(state))
+        versions.insert("rustc -vV".into(), digest(compiler.join().expect("no panic")?));
+        Ok(versions)
     })
 }
 
@@ -247,7 +257,7 @@ pub fn wait_for(path: &Path, what: &str) -> Result<File> {
             eprintln!("waits for {what}");
             is_told = true;
         }
-        sleep(LOOK);
+        sleep(LOOK.min(start.elapsed() / 4 + Duration::from_millis(1)));
     }
     Ok(file)
 }
@@ -368,7 +378,7 @@ fn push_there(folder: &Path, shipped: &Shipped, is_tested: bool, message: &str) 
     }
     update(folder, &moved, shipped)?;
     if is_tested {
-        write(&folder.join("target/tested"), code(folder)?)?;
+        write(&folder.join("target/tested"), digest(code(folder)?))?;
     }
     let here = sources(&fs::read_to_string("Cargo.lock")?).remove(TOOL).map(|(_, commit)| commit);
     let is_this = shipped.contains_key(TOOL) || here.is_some() && here.as_ref() == moved.get(TOOL);
@@ -398,18 +408,37 @@ pub fn push(message: &str) -> Result<String> {
     }
     docs::generate()?;
     cargo(here, &[], &["fmt"])?;
+    let checked = tree()?;
     let works: [fn() -> Result<String>; 3] = [
         || record::timed("check", Path::new("."), || check::check(false)),
         || record::timed("attack", Path::new("."), attack::attack),
         || test(Path::new("."), &[]),
     ];
     side_by_side(works.into())?;
+    let is_checked = |now: &str| -> Result<()> {
+        let paths = git(here, &["diff-tree", "-r", "--name-only", &checked, now])?;
+        let paths: Vec<String> = paths.lines().map(str::to_string).collect();
+        if paths.is_empty() { Ok(()) } else { Err(conflict(&paths).into()) }
+    };
+    is_checked(&tree()?)?;
     git(here, &["add", "-A"])?;
+    is_checked(&git(here, &["write-tree"])?)?;
     if git(here, &["diff", "--cached", "--quiet"]).is_err() {
         git(here, &["commit", "-q", "-m", message])?;
     }
     with_origin(here, &["push", "-q", "origin", &format!("HEAD:{}", rules::BASE_BRANCH)])?;
     Ok("ok".into())
+}
+
+// All that would be committed now, without a change to what others have staged.
+fn tree() -> Result<String> {
+    let index = Path::new("target").canonicalize()?.join(format!("index-{}", std::process::id()));
+    let staged = git(Path::new("."), &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    fs::copy(staged, &index)?;
+    let git = |args: &[&str]| output(Command::new("git").env("GIT_INDEX_FILE", &index).args(args));
+    let tree = git(&["add", "-A"]).and_then(|_| git(&["write-tree"]));
+    fs::remove_file(index)?;
+    tree
 }
 
 pub fn side_by_side<T: Send, W: FnOnce() -> Result<T> + Send>(works: Vec<W>) -> Result<Vec<T>> {
@@ -820,7 +849,7 @@ mod tests {
     fn only_the_first_error_for_linux_is_said() {
         let said = "cargo check in .\nwarning: w\nerror[E1]: a\n --> x\nerror: b\n --> y";
         assert_eq!(super::judged(said).unwrap_err().to_string(), "linux: error[E1]: a\n --> x");
-        let said = "cargo check in .\nerror: failed to run custom build command for `ring v1.0.0`\nCaused by:\n";
+        let said = "cargo check in .\nwarning: ring@1: error\nerror: failed to run custom build command for `ring v1.0.0`\nCaused by:\n";
         assert_eq!(super::judged(said).unwrap(), "linux not checked: ring v1.0.0 builds C code");
     }
 

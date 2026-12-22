@@ -146,3 +146,30 @@ fn agents_test_and_ship_side_by_side() {
     }
     assert!(fs::read_to_string(place.0.join("up/Cargo.lock")).unwrap().contains(&low), "it uses what was shipped");
 }
+
+#[test]
+fn what_changes_during_a_ship_is_not_committed_unchecked() {
+    let place = Place::new("edit");
+    let up = place.0.join("up");
+    let good = fs::read_to_string(up.join("src/lib.rs")).unwrap();
+    let edit = |file: &str| {
+        let test = format!(
+            "\n#[test]\nfn slow() {{\n    let now = format!(\"{{:?}}\", std::time::Instant::now());\n    std::fs::create_dir_all(\"tools\").unwrap();\n    std::fs::write(\"{file}\", now).unwrap();\n}}\n"
+        );
+        fs::write(up.join("src/lib.rs"), good.clone() + &test).unwrap();
+    };
+    let before = place.good("up", "git", &["rev-parse", "HEAD"]);
+    // One is code, whose tests have to run again; the other is only seen in what would be committed.
+    for file in ["other.txt", "tools/other.bin"] {
+        edit(file);
+        let said = place.call("up", "formal", &["ship", "one"]);
+        let conflict = format!("conflict {{\"changed\":[\"{file}\"]}}");
+        assert!(!said.status.success() && text(&said).contains(&conflict), "{}", text(&said));
+        assert_eq!(place.good("up", "git", &["rev-parse", "HEAD"]), before);
+        assert_eq!(place.good("up", "git", &["diff", "--cached", "--name-only"]), "", "nothing is staged for others");
+        assert!(up.join(file).exists());
+    }
+    fs::write(up.join("src/lib.rs"), &good).unwrap();
+    place.good("up", "formal", &["ship", "two"]);
+    place.good("up", "git", &["show", "origin/main:other.txt"]);
+}

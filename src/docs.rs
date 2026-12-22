@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{Result, files, hook, output, setup, ship, write};
+use crate::steady::{Versions, conflict};
+use crate::{Result, digest, files, hook, output, setup, ship, write};
 
 pub const SPECS: &str = "spec/antt/src";
 const RUST: &str = "--@rust ";
@@ -18,13 +19,82 @@ pub fn generate() -> Result<String> {
         write(Path::new(settings), hooks)?;
         written.push(settings.to_string());
     }
-    for (path, text) in outputs()? {
-        if fs::read_to_string(&path).ok().as_ref() != Some(&text) {
-            write(Path::new(&path), text)?;
-            written.push(path);
+    written.extend(settle(true, &|_| ())?);
+    Ok(written.iter().map(|path| format!("wrote {path}")).collect::<Vec<_>>().join("\n"))
+}
+
+const LOCKS: &str = "target/generated";
+const TRIES: usize = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Computed,
+    Locked,
+    Wrote,
+}
+
+// Writes what isn't as the sources say until it fits to them as they are then; what others change meanwhile elsewhere is
+// their own to generate. Each output has a lock, which holds the digest of what was generated last: what is neither that
+// nor what stood there before was edited by hand meanwhile, and stays.
+fn settle(is_locked: bool, step: &dyn Fn(Step)) -> Result<Vec<String>> {
+    let read = |path: &str| fs::read_to_string(path).ok();
+    let mut wanted = outputs()?;
+    let mut before = Versions::new();
+    for (path, text) in &wanted {
+        let here = read(path);
+        if here.as_ref() != Some(text) {
+            before.insert(path.clone(), digest(here));
         }
     }
-    Ok(written.iter().map(|path| format!("wrote {path}")).collect::<Vec<_>>().join("\n"))
+    let mut paths = Vec::new();
+    // Does `now` say the same as `wanted` of what is written here?
+    let other = |wanted: &mut BTreeMap<String, String>| -> Result<Vec<String>> {
+        let now = outputs()?;
+        let is_other = |path: &&String| now.get(*path) != wanted.get(*path);
+        let other = before.keys().filter(is_other).cloned().collect();
+        *wanted = now;
+        Ok(other)
+    };
+    let all: Vec<String> = wanted.keys().filter(|path| before.contains_key(*path)).cloned().collect();
+    for _ in 0..if all.is_empty() { 0 } else { TRIES } {
+        step(Step::Computed);
+        let mut held = Vec::new();
+        for path in all.iter().filter(|_| is_locked) {
+            let lock = Path::new(LOCKS).join(path.replace('/', "%"));
+            held.push((ship::wait_for(&lock, &format!("cargo formal gen of {path}"))?, lock));
+        }
+        step(Step::Locked);
+        paths = other(&mut wanted)?;
+        if !paths.is_empty() {
+            continue;
+        }
+        let is_edited = |(path, (_, lock)): (&String, &(File, PathBuf))| -> Result<bool> {
+            let here = digest(read(path));
+            Ok(here != before[path] && fs::read_to_string(lock)? != here)
+        };
+        for one in all.iter().zip(&held) {
+            if is_edited(one)? {
+                return Err(conflict(std::slice::from_ref(one.0)).into());
+            }
+        }
+        for (at, path) in all.iter().enumerate() {
+            let Some(text) = wanted.get(path).filter(|text| read(path).as_ref() != Some(text)) else { continue };
+            // Nobody sees half of it.
+            let new = Path::new(LOCKS).join(format!("new-{}-{:?}", std::process::id(), std::thread::current().id()));
+            write(&new, text)?;
+            fs::create_dir_all(Path::new(path).parent().ok_or("no folder")?)?;
+            fs::rename(new, path)?;
+            if let Some((_, lock)) = held.get(at) {
+                fs::write(lock, digest(Some(text)))?;
+            }
+            step(Step::Wrote);
+        }
+        paths = other(&mut wanted)?;
+        if paths.is_empty() {
+            return Ok(all);
+        }
+    }
+    if paths.is_empty() { Ok(all) } else { Err(conflict(&paths).into()) }
 }
 
 pub fn outputs() -> Result<BTreeMap<String, String>> {
@@ -218,4 +288,247 @@ fn constants(module: &Module, values: &Values) -> Result<String> {
         }
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::check;
+
+    const CASE: &str = "FORMAL_GENERATE";
+    const SHARED: &str = "spec/antt/src/Shared.antt";
+    const README: &str = "README.md";
+    const WORKERS: usize = 8;
+    const TASKS: usize = 64;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Way {
+        // As it was before: compute, write, and look at nothing again.
+        Once,
+        Recheck,
+        Locks,
+    }
+
+    const WAYS: [(&str, Way); 3] = [("once", Way::Once), ("recheck", Way::Recheck), ("locks", Way::Locks)];
+
+    fn generate(way: Way, step: &dyn Fn(Step)) -> Result<()> {
+        if way != Way::Once {
+            return settle(way == Way::Locks, step).map(drop);
+        }
+        let wanted = outputs()?;
+        step(Step::Computed);
+        step(Step::Locked);
+        for (path, text) in wanted {
+            if fs::read_to_string(&path).ok().as_ref() != Some(&text) {
+                write(Path::new(&path), text)?;
+                step(Step::Wrote);
+            }
+        }
+        Ok(())
+    }
+
+    fn checked(way: Way, after: &dyn Fn()) -> Result<()> {
+        let look = || check::compare().inspect(|_| after());
+        if way == Way::Once {
+            return look();
+        }
+        // As the versions of `check`: of what is generated and of the files themselves.
+        let versions = || {
+            let seen = |(path, text): (String, String)| {
+                let here = digest((text, fs::read_to_string(&path).ok()));
+                (path, here)
+            };
+            Ok(outputs()?.into_iter().map(seen).collect())
+        };
+        crate::steady::steady(3, versions, look).map(drop)
+    }
+
+    // A source in which each worker has a line of its own, for Rust and for a document.
+    fn source(name: &str, values: usize) -> String {
+        let low = name.to_lowercase();
+        let mut text = format!(
+            "--@rust src/{low}.rs\n\n--@doc {} 10\n",
+            if name == "Shared" { README.into() } else { format!("{low}.md") }
+        );
+        (0..values).for_each(|n| text += &format!("-- {n} is {{{{value {name}.n{n}}}}}.\n"));
+        (0..values).for_each(|n| text += &format!("\nabbrev pub n{n} : ℕ\nn{n} = 0\n"));
+        text
+    }
+
+    fn set(path: &str, n: usize, value: usize) {
+        static EDITOR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _held = EDITOR.lock().unwrap();
+        let start = format!("n{n} = ");
+        let new = |line: &str| if line.starts_with(&start) { format!("{start}{value}\n") } else { format!("{line}\n") };
+        let text: String = fs::read_to_string(path).unwrap().lines().map(new).collect();
+        let part = format!("target/edit-{n}");
+        write(Path::new(&part), text).unwrap();
+        fs::rename(part, path).unwrap();
+    }
+
+    fn repository() {
+        write(Path::new(SHARED), source("Shared", WORKERS)).unwrap();
+        for n in 0..WORKERS {
+            write(Path::new(&format!("{SPECS}/Own{n}.antt")), source(&format!("Own{n}"), 1)).unwrap();
+        }
+        generate(Way::Once, &|_| ()).unwrap();
+    }
+
+    fn is_stale() -> bool {
+        check::compare().is_err()
+    }
+
+    // The folder of a process is one for all its threads, so each case gets a process.
+    fn in_a_folder_of_its_own(test: &str, case: &str) -> String {
+        let folder = crate::tests::folder(&format!("generate-{}", case.replace(' ', "-")));
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args([test, "--exact", "--include-ignored", "--nocapture"]).env(CASE, case).current_dir(&folder);
+        let said = output(&mut child).unwrap();
+        fs::remove_dir_all(folder).unwrap();
+        said
+    }
+
+    // One edit in between: (a source of what is written | another source | an output), and when.
+    fn replay(way: Way) -> [usize; 3] {
+        let (mut overwritten, mut accepted, mut conflicts) = (0, 0, 0);
+        for at in [None, Some(Step::Computed), Some(Step::Locked), Some(Step::Wrote)] {
+            for file in ["same", "other", "output"] {
+                repository();
+                set(SHARED, 0, 1);
+                let is_done = Cell::new(false);
+                let edit = || {
+                    if !is_done.replace(true) {
+                        match file {
+                            "same" => set(SHARED, 1, 7),
+                            "other" => set(&format!("{SPECS}/Own1.antt"), 0, 7),
+                            _ => fs::write(README, "by hand").unwrap(),
+                        }
+                    }
+                };
+                let made = generate(way, &|step| {
+                    if at == Some(step) {
+                        edit();
+                    }
+                });
+                let result = made.and_then(|()| {
+                    checked(way, &|| {
+                        if at.is_none() {
+                            edit()
+                        }
+                    })
+                });
+                assert!(is_done.get());
+                let is_kept = file != "output" || fs::read_to_string(README).unwrap() == "by hand";
+                overwritten += usize::from(!is_kept);
+                accepted += usize::from(result.is_ok() && is_stale());
+                let error = result.err().map(|e| e.to_string()).unwrap_or_default();
+                if let Some(paths) = error.strip_prefix("conflict ") {
+                    let paths: serde_json::Value = serde_json::from_str(paths).unwrap();
+                    assert!(paths["changed"].as_array().unwrap().contains(&README.into()), "{paths}");
+                    conflicts += 1;
+                }
+                let own = fs::read_to_string(if file == "other" { "spec/antt/src/Own1.antt" } else { SHARED }).unwrap();
+                assert!(file == "output" || own.contains(" = 7\n"), "nobody undoes a source");
+            }
+        }
+        [overwritten, accepted, conflicts]
+    }
+
+    #[test]
+    fn an_edit_in_between_is_neither_lost_nor_passed_over() {
+        if std::env::var_os(CASE).is_some() {
+            let [overwritten, accepted, conflicts] = replay(Way::Locks);
+            assert_eq!((overwritten, accepted), (0, 0));
+            assert!(conflicts > 0);
+            return;
+        }
+        in_a_folder_of_its_own("docs::tests::an_edit_in_between_is_neither_lost_nor_passed_over", "edit");
+    }
+
+    fn work(way: Way, is_shared: bool, workers: usize) -> String {
+        repository();
+        let (reruns, wrong) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let worker = |n: usize| {
+            let (source, made) = if is_shared {
+                (SHARED.into(), README.into())
+            } else {
+                (format!("{SPECS}/Own{n}.antt"), format!("own{n}.md"))
+            };
+            let at = if is_shared { n } else { 0 };
+            let is_made = |value: usize| fs::read_to_string(&made).unwrap().contains(&format!("{at} is {value}."));
+            let (mut times, mut waits) = (Vec::new(), Vec::new());
+            for value in 1..=TASKS / workers {
+                set(&source, at, value);
+                let start = Instant::now();
+                let (from, waited, tries) = (Cell::new(start), Cell::new(Duration::ZERO), Cell::new(0));
+                let counted = |step| match step {
+                    Step::Computed => {
+                        from.set(Instant::now());
+                        tries.set(tries.get() + 1);
+                    }
+                    Step::Locked => waited.set(waited.get() + from.get().elapsed()),
+                    Step::Wrote => {}
+                };
+                while generate(way, &counted).and_then(|()| checked(way, &|| ())).is_err() {}
+                reruns.fetch_add(usize::saturating_sub(tries.get(), 1), Relaxed);
+                times.push(start.elapsed().as_micros());
+                waits.push(waited.get().as_micros());
+                wrong.fetch_add(usize::from(!is_made(value)), Relaxed);
+                std::thread::yield_now();
+                wrong.fetch_add(usize::from(!is_made(value)), Relaxed);
+            }
+            (times, waits)
+        };
+        let done: Vec<_> = std::thread::scope(|scope| {
+            let running: Vec<_> = (0..workers).map(|n| scope.spawn(move || worker(n))).collect();
+            running.into_iter().map(|worker| worker.join().unwrap()).collect()
+        });
+        let (mut times, mut waits): (Vec<u128>, Vec<u128>) = (Vec::new(), Vec::new());
+        done.into_iter().for_each(|(time, wait)| {
+            times.extend(time);
+            waits.extend(wait);
+        });
+        times.sort_unstable();
+        waits.sort_unstable();
+        let wrong = wrong.into_inner() + usize::from(is_stale());
+        format!(
+            "task {} us/task\nwait.p95 {} us/task\nrerun {} runs\nwrong {wrong} outputs",
+            times[times.len() / 2],
+            waits[waits.len() * 95 / 100],
+            reruns.into_inner()
+        )
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn agents_generate_side_by_side() {
+        const TEST: &str = "docs::tests::agents_generate_side_by_side";
+        let way = |name: &str| WAYS.into_iter().find(|way| way.0 == name).unwrap().1;
+        if let Ok(case) = std::env::var(CASE) {
+            let said = match case.split(' ').collect::<Vec<_>>()[..] {
+                ["edits", name] => {
+                    let [overwritten, accepted, conflicts] = replay(way(name));
+                    format!("overwritten {overwritten} edits\naccepted {accepted} runs\nconflicts {conflicts} runs")
+                }
+                [files, name, workers] => work(way(name), files == "shared", workers.parse().unwrap()),
+                _ => panic!("{case}"),
+            };
+            said.lines().for_each(|line| println!("\nmeasured gen.{}.{line}", case.replace(' ', ".")));
+            return;
+        }
+        let mut cases: Vec<String> = WAYS.iter().map(|(name, _)| format!("edits {name}")).collect();
+        for files in ["shared", "own"] {
+            for workers in [1, 2, WORKERS] {
+                cases.extend(WAYS.iter().map(|(name, _)| format!("{files} {name} {workers}")));
+            }
+        }
+        for case in cases {
+            let said = in_a_folder_of_its_own(TEST, &case);
+            said.lines().filter(|line| line.starts_with("measured ")).for_each(|line| println!("{line}"));
+        }
+    }
 }

@@ -15,6 +15,7 @@ mod record;
 mod rules;
 mod setup;
 mod ship;
+mod steady;
 mod switch;
 mod time;
 mod trial;
