@@ -12,6 +12,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
 use crate::{Result, builds, docs, files, git, measure, mutants, near, output, rules, ship, worktree, write};
 
@@ -60,6 +61,9 @@ pub struct Map {
 }
 
 const SHOWN: usize = 8;
+const TRIES: usize = 3;
+// Some file systems keep the time of a change only this exactly.
+const TICK: Duration = Duration::from_millis(10);
 
 pub fn unused() -> Result<String> {
     Ok(Map::load()?.without_users().join("\n"))
@@ -447,11 +451,6 @@ impl Map {
             return self.pending().map(Answer::Plan);
         }
         self.ensure_index(false)?;
-        if matches!(words.first(), Some(&("find-ids" | "show-each" | "bundle")))
-            || words.iter().any(|w| bundle::is_id(w))
-        {
-            self.fresh()?;
-        }
         match words.as_slice() {
             ["find-ids", words @ ..] if !words.is_empty() => self.found(words, |at| self.identified_line(at)).map(Answer::Text),
             ["show-each", names @ ..] if !names.is_empty() => self.show_each(names).map(Answer::Definitions),
@@ -495,6 +494,9 @@ impl Map {
         for line in input.lines() {
             let line = line?;
             let key = line.trim();
+            if self.refresh() {
+                recent.clear();
+            }
             if let Some(bytes) = recent.get(key) {
                 output.write_all(bytes)?;
                 output.flush()?;
@@ -598,16 +600,42 @@ impl Map {
         Ok(map)
     }
 
+    // What was read before an edit is read again when it is needed.
+    fn refresh(&mut self) -> bool {
+        let stale = !self.read.are_fresh();
+        if stale {
+            let (folders, own) = (std::mem::take(&mut self.folders), self.own.take());
+            *self = Self { folders, own, deferred: true, ..Self::default() };
+        }
+        stale
+    }
+
     fn ensure_index(&mut self, summary: bool) -> Result<()> {
-        if self.deferred && (!summary || self.nodes.is_empty()) {
+        for _ in 0..TRIES {
+            let start = SystemTime::now() - TICK;
+            if !self.read_index(summary)? || self.read.are_before(start) {
+                return Ok(());
+            }
+            self.refresh();
+        }
+        Err("sources keep changing; ask again".into())
+    }
+
+    fn read_index(&mut self, summary: bool) -> Result<bool> {
+        let missing = self.deferred && (!summary || self.nodes.is_empty());
+        if missing {
             let here = Path::new(".").canonicalize()?;
             let folders: Vec<_> = self.folders.values().cloned().collect();
             let sources = near::sources(&folders)?;
             let indexes =
-                ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources, summary)).collect())?;
+                ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources, summary)).collect())
+                    .map_err(|errors| {
+                        let errors = errors.to_string();
+                        errors.lines().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join("; ")
+                    })?;
             *self = Self { own: self.own.take(), ..Self::read(&here, &folders, indexes, summary)? };
         }
-        Ok(())
+        Ok(missing)
     }
 
     fn read(here: &Path, folders: &[PathBuf], indexes: Vec<fs::File>, summary: bool) -> Result<Self> {
@@ -617,6 +645,7 @@ impl Map {
         for (folder, file) in folders.iter().zip(indexes) {
             let repo = called(folder);
             map.folders.insert(repo.clone(), folder.clone());
+            ["Cargo.toml", "Cargo.lock"].iter().for_each(|file| map.read.note_file(&folder.join(file)));
             map.code(&repo, folder, std::io::BufReader::new(file), &mut ids, &mut uses)?;
         }
         for folder in folders {
@@ -1204,11 +1233,14 @@ fn index(folder: &Path, near: &near::Sources, summary: bool) -> Result<fs::File>
         write(&folder.join(SETTINGS), config.to_string())?;
         let args = ["scip", ".", "--output", path, "--config-path", SETTINGS];
         let run = output(Command::new("rust-analyzer").current_dir(folder).args(args));
-        run.map_err(|error| format!("{error}\nnext: rustup component add rust-analyzer"))?;
+        run.map_err(|error| {
+            let why = error.to_string().lines().last().unwrap_or_default().trim().to_string();
+            format!("{why}; next: rustup component add rust-analyzer")
+        })?;
         let folders: Vec<_> = near.keys().cloned().collect();
         let now = near::sources(&folders)?;
         if near::seen(folder, &now)? != (settings, state.clone()) {
-            return Err("sources changed during indexing; restart the query".into());
+            return Err("sources changed during indexing; ask again".into());
         }
         Ok(())
     })

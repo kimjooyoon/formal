@@ -100,8 +100,7 @@ fn what_an_older_revision_answered_is_not_used_again() {
     let known = session.ask(&again);
     assert!(known.answer()["definitions"].as_array().unwrap().iter().all(|one| one.get("text").is_none()));
     place.edit("upper/src/page0.rs", "words", "others");
-    assert!(session.ask(&again).error().starts_with("stale: "));
-    let mut session = place.open();
+    place.index("upper");
     let now = session.ask(&again).answer().clone();
     assert!(now["definitions"][0]["text"].as_str().unwrap().contains("others"), "changed, so sent again");
     assert!(now["definitions"][1].get("text").is_none());

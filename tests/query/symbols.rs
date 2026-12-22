@@ -28,8 +28,7 @@ fn an_id_from_find_opens_only_what_it_named() {
     let show = |session: &mut Session, id: &str| session.ask(&format!("show {id}"));
 
     place.edit("lower/src/fees.rs", "/// What", "// A line above.\n\n/// What");
-    assert!(show(&mut session, id).error().starts_with("stale: "), "an open session is of before the edit");
-    let mut session = place.open();
+    place.index("upper");
     assert!(show(&mut session, id).answer().as_str().unwrap().starts_with("lower/src/fees.rs:3\n/// What is kept."));
 
     place.edit("lower/src/fees.rs", "n * 5", "n * 6");
@@ -157,11 +156,4 @@ fn a_bundle_keeps_its_limits_and_names_every_wrong_name_at_once() {
     for bad in ["bundle", "bundle rows=9", "bundle rows=x fee", "bundle bytes=-1 fee"] {
         assert!(session.ask(bad).failed(), "{bad}");
     }
-    place.edit("upper/src/page2.rs", "words", "other words");
-    assert!(session.ask("bundle fee").error().contains("page2.rs changed; restart the query"));
-    assert!(!session.ask("impact fee").failed(), "the older questions are of the snapshot");
-    let mut session = place.open();
-    assert!(!session.ask("bundle fee").failed());
-    place.write("upper/tests/more.rs", "#[test]\nfn more() {\n    fee(1);\n}\n");
-    assert!(session.ask("bundle fee").error().starts_with("stale: "), "a new file is a change");
 }

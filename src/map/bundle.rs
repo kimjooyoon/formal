@@ -19,9 +19,20 @@ pub(super) struct Files(BTreeMap<PathBuf, Option<(SystemTime, u64)>>);
 
 impl Files {
     pub(super) fn note(&mut self, path: &Path) {
-        for path in [Some(path), path.parent()].into_iter().flatten() {
-            self.0.entry(path.into()).or_insert_with(|| stamp(path));
-        }
+        self.note_file(path);
+        path.parent().into_iter().for_each(|folder| self.note_file(folder));
+    }
+
+    pub(super) fn note_file(&mut self, path: &Path) {
+        self.0.entry(path.into()).or_insert_with(|| stamp(path));
+    }
+
+    pub(super) fn are_fresh(&self) -> bool {
+        self.0.iter().all(|(path, seen)| stamp(path) == *seen)
+    }
+
+    pub(super) fn are_before(&self, time: SystemTime) -> bool {
+        self.0.values().flatten().all(|(changed, _)| *changed < time)
     }
 }
 
@@ -116,11 +127,6 @@ impl Map {
             (changed, _) => format!("changed {id}: {}", self.ids(changed)),
         }
         .into())
-    }
-
-    pub(super) fn fresh(&self) -> Result<()> {
-        let changed = self.read.0.iter().find(|(path, seen)| stamp(path) != **seen);
-        changed.map_or(Ok(()), |(path, _)| Err(format!("stale: {} changed; restart the query", path.display()).into()))
     }
 
     fn definitions(&self, found: Vec<Vec<usize>>, have: &BTreeSet<usize>) -> Definitions<'_> {

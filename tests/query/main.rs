@@ -1,5 +1,6 @@
 mod boundary;
 mod budget;
+mod fresh;
 mod layouts;
 mod real;
 mod symbols;
@@ -210,12 +211,17 @@ impl Place {
     }
 
     fn open_in(&self, repo: &str) -> Session {
+        self.index(repo);
+        Session::open(&self.0.join(repo), &self.envs())
+    }
+
+    // What rust-analyzer would say of the sources as they are now.
+    fn index(&self, repo: &str) {
         let folders = [("lower", self.0.join("lower")), ("upper", self.0.join("upper"))];
         index(
             &folders
                 .map(|(name, folder)| if repo.starts_with(name) { (name, self.0.join(repo)) } else { (name, folder) }),
         );
-        Session::open(&self.0.join(repo), &self.envs())
     }
 }
 

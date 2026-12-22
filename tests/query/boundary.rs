@@ -37,7 +37,7 @@ impl Log {
     }
 }
 
-// Chooses nothing by itself: several definitions or an error end the work, a changed snapshot is opened again once.
+// Chooses nothing by itself: several definitions or an error end the work, an ID that an edit made old is asked for again once.
 fn work(place: &Place, task: Task, how: How) -> Log {
     let (mut log, mut session) = (Log::default(), place.open());
     let name = match task {
@@ -58,6 +58,7 @@ fn work(place: &Place, task: Task, how: How) -> Log {
         let id = one["id"].as_str().unwrap().to_string();
         if task == Task::Stale && attempt == 0 {
             place.edit("upper/src/page1.rs", "words", "other words");
+            place.index("upper");
         }
         let questions = match how {
             How::Single => vec![format!("impact {id}"), format!("tests {id}"), format!("checks {id}")],
@@ -70,8 +71,7 @@ fn work(place: &Place, task: Task, how: How) -> Log {
             log.events.push("run");
             return log;
         }
-        log.events.push("open again");
-        session = place.open();
+        log.events.push("ask again");
     }
     log
 }
@@ -81,14 +81,14 @@ fn right(task: Task, log: &Log) -> bool {
     let is_plan = log.plan.as_array().is_some_and(|plan| !plan.is_empty());
     match task {
         Task::Known | Task::Unlinked => runs == 1 && is_plan && !log.events.contains(&"error"),
-        Task::Stale => runs == 1 && is_plan && log.events.contains(&"open again"),
+        Task::Stale => runs == 1 && is_plan && log.events.contains(&"ask again"),
         Task::Ambiguous => runs == 0 && log.events.last() == Some(&"choice needed"),
         Task::Unknown => runs == 0 && log.events == ["error"],
     }
 }
 
 fn goes_on_after_an_error(log: &Log) -> bool {
-    log.events.windows(2).any(|two| two[0] == "error" && two[1] != "open again")
+    log.events.windows(2).any(|two| two[0] == "error" && two[1] != "ask again")
 }
 
 #[test]
