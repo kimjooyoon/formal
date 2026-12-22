@@ -3,37 +3,41 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::steady::{Versions, steady};
 use crate::{Result, digest, docs, files, setup, ship, write};
 
 const PASSED: &str = "target/passed";
+const TRIES: usize = 3;
 
 pub fn check(fresh: bool) -> Result<String> {
     setup::installed()?;
-    let state = fingerprint()?;
-    if !fresh && fs::read_to_string(PASSED).is_ok_and(|passed| passed == state) {
+    if !fresh && fs::read_to_string(PASSED).is_ok_and(|passed| versions().is_ok_and(|now| digest(now) == passed)) {
         return Ok("ok".into());
     }
-    let models = files(Path::new("spec"), "smt2")?;
-    let mut parts: Vec<Box<dyn FnOnce() -> Result<()> + Send>> =
-        vec![Box::new(move || prove(fresh)), Box::new(compare)];
-    parts.extend(models.iter().map(|path| Box::new(move || ask(path)) as _));
-    ship::side_by_side(parts)?;
-    write(Path::new(PASSED), state)?;
+    let work = || {
+        let models = files(Path::new("spec"), "smt2")?;
+        let mut parts: Vec<Box<dyn FnOnce() -> Result<()> + Send>> =
+            vec![Box::new(move || prove(fresh)), Box::new(compare)];
+        parts.extend(models.iter().map(|path| Box::new(move || ask(path)) as _));
+        ship::side_by_side(parts)
+    };
+    let (seen, _) = steady(TRIES, versions, work)?;
+    write(Path::new(PASSED), digest(seen))?;
     Ok("ok".into())
 }
 
-fn fingerprint() -> Result<String> {
-    let (mut texts, mut tools) = (Vec::new(), Vec::new());
+fn versions() -> Result<Versions> {
+    let mut versions = Versions::new();
     for extension in ["antt", "json", "smt2", "rt", "rs", "md", "txt"] {
         for path in files(Path::new("."), extension)? {
-            texts.push((fs::read(&path)?, path));
+            versions.insert(path.clone(), digest(fs::read(&path)?));
         }
     }
     for tool in [std::env::current_exe()?, setup::ANTT.into(), setup::Z3.into()] {
-        let tool = fs::metadata(tool)?;
-        tools.push((tool.len(), tool.modified()?));
+        let about = fs::metadata(&tool)?;
+        versions.insert(tool.display().to_string(), digest((about.len(), about.modified()?)));
     }
-    Ok(digest((texts, tools)))
+    Ok(versions)
 }
 
 fn prove(fresh: bool) -> Result<()> {
@@ -155,7 +159,7 @@ fn z3(model: &str) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_string())
 }
 
-fn compare() -> Result<()> {
+pub fn compare() -> Result<()> {
     let outputs = docs::outputs()?;
     for (path, text) in &outputs {
         if fs::read_to_string(path).ok().as_ref() != Some(text) {

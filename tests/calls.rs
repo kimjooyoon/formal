@@ -139,6 +139,30 @@ fn what_is_committed_but_not_published_is_tested() {
     assert!(place.call(&["local"]).1.starts_with("here ok"), "nothing is known to be published");
 }
 
+fn has_linux() -> bool {
+    let args = ["--print", "target-libdir", "--target", "x86_64-unknown-linux-gnu"];
+    let said = Command::new("rustc").args(args).output().unwrap();
+    !cfg!(target_os = "linux") && PathBuf::from(String::from_utf8(said.stdout).unwrap().trim()).is_dir()
+}
+
+const LINUX_ONLY: &str = "\n#[cfg(all(test, target_os = \"linux\"))]\nfn two() {\n    libc::getpid();\n}\n";
+
+#[test]
+fn what_only_linux_compiles_is_checked() {
+    let place = Place::new("linux");
+    let (done, said) = place.call(&["test"]);
+    assert!(done && said.contains("linux check ") == has_linux(), "{said}");
+    if cfg!(target_os = "linux") {
+        return;
+    }
+    let code = fs::read_to_string(place.here().join("src/lib.rs")).unwrap();
+    fs::write(place.here().join("src/lib.rs"), code + LINUX_ONLY).unwrap();
+    let (done, said) = place.call(&["test"]);
+    assert_eq!(done, !has_linux(), "{said}");
+    let errors = said.lines().filter(|line| line.starts_with("error")).count();
+    assert!(done || said.starts_with("error: linux: error[E0433]") && errors == 1, "{said}");
+}
+
 #[test]
 fn ci_waits_once_for_each_pushed_commit() {
     let place = Place::new("ci");
@@ -170,6 +194,23 @@ fn weaken_calls() {
     let place = Place::new("weaken-stale");
     let stale = place.attacks(STALE);
     measured("weaken.stale", || assert!(!place.call(&["weaken", &stale]).0));
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn test_calls() {
+    let place = Place::new("test-speed");
+    for name in ["first", "again"] {
+        let (done, said) = place.call(&["test"]);
+        assert!(done, "{said}");
+        for part in said.trim_start_matches("ok: ").split(", ") {
+            let words: Vec<&str> = part.split(' ').collect();
+            let end = words.iter().position(|word| *word == "s").unwrap();
+            println!("measured test.{name}.{} {} s", words[..end - 1].join("-"), words[end - 1]);
+        }
+        let code = fs::read_to_string(place.here().join("src/lib.rs")).unwrap();
+        fs::write(place.here().join("src/lib.rs"), code + "\npub fn more() {}\n").unwrap();
+    }
 }
 
 #[test]

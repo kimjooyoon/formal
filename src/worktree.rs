@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{Result, git, output, rules, setup};
+use crate::{Result, git, output, rules, setup, ship};
 
 pub fn main_checkout() -> Result<PathBuf> {
     let git = git(Path::new("."), &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
@@ -36,7 +36,7 @@ pub fn new(name: &str) -> Result<String> {
     let root = main_checkout()?;
     let folder = root.join(rules::WORKTREE_FOLDER).join(name);
     let branch = format!("{}{name}", rules::BRANCH_PREFIX);
-    let fetched = git(Path::new("."), &["fetch", "-q", "origin", rules::BASE_BRANCH]).is_ok();
+    let fetched = ship::with_origin(Path::new("."), &["fetch", "-q", "origin", rules::BASE_BRANCH]).is_ok();
     let base = if fetched { format!("origin/{}", rules::BASE_BRANCH) } else { rules::BASE_BRANCH.to_string() };
     output(Command::new("git").args(["worktree", "add", "-q", "--no-track", "-b", &branch]).arg(&folder).arg(&base))?;
     setup::link(&folder)?;

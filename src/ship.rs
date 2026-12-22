@@ -4,8 +4,12 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
-use std::{fs, iter};
+use std::{
+    fs::{self, File},
+    iter,
+};
 
+use crate::steady::{Versions, conflict, steady};
 use crate::{
     Result, Scratch, attack, builds, check, digest, docs, git, near, output, record, rules, tracked, worktree, write,
 };
@@ -14,15 +18,18 @@ pub const TEST: [&str; 3] = ["test", "--config", "profile.dev.debug=false"];
 const CLIPPY: [&str; 8] =
     ["clippy", "--target-dir", "target/clippy", "--release", "--all-targets", "--", "-D", "warnings"];
 
+const LINUX: &str = "x86_64-unknown-linux-gnu";
+
 pub const TOOL: &str = env!("CARGO_PKG_NAME");
 
 const SHOWN: usize = 24;
+const TRIES: usize = 2;
 
 pub fn cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> {
-    record::timed(args[0], folder, || run_cargo(folder, config, args))
+    record::timed(args[0], folder, || run_cargo(folder, config, args, SHOWN))
 }
 
-fn run_cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> {
+fn run_cargo(folder: &Path, config: &[String], args: &[&str], most: usize) -> Result<String> {
     let start = Instant::now();
     let mut command = crate::cargo(folder, config, args);
     let _scratch = Scratch::new(folder, format!("{}-{}", args[0], std::process::id()), &mut command)?;
@@ -47,14 +54,16 @@ fn run_cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> 
             "Adding",
             "Blocking",
         ];
-        !usual.contains(&first) && !line.ends_with("... ok") && !line.is_empty()
+        let is_fine = ["running ", "test result: ok"].iter().any(|start| line.starts_with(start))
+            || line.starts_with("test ") && (line.ends_with("... ok") || line.contains(" ... ignored"));
+        !usual.contains(&first) && !is_fine && !line.is_empty()
     };
     let news: Vec<&str> = text.lines().filter(is_news).collect();
     if output.status.success() {
         let seconds = start.elapsed().as_millis() as f64 / 1000.0;
         return Ok(format!("{} {seconds} s {}", args[0], compiled.join(" ")).trim_end().into());
     }
-    let news = news[..news.len().min(SHOWN)].join("\n");
+    let news = news[..news.len().min(most)].join("\n");
     Err(format!("cargo {} in {}\n{news}", args[0], folder.display()).into())
 }
 
@@ -62,19 +71,57 @@ pub fn test(folder: &Path, config: &[String]) -> Result<String> {
     if !folder.join("src").exists() {
         return Ok("ok".into());
     }
-    let (state, tested) = (code(folder)?, folder.join("target/tested"));
-    if config.is_empty() {
-        if fs::read_to_string(&tested).is_ok_and(|tested| tested == state) {
+    let is_alone = !near::is_patched(config);
+    let tested = folder.join("target/tested");
+    if is_alone {
+        if fs::read_to_string(&tested).is_ok_and(|tested| code(folder).is_ok_and(|now| digest(now) == tested)) {
             return Ok("ok".into());
         }
         cargo(folder, &[], &["fmt", "--check"])?;
     }
-    let works = [&CLIPPY[..], &TEST].map(|args| move || cargo(folder, config, args));
-    let done = side_by_side(works.into()).map_err(|errors| once(&errors.to_string()))?;
-    if config.is_empty() {
-        fs::write(tested, state)?;
+    // The CI runs on Linux: what only it compiles is checked here too, where clippy already built the rest.
+    let lint = || {
+        let clippy = cargo(folder, config, &CLIPPY)?;
+        let linux = linux(folder, config)?;
+        Ok([clippy, linux].into_iter().filter(|said| !said.is_empty()).collect::<Vec<_>>().join(", "))
+    };
+    let work = || {
+        let works: [Box<dyn FnOnce() -> Result<String> + Send>; 2] =
+            [Box::new(lint), Box::new(|| cargo(folder, config, &TEST))];
+        side_by_side(works.into()).map_err(|errors| once(&errors.to_string()).into())
+    };
+    let (state, done) = steady(TRIES, || code(folder), work)?;
+    if is_alone {
+        fs::write(tested, digest(state))?;
     }
     Ok(format!("ok: {}", done.join(", ")))
+}
+
+fn linux(folder: &Path, config: &[String]) -> Result<String> {
+    let mut libraries = Command::new("rustc");
+    libraries.current_dir(folder).args(["--print", "target-libdir", "--target", LINUX]);
+    if cfg!(target_os = "linux") || !output(&mut libraries).is_ok_and(|path| Path::new(&path).is_dir()) {
+        return Ok(String::new());
+    }
+    let args = ["check", "--target", LINUX, "--target-dir", "target/clippy", "--release", "--tests"];
+    // The reason stands after all that the build scripts of others say.
+    match record::timed("linux", folder, || run_cargo(folder, config, &args, usize::MAX)) {
+        Ok(said) => Ok(format!("linux {said}")),
+        Err(error) => judged(&error.to_string()),
+    }
+}
+
+// The first error alone. C code needs a compiler for Linux, which says nothing about the Rust code.
+fn judged(said: &str) -> Result<String> {
+    if let Some(script) = said.lines().find(|line| line.contains("failed to run custom build command for")) {
+        let package = script.split('`').nth(1).unwrap_or(script);
+        return Ok(format!("linux not checked: {package} builds C code"));
+    }
+    let is_error = |line: &&str| line.starts_with("error");
+    let mut lines = said.lines().skip_while(|line| !is_error(line));
+    let first = lines.next().unwrap_or(said);
+    let rest = lines.take_while(|line| !is_error(line) && !line.starts_with("warning"));
+    Err(format!("linux: {}", iter::once(first).chain(rest).collect::<Vec<_>>().join("\n")).into())
 }
 
 fn once(errors: &str) -> String {
@@ -87,10 +134,10 @@ fn once(errors: &str) -> String {
     new.collect::<Vec<_>>().join("\n")
 }
 
-fn code(folder: &Path) -> Result<String> {
+fn code(folder: &Path) -> Result<Versions> {
     let is_tool =
         |package: &str| ["formal", "tools"].iter().any(|tool| package.starts_with(&format!("\nname = \"{tool}\"\n")));
-    hash(folder, &is_tool)
+    versions(folder, &is_tool)
 }
 
 pub fn own_code(folder: &Path) -> Result<String> {
@@ -98,20 +145,24 @@ pub fn own_code(folder: &Path) -> Result<String> {
 }
 
 fn hash(folder: &Path, is_left_out: &dyn Fn(&str) -> bool) -> Result<String> {
+    Ok(digest(versions(folder, is_left_out)?))
+}
+
+fn versions(folder: &Path, is_left_out: &dyn Fn(&str) -> bool) -> Result<Versions> {
     thread::scope(|scope| {
         let compiler =
             scope.spawn(|| output(Command::new("rustc").current_dir(folder).arg("-vV")).map_err(|e| e.to_string()));
-        let mut state = vec![Vec::new()];
+        let mut versions = Versions::new();
         for file in tracked(folder)?.into_iter().filter(|file| is_code(file)) {
             let mut text = fs::read(folder.join(&file))?;
             if file == "Cargo.lock" {
                 let lock = String::from_utf8(text)?;
                 text = lock.split("[[package]]").filter(|package| !is_left_out(package)).collect::<String>().into();
             }
-            state.extend([file.into_bytes(), text]);
+            versions.insert(file, digest(text));
         }
-        state[0] = compiler.join().expect("no panic")?.into_bytes();
-        Ok(digest(state))
+        versions.insert("rustc -vV".into(), digest(compiler.join().expect("no panic")?));
+        Ok(versions)
     })
 }
 
@@ -122,7 +173,7 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     let here = Path::new(".").canonicalize()?;
     let mut given = with.to_vec();
     given.push(here.clone());
-    let waves = family(&given)?;
+    let (waves, _held) = held(&given)?;
     let all = waves.concat();
     for folder in all.iter().filter(|folder| !given.contains(folder)) {
         if !git(folder, &["status", "--short"])?.is_empty() {
@@ -147,7 +198,15 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
         let is_tested = all.len() > 1 && codes()? == tested;
         let push = |folder: &PathBuf| {
             let (folder, shipped) = (folder.clone(), &shipped);
-            move || push_there(&folder, shipped, is_tested, message)
+            move || {
+                let is_clean = git(&folder, &["status", "--short", "Cargo.lock"])?.is_empty();
+                push_there(&folder, shipped, is_tested, message).inspect_err(|_| {
+                    // Nobody else can ship where a failed one leaves a changed file.
+                    if is_clean {
+                        _ = git(&folder, &["checkout", "-q", "HEAD", "--", "Cargo.lock"]);
+                    }
+                })
+            }
         };
         if let Err(error) = side_by_side(wave.iter().map(push).collect()) {
             let done: Vec<&String> = shipped.keys().collect();
@@ -163,6 +222,53 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     }
     let names: Vec<&str> = shipped.keys().map(String::as_str).collect();
     Ok(format!("pushed {}\nnext: cargo formal ci, which waits for the CI", names.join(" ")))
+}
+
+// Only one at a time changes a folder; the others wait.
+fn held(given: &[PathBuf]) -> Result<(Vec<Vec<PathBuf>>, Vec<File>)> {
+    loop {
+        let waves = family(given)?;
+        let mut all = waves.concat();
+        all.sort();
+        let start = Instant::now();
+        let hold =
+            |folder: &PathBuf| wait_for(&folder.join("target/ship.lock"), &format!("a ship in {}", folder.display()));
+        let held = all.iter().map(hold).collect::<Result<Vec<_>>>()?;
+        // What was shipped meanwhile may have other users.
+        if start.elapsed() < LOOK || family(given)? == waves {
+            return Ok((waves, held));
+        }
+    }
+}
+
+const LOOK: Duration = Duration::from_millis(100);
+
+pub fn wait_for(path: &Path, what: &str) -> Result<File> {
+    fs::create_dir_all(path.parent().ok_or("no folder")?)?;
+    let file = File::options().append(true).create(true).open(path)?;
+    let start = Instant::now();
+    let mut is_told = false;
+    while let Err(error) = file.try_lock() {
+        if let fs::TryLockError::Error(error) = error {
+            return Err(format!("{}: {error}", path.display()).into());
+        }
+        if start.elapsed().as_secs() >= rules::WAIT_SECONDS {
+            return Err(format!("{what} takes longer than {} s", rules::WAIT_SECONDS).into());
+        }
+        if !is_told && start.elapsed() > LOOK * 10 {
+            eprintln!("waits for {what}");
+            is_told = true;
+        }
+        sleep(LOOK.min(start.elapsed() / 4 + Duration::from_millis(1)));
+    }
+    Ok(file)
+}
+
+// Two at once can't move the same branch of origin.
+pub fn with_origin(folder: &Path, args: &[&str]) -> Result<String> {
+    let common = git(folder, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let _held = wait_for(&Path::new(&common).join("formal.lock"), &format!("Git in {}", folder.display()))?;
+    git(folder, args)
 }
 
 pub fn local() -> Result<String> {
@@ -237,7 +343,7 @@ fn family(given: &[PathBuf]) -> Result<Vec<Vec<PathBuf>>> {
 
 fn has_new_code(folder: &Path) -> Result<bool> {
     let base = format!("origin/{}", rules::BASE_BRANCH);
-    git(folder, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
+    with_origin(folder, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
     let changed = git(folder, &["diff", "--name-only", &base])?;
     let new = git(folder, &["ls-files", "--others", "--exclude-standard"])?;
     Ok(changed.lines().chain(new.lines()).any(is_code))
@@ -264,7 +370,7 @@ fn waves(mut left: Uses) -> Result<Vec<Vec<PathBuf>>> {
 }
 
 fn push_there(folder: &Path, shipped: &Shipped, is_tested: bool, message: &str) -> Result<String> {
-    git(folder, &["pull", "-q", "--ff-only", "origin", rules::BASE_BRANCH])?;
+    with_origin(folder, &["pull", "-q", "--ff-only", "origin", rules::BASE_BRANCH])?;
     let commit = |(name, (_, commit)): (&String, &(PathBuf, String))| (name.clone(), commit.clone());
     let mut moved: BTreeMap<String, String> = shipped.iter().map(commit).collect();
     let used = sources(&fs::read_to_string(folder.join("Cargo.lock"))?);
@@ -274,7 +380,7 @@ fn push_there(folder: &Path, shipped: &Shipped, is_tested: bool, message: &str) 
     }
     update(folder, &moved, shipped)?;
     if is_tested {
-        write(&folder.join("target/tested"), code(folder)?)?;
+        write(&folder.join("target/tested"), digest(code(folder)?))?;
     }
     let here = sources(&fs::read_to_string("Cargo.lock")?).remove(TOOL).map(|(_, commit)| commit);
     let is_this = shipped.contains_key(TOOL) || here.is_some() && here.as_ref() == moved.get(TOOL);
@@ -297,25 +403,44 @@ fn watched(folder: &Path) -> Result<String> {
 
 pub fn push(message: &str) -> Result<String> {
     let here = Path::new(".");
-    git(here, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
+    with_origin(here, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
     let base = format!("origin/{}", rules::BASE_BRANCH);
     if git(here, &["merge-base", "--is-ancestor", &base, "HEAD"]).is_err() {
         return Err(format!("{base} has commits that aren't here\nnext: git rebase {base}").into());
     }
     docs::generate()?;
     cargo(here, &[], &["fmt"])?;
+    let checked = tree()?;
     let works: [fn() -> Result<String>; 3] = [
         || record::timed("check", Path::new("."), || check::check(false)),
         || record::timed("attack", Path::new("."), attack::attack),
         || test(Path::new("."), &[]),
     ];
     side_by_side(works.into())?;
+    let is_checked = |now: &str| -> Result<()> {
+        let paths = git(here, &["diff-tree", "-r", "--name-only", &checked, now])?;
+        let paths: Vec<String> = paths.lines().map(str::to_string).collect();
+        if paths.is_empty() { Ok(()) } else { Err(conflict(&paths).into()) }
+    };
+    is_checked(&tree()?)?;
     git(here, &["add", "-A"])?;
+    is_checked(&git(here, &["write-tree"])?)?;
     if git(here, &["diff", "--cached", "--quiet"]).is_err() {
         git(here, &["commit", "-q", "-m", message])?;
     }
-    git(here, &["push", "-q", "origin", &format!("HEAD:{}", rules::BASE_BRANCH)])?;
+    with_origin(here, &["push", "-q", "origin", &format!("HEAD:{}", rules::BASE_BRANCH)])?;
     Ok("ok".into())
+}
+
+// All that would be committed now, without a change to what others have staged.
+fn tree() -> Result<String> {
+    let index = Path::new("target").canonicalize()?.join(format!("index-{}", std::process::id()));
+    let staged = git(Path::new("."), &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    fs::copy(staged, &index)?;
+    let git = |args: &[&str]| output(Command::new("git").env("GIT_INDEX_FILE", &index).args(args));
+    let tree = git(&["add", "-A"]).and_then(|_| git(&["write-tree"]));
+    fs::remove_file(index)?;
+    tree
 }
 
 pub fn side_by_side<T: Send, W: FnOnce() -> Result<T> + Send>(works: Vec<W>) -> Result<Vec<T>> {
@@ -505,7 +630,7 @@ fn wait(ci: &Ci) -> Result<u64> {
 }
 
 fn address(folder: &Path) -> Result<String> {
-    Ok(git(folder, &["remote", "get-url", "origin"])?.trim_end_matches(".git").to_string())
+    Ok(git(folder, &["config", "--get", "remote.origin.url"])?.trim_end_matches(".git").to_string())
 }
 
 pub fn package(folder: &Path) -> Result<String> {
@@ -720,6 +845,14 @@ mod tests {
         };
         assert_eq!(works([Ok(1), Ok(2), Ok(3)]), Ok(vec![1, 2, 3]));
         assert_eq!(works([Err("a"), Ok(2), Err("b")]), Err("a\nb".into()));
+    }
+
+    #[test]
+    fn only_the_first_error_for_linux_is_said() {
+        let said = "cargo check in .\nwarning: w\nerror[E1]: a\n --> x\nerror: b\n --> y";
+        assert_eq!(super::judged(said).unwrap_err().to_string(), "linux: error[E1]: a\n --> x");
+        let said = "cargo check in .\nwarning: ring@1: error\nerror: failed to run custom build command for `ring v1.0.0`\nCaused by:\n";
+        assert_eq!(super::judged(said).unwrap(), "linux not checked: ring v1.0.0 builds C code");
     }
 
     #[test]

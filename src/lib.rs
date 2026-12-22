@@ -1,4 +1,5 @@
 mod attack;
+mod blank;
 mod builds;
 mod check;
 mod docs;
@@ -15,6 +16,7 @@ mod record;
 mod rules;
 mod setup;
 mod ship;
+mod steady;
 mod switch;
 mod time;
 mod trial;
@@ -99,6 +101,11 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
             ),
             ("trial", "calls and wrong guesses of agents new to the program"),
             ("trial new", "prepare one as spec/trial says; prints the brief"),
+            (
+                "trial blank [CASE]",
+                "a copy of a fixed commit whose helpers of checks-map are todo!(), and what to ask of an agent; without CASE: all cases",
+            ),
+            ("trial judge CASE.patch..", "tries each on a new copy with hidden inputs and all tests"),
             (
                 "measure [NAME [COMMIT]]",
                 "compare with the published version or COMMIT: ignored tests that print `measured NAME NUMBER UNIT` (less is better) or `answered QUESTION = ANSWER`; a line `under mode=alone|shared processes=N sessions=N at_once=N span=WHAT` before them says how, and shared is compared with alone in units like KiB/group, KiB/process, ms/request; raw runs: target/measures.jsonl",
@@ -234,6 +241,11 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["tools"] => record::tools(names()),
         ["trial"] => trial::show(),
         ["trial", "new"] => trial::new(),
+        ["trial", "blank"] => blank::list(),
+        ["trial", "blank", case] => blank::start(case),
+        ["trial", "judge", patches @ ..] if !patches.is_empty() => {
+            blank::judge(&patches.iter().map(|patch| here.join(patch)).collect::<Vec<_>>())
+        }
         ["measure"] => measure::measure("", &published),
         ["measure", name] => measure::measure(name, &published),
         ["measure", name, commit] => measure::measure(name, commit),

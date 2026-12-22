@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use serde_json::{Value, json};
@@ -44,7 +45,7 @@ pub fn measure(name: &str, commit: &str) -> Result<String> {
         let text = near::said((at == 0).then_some(old), &args)?;
         let mut run = [&before, &now][at].clone();
         run["start"] = json!(start);
-        run["said"] = Said::new(&text).raw();
+        run["said"] = Said(&text).raw();
         runs.push(run);
         said[at].push(text);
     }
@@ -75,7 +76,7 @@ struct Number<'a> {
     name: Cow<'a, str>,
     value: f32,
     unit: &'a str,
-    under: Under<'a>,
+    under: Rc<Under<'a>>,
     said: &'a str,
 }
 
@@ -83,14 +84,17 @@ struct Answer<'a> {
     test: &'a str,
     question: Cow<'a, str>,
     answer: &'a str,
-    under: Under<'a>,
+    under: Rc<Under<'a>>,
 }
 
-#[derive(Default)]
-struct Said<'a> {
-    numbers: Vec<Number<'a>>,
-    answers: Vec<Answer<'a>>,
+enum Item<'a> {
+    Number(Number<'a>),
+    Answer(Answer<'a>),
 }
+
+// Read anew each time: kept apart, the lines would take several times the memory of the text.
+#[derive(Clone, Copy)]
+struct Said<'a>(&'a str);
 
 // What is measured in another mode has a name of its own.
 fn named<'a>(name: &'a str, under: &Under) -> Cow<'a, str> {
@@ -101,50 +105,58 @@ fn named<'a>(name: &'a str, under: &Under) -> Cow<'a, str> {
 }
 
 impl<'a> Said<'a> {
-    fn new(text: &'a str) -> Self {
-        let (mut said, mut test, mut under) = (Said::default(), "", Under::new());
-        for line in text.lines() {
+    fn items(self) -> impl Iterator<Item = Item<'a>> {
+        let (mut test, mut under) = ("", Rc::<Under>::default());
+        self.0.lines().filter_map(move |line| {
             let (starts, payload) = payload(line);
             if let Some(name) = starts {
-                (test, under) = (name, Under::new());
+                (test, under) = (name, Rc::default());
             }
             if let Some(new) = conditions(payload) {
-                under = new;
-            } else if let Some((name, value, unit)) = number(payload) {
-                let (name, under) = (named(name, &under), under.clone());
-                said.numbers.push(Number { test, name, value, unit, under, said: payload });
-            } else if let Some((question, answer)) =
-                payload.split_once("answered ").and_then(|(_, said)| said.split_once(" = "))
-            {
-                let (question, under) = (named(question, &under), under.clone());
-                said.answers.push(Answer { test, question, answer, under });
+                under = Rc::new(new);
+                return None;
             }
-        }
-        said
+            if let Some((name, value, unit)) = number(payload) {
+                let (name, under) = (named(name, &under), under.clone());
+                return Some(Item::Number(Number { test, name, value, unit, under, said: payload }));
+            }
+            let (question, answer) = payload.split_once("answered ")?.1.split_once(" = ")?;
+            let (question, under) = (named(question, &under), under.clone());
+            Some(Item::Answer(Answer { test, question, answer, under }))
+        })
     }
 
-    fn raw(&self) -> Value {
+    fn numbers(self) -> impl Iterator<Item = Number<'a>> {
+        self.items().filter_map(|item| if let Item::Number(number) = item { Some(number) } else { None })
+    }
+
+    fn answers(self) -> impl Iterator<Item = Answer<'a>> {
+        self.items().filter_map(|item| if let Item::Answer(answer) = item { Some(answer) } else { None })
+    }
+
+    fn raw(self) -> Value {
         let more = |said: &'a str| said.split(' ').filter_map(|word| word.split_once('=')).collect::<Under>();
-        let numbers = self.numbers.iter().map(|n| json!([n.test, n.name, n.value, n.unit, n.under, more(n.said)]));
-        let answers = self.answers.iter().map(|a| json!([a.test, a.question, a.answer, a.under]));
+        let numbers = self.numbers().map(|n| json!([n.test, n.name, n.value, n.unit, *n.under, more(n.said)]));
+        let answers = self.answers().map(|a| json!([a.test, a.question, a.answer, *a.under]));
         json!({"measured":numbers.collect::<Vec<_>>(),"answered":answers.collect::<Vec<_>>()})
     }
 
-    fn alone(&self, shared: &Number) -> Option<&Number<'a>> {
+    fn alone(self, shared: &Number) -> Option<Number<'a>> {
         let mode = shared.under.get("mode").filter(|mode| **mode != ALONE)?;
         let name = shared.name.strip_suffix(mode)?.trim_end();
-        self.numbers.iter().find(|n| n.name == name && n.under.get("mode") == Some(&ALONE))
+        self.numbers().find(|n| n.name == name && n.under.get("mode") == Some(&ALONE))
     }
 
-    fn answered(&self, number: &Number) -> Vec<(&str, &str)> {
+    fn answered(self, number: &Number) -> Vec<(String, &'a str)> {
         let mode = number.under.get("mode").copied();
-        let here = self.answers.iter().filter(|a| a.test == number.test && a.under.get("mode").copied() == mode);
-        here.map(|a| (a.question.strip_suffix(mode.unwrap_or_default()).unwrap_or(&a.question).trim_end(), a.answer))
-            .collect()
+        let here = self.answers().filter(|a| a.test == number.test && a.under.get("mode").copied() == mode);
+        let plain =
+            |question: &str| question.strip_suffix(mode.unwrap_or_default()).unwrap_or(question).trim_end().into();
+        here.map(|a| (plain(&a.question), a.answer)).collect()
     }
 
     // What sharing changes, by the same version: only the mode and the number of processes may differ.
-    fn sharing(&self, shared: &Number, least: impl Fn(&Number) -> f32, is_unsure: bool) -> Option<String> {
+    fn sharing(self, shared: &Number, least: impl Fn(&Number) -> f32, is_unsure: bool) -> Option<String> {
         let alone = self.alone(shared)?;
         let is_free = |key: &str| ["mode", "processes"].contains(&key);
         let answers = self.answered(shared);
@@ -156,12 +168,12 @@ impl<'a> Said<'a> {
             other
         } else if answers.is_empty() {
             "no answers".into()
-        } else if is_unsure || answers != self.answered(alone) {
+        } else if is_unsure || answers != self.answered(&alone) {
             "other answers".into()
-        } else if least(alone) <= 0.0 {
+        } else if least(&alone) <= 0.0 {
             "nothing there".into()
         } else {
-            return Some(format!(", {:.2} of {ALONE} ({})", least(shared) / least(alone), least(alone)));
+            return Some(format!(", {:.2} of {ALONE} ({})", least(shared) / least(&alone), least(&alone)));
         };
         Some(format!(", not compared with {ALONE}: {why}"))
     }
@@ -188,19 +200,18 @@ pub(crate) fn conditions(payload: &str) -> Option<Under<'_>> {
 fn comparison(then: &[String], now: &[String]) -> Result<String> {
     #[derive(Default)]
     struct Entry<'a> {
-        baseline: Option<&'a Number<'a>>,
+        baseline: Option<Number<'a>>,
         old: usize,
         new: usize,
         index: usize,
     }
-    let [olds, news] = [then, now].map(|runs| runs.iter().map(|text| Said::new(text)).collect::<Vec<_>>());
-    let empty = Said::default();
-    let [then, now] = [&olds, &news].map(|runs| runs.first().unwrap_or(&empty));
+    let [olds, news] = [then, now].map(|runs| runs.iter().map(|text| Said(text)).collect::<Vec<_>>());
+    let [then, now] = [&olds, &news].map(|runs| runs.first().copied().unwrap_or(Said("")));
     let (answers, mut doubtful) = answers(then, now);
     let (mut unstable, mut unsure) = (Vec::new(), BTreeSet::new());
     for (which, runs) in [("before", &olds), ("now", &news)] {
         for run in runs.iter().skip(1) {
-            let (_, tests) = self::answers(&runs[0], run);
+            let (_, tests) = self::answers(runs[0], *run);
             if !tests.is_empty() {
                 unstable.push(format!("answers: OTHERS in a repeat of {which}"));
                 unsure.extend(tests);
@@ -209,33 +220,34 @@ fn comparison(then: &[String], now: &[String]) -> Result<String> {
     }
     doubtful.extend(&unsure);
     // The least of all runs: what else the machine does only adds.
-    fn least<'a>(runs: &'a [Said]) -> impl Fn(&Number) -> f32 + 'a {
-        let mut least = BTreeMap::<(&str, &str), f32>::new();
-        for n in runs.iter().skip(1).flat_map(|run| &run.numbers) {
-            least.entry((&n.name, n.unit)).and_modify(|v| *v = v.min(n.value)).or_insert(n.value);
+    fn least(runs: &[Said]) -> impl Fn(&Number) -> f32 {
+        let key = |n: &Number| format!("{} {}", n.unit, n.name);
+        let mut least = BTreeMap::<String, f32>::new();
+        for n in runs.iter().skip(1).flat_map(|run| run.numbers()) {
+            least.entry(key(&n)).and_modify(|v| *v = v.min(n.value)).or_insert(n.value);
         }
-        move |n| least.get(&(&*n.name, n.unit)).map_or(n.value, |v| v.min(n.value))
+        move |n| least.get(&key(n)).map_or(n.value, |v| v.min(n.value))
     }
     let (least_then, least_now) = (least(&olds), least(&news));
-    let mut metrics = BTreeMap::<&str, Entry>::new();
-    for number in &then.numbers {
-        let entry = metrics.entry(&number.name).or_default();
+    let mut metrics = BTreeMap::<Cow<str>, Entry>::new();
+    for number in then.numbers() {
+        let entry = metrics.entry(number.name.clone()).or_default();
         entry.old += 1;
         entry.baseline.get_or_insert(number);
     }
     let mut lines = Vec::new();
-    for number in &now.numbers {
-        let entry = metrics.entry(&number.name).or_default();
+    for number in now.numbers() {
+        let entry = metrics.entry(number.name.clone()).or_default();
         entry.new += 1;
         if entry.new == 1 {
             entry.index = lines.len();
-            let before = entry.baseline.map(|before| (least_then(before), before.unit));
-            let other = entry.baseline.and_then(|before| {
+            let before = entry.baseline.as_ref().map(|before| (least_then(before), before.unit));
+            let other = entry.baseline.as_ref().and_then(|before| {
                 let is_doubtful = doubtful.contains(number.test) || doubtful.contains(before.test);
                 other(&before.under, &number.under, |_| false).or(is_doubtful.then(|| "other answers".into()))
             });
-            let line = compare(&number.name, least_now(number), number.unit, before, other);
-            let sharing = now.sharing(number, &least_now, unsure.contains(number.test));
+            let line = compare(&number.name, least_now(&number), number.unit, before, other);
+            let sharing = now.sharing(&number, &least_now, unsure.contains(number.test));
             lines.push(line + &sharing.unwrap_or_default());
         }
     }
@@ -249,7 +261,7 @@ fn comparison(then: &[String], now: &[String]) -> Result<String> {
             }
         }
     }
-    lines.extend(missing("metrics", metrics.iter().map(|(&name, e)| (name, e.old.saturating_sub(e.new)))));
+    lines.extend(missing("metrics", metrics.iter().map(|(name, e)| (&**name, e.old.saturating_sub(e.new)))));
     lines.extend(answers);
     lines.extend(unstable);
     if lines.is_empty() { Err("nothing is measured here by that name".into()) } else { Ok(lines.join("\n")) }
@@ -264,32 +276,35 @@ pub(crate) fn metric<T: std::str::FromStr>(line: &str) -> Option<(&str, T, &str)
     Some((words.next()?, words.next()?.parse().ok()?, words.next()?))
 }
 
-fn answers<'a>(then: &'a Said, now: &'a Said) -> (Vec<String>, BTreeSet<&'a str>) {
-    let mut before: BTreeMap<&str, VecDeque<&Answer>> = BTreeMap::new();
-    then.answers.iter().for_each(|a| before.entry(&a.question).or_default().push_back(a));
+fn answers<'a>(then: Said<'a>, now: Said<'a>) -> (Vec<String>, BTreeSet<&'a str>) {
+    let mut before: BTreeMap<Cow<str>, VecDeque<(&str, &str)>> = BTreeMap::new();
+    for a in then.answers() {
+        let all = before.entry(a.question).or_insert_with(|| VecDeque::with_capacity(1));
+        all.push_back((a.test, a.answer));
+    }
     let (mut same, mut new, mut others, mut tests) = (0, 0, Vec::new(), BTreeSet::new());
-    for a in &now.answers {
+    for a in now.answers() {
         match before.get_mut(&*a.question).and_then(VecDeque::pop_front) {
             None => new += 1,
-            Some(then) if then.answer == a.answer => same += 1,
-            Some(then) => {
-                others.push((&*a.question, then.answer, a.answer));
-                tests.extend([then.test, a.test]);
+            Some((_, then)) if then == a.answer => same += 1,
+            Some((test, then)) => {
+                others.push((a.question, then, a.answer));
+                tests.extend([test, a.test]);
             }
         }
     }
-    tests.extend(before.values().flatten().map(|a| a.test));
-    let absent = missing("answers", before.iter().map(|(&q, values)| (q, values.len())));
+    tests.extend(before.values().flatten().map(|(test, _)| *test));
+    let absent = missing("answers", before.iter().map(|(q, values)| (&**q, values.len())));
     if same + new + others.len() == 0 {
         return (absent.into_iter().collect(), tests);
     }
-    let show = |(question, then, now): &(&str, &str, &str)| {
+    let show = |(question, then, now): &(Cow<str>, &str, &str)| {
         let start = then.chars().zip(now.chars()).take_while(|(then, now)| then == now).count().saturating_sub(AROUND);
         let part = |answer: &str| answer.chars().skip(start).take(LONG).collect::<String>();
         format!("{question}\n  then: {}\n  now:  {}", part(then), part(now))
     };
     let count = format!("answers: {same} the same, {} OTHERS, {new} new", others.len());
-    let more: Vec<&str> = others.iter().skip(SHOWN).map(|(question, ..)| *question).collect();
+    let more: Vec<&str> = others.iter().skip(SHOWN).map(|(question, ..)| &**question).collect();
     let more = (!more.is_empty()).then(|| format!("and {}", more.join(", ")));
     let lines = std::iter::once(count).chain(others.iter().take(SHOWN).map(show)).chain(more).chain(absent);
     (lines.collect(), tests)
@@ -320,7 +335,7 @@ mod tests {
     }
 
     fn answers(then: &str, now: &str) -> Vec<String> {
-        super::answers(&Said::new(then), &Said::new(now)).0
+        super::answers(Said(then), Said(now)).0
     }
 
     #[test]
