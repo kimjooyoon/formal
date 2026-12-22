@@ -389,8 +389,12 @@ fn scopes_of_pinned_commits() {
         let (mut planted, mut skipped) = (BTreeMap::<String, String>::new(), 0);
         for (file, line, name) in touched(&folder) {
             let reply = session.ask(&format!("ids {name}"));
-            let place = format!("{}/{file}:{line}~", one.repo);
-            let id = reply.value["answer"].as_str().and_then(|all| all.lines().find(|id| id.starts_with(&place)));
+            // An ID starts where the comment above the function does.
+            let place = format!("{}/{file}:", one.repo);
+            let start = |id: &&str| id.strip_prefix(&place)?.split('~').next()?.parse::<usize>().ok();
+            let above = |id: &&str| start(id).is_some_and(|start| start <= line);
+            let id = reply.value["answer"].as_str().and_then(|all| all.lines().filter(above).max_by_key(start));
+            assert!(id.is_some(), "{place}{line} {name}: {}", reply.text);
             let text = planted.entry(file.clone()).or_insert_with(|| fs::read_to_string(folder.join(&file)).unwrap());
             let (Some(id), Some(next)) = (id, plant(text, line)) else {
                 skipped += 1;
