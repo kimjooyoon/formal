@@ -176,7 +176,7 @@ fn differing(session: &mut Session, names: &[&str]) -> usize {
 }
 
 // Two crates that compile. `cost` is a name that the index of these tests can't follow.
-fn compiled(name: &str, uses: &[&str]) -> Place {
+pub fn compiled(name: &str, uses: &[&str]) -> Place {
     let place = Place::new(name, 1);
     place.write("lower/src/lib.rs", "pub mod fees;\n");
     fs::remove_file(place.0.join("lower/src/logs.rs")).unwrap();

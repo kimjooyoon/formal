@@ -123,4 +123,25 @@ fn costs_of_handing_a_plan_on() {
         measured(&format!("handoff.{name}.time"), replies.iter().map(|reply| reply.micros).min().unwrap(), "us");
         measured(&format!("handoff.{name}.memory"), place.open().memory(&[question]), "KiB");
     }
+
+    // The checks run either way. Only the question before them differs.
+    let place = scope::compiled("handoff-verify", &["page"]);
+    let plan = place.open().ask("handoff");
+    let last = basis(&plan);
+    for (name, question) in [("checks", "checks".to_string()), ("reuse", format!("reuse {last}"))] {
+        let round = |_| {
+            let start = Instant::now();
+            assert!(!place.open_as_is().ask(&question).failed());
+            for check in plan.answer()["plan"]["checks"].as_array().unwrap() {
+                let argv: Vec<&str> =
+                    check["argv"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap()).collect();
+                let folder = place.0.join(check["repo"].as_str().unwrap());
+                let done = Command::new(argv[0]).args(&argv[1..]).current_dir(folder).output().unwrap();
+                assert!(done.status.success());
+            }
+            start.elapsed().as_millis()
+        };
+        round(0);
+        measured(&format!("handoff.{name}.verified"), (0..5).map(round).min().unwrap(), "ms");
+    }
 }
