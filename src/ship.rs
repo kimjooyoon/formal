@@ -17,6 +17,8 @@ pub const TEST: [&str; 3] = ["test", "--config", "profile.dev.debug=false"];
 const CLIPPY: [&str; 8] =
     ["clippy", "--target-dir", "target/clippy", "--release", "--all-targets", "--", "-D", "warnings"];
 
+const LINUX: &str = "x86_64-unknown-linux-gnu";
+
 pub const TOOL: &str = env!("CARGO_PKG_NAME");
 
 const SHOWN: usize = 24;
@@ -73,12 +75,45 @@ pub fn test(folder: &Path, config: &[String]) -> Result<String> {
         }
         cargo(folder, &[], &["fmt", "--check"])?;
     }
-    let works = [&CLIPPY[..], &TEST].map(|args| move || cargo(folder, config, args));
+    // The CI runs on Linux: what only it compiles is checked here too, where clippy already built the rest.
+    let lint = || {
+        let clippy = cargo(folder, config, &CLIPPY)?;
+        let linux = linux(folder, config)?;
+        Ok([clippy, linux].into_iter().filter(|said| !said.is_empty()).collect::<Vec<_>>().join(", "))
+    };
+    let works: [Box<dyn FnOnce() -> Result<String> + Send>; 2] =
+        [Box::new(lint), Box::new(|| cargo(folder, config, &TEST))];
     let done = side_by_side(works.into()).map_err(|errors| once(&errors.to_string()))?;
     if is_alone {
         fs::write(tested, state)?;
     }
     Ok(format!("ok: {}", done.join(", ")))
+}
+
+fn linux(folder: &Path, config: &[String]) -> Result<String> {
+    let mut libraries = Command::new("rustc");
+    libraries.current_dir(folder).args(["--print", "target-libdir", "--target", LINUX]);
+    if cfg!(target_os = "linux") || !output(&mut libraries).is_ok_and(|path| Path::new(&path).is_dir()) {
+        return Ok(String::new());
+    }
+    let args = ["check", "--target", LINUX, "--target-dir", "target/clippy", "--release", "--tests"];
+    match cargo(folder, config, &args) {
+        Ok(said) => Ok(format!("linux {said}")),
+        Err(error) => judged(&error.to_string()),
+    }
+}
+
+// The first error alone. C code needs a compiler for Linux, which says nothing about the Rust code.
+fn judged(said: &str) -> Result<String> {
+    if let Some(script) = said.lines().find(|line| line.contains("failed to run custom build command for")) {
+        let package = script.split('`').nth(1).unwrap_or(script);
+        return Ok(format!("linux not checked: {package} builds C code"));
+    }
+    let is_error = |line: &&str| line.starts_with("error");
+    let mut lines = said.lines().skip_while(|line| !is_error(line));
+    let first = lines.next().unwrap_or(said);
+    let rest = lines.take_while(|line| !is_error(line) && !line.starts_with("warning"));
+    Err(format!("linux: {}", iter::once(first).chain(rest).collect::<Vec<_>>().join("\n")).into())
 }
 
 fn once(errors: &str) -> String {
@@ -779,6 +814,14 @@ mod tests {
         };
         assert_eq!(works([Ok(1), Ok(2), Ok(3)]), Ok(vec![1, 2, 3]));
         assert_eq!(works([Err("a"), Ok(2), Err("b")]), Err("a\nb".into()));
+    }
+
+    #[test]
+    fn only_the_first_error_for_linux_is_said() {
+        let said = "cargo check in .\nwarning: w\nerror[E1]: a\n --> x\nerror: b\n --> y";
+        assert_eq!(super::judged(said).unwrap_err().to_string(), "linux: error[E1]: a\n --> x");
+        let said = "cargo check in .\nerror: failed to run custom build command for `ring v1.0.0`\nCaused by:\n";
+        assert_eq!(super::judged(said).unwrap(), "linux not checked: ring v1.0.0 builds C code");
     }
 
     #[test]
