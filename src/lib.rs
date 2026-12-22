@@ -9,6 +9,7 @@ mod map;
 mod measure;
 mod mutants;
 mod near;
+mod order;
 mod record;
 #[rustfmt::skip]
 mod rules;
@@ -91,6 +92,10 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
             (
                 "weaken FILE",
                 "the same with the mistakes in FILE, or stdin for -: lines `attack FILE: NAME`, `- OLD`, `+ NEW`",
+            ),
+            (
+                "weaken calibrate [COMMIT]",
+                "let all tests see such mistakes, and keep which to run first while tests and compiler stay the same: target/weaken-order",
             ),
             ("trial", "calls and wrong guesses of agents new to the program"),
             ("trial new", "prepare one as spec/trial says; prints the brief"),
@@ -252,6 +257,8 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
         ["weaken"] => attack::weaken(&mutants::since(Path::new("."), &published, MISTAKES)?),
         ["weaken", "since", commit] => attack::weaken(&mutants::since(Path::new("."), commit, MISTAKES)?),
+        ["weaken", "calibrate"] => attack::calibrate(&mutants::since(Path::new("."), &published, MISTAKES)?),
+        ["weaken", "calibrate", commit] => attack::calibrate(&mutants::since(Path::new("."), commit, MISTAKES)?),
         ["weaken", "-"] => attack::weaken_as("-", &std::io::read_to_string(std::io::stdin())?),
         ["weaken", file] => {
             let text = std::fs::read_to_string(here.join(file)).map_err(|e| format!("{file}: {e}"))?;

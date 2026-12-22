@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use crate::map::Map;
+use crate::order::{self, Ended};
 use crate::{Result, Scratch, Verdict, cargo, digest, near, ship, switch, tracked, write};
 
 const ATTACKS: &str = "spec/attacks.txt";
@@ -113,9 +114,117 @@ pub fn weaken_as(name: &str, text: &str) -> Result<String> {
     weaken(&attacks)
 }
 
-pub fn weaken(attacks: &[Attack]) -> Result<String> {
+struct Tests<'a> {
+    copy: &'a Path,
+    near: &'a [String],
+    limit: OnceLock<Duration>,
+    first: OnceLock<Vec<String>>,
+    // When each test ended, if all have to.
+    ended: Option<Mutex<BTreeMap<usize, Vec<Ended>>>>,
+}
+
+impl Tests<'_> {
+    fn outcome(&self, mistake: usize) -> Result<switch::Outcome> {
+        if mistake > 0 {
+            let first = self.first.get().map_or(&[][..], Vec::as_slice);
+            return in_order(first, &|only| Ok(self.run(mistake, only)?.0));
+        }
+        let start = Instant::now();
+        let (outcome, said) = self.run(0, &[])?;
+        _ = self.limit.set(start.elapsed() * 3 + Duration::from_secs(20));
+        if outcome.0 && self.ended.is_none() && self.first.get().is_none() {
+            let first = order::first(self.copy, &said);
+            let is_fine = first.is_empty() || self.run(0, &first)?.0.0;
+            _ = self.first.set(if is_fine { first } else { Vec::new() });
+        }
+        Ok(outcome)
+    }
+
+    fn run(&self, mistake: usize, only: &[String]) -> Result<(switch::Outcome, String)> {
+        let copy = self.copy;
+        let most = if mistake == 0 { Duration::MAX } else { *self.limit.get().unwrap_or(&Duration::MAX) };
+        let said_at = copy.join(format!("target/said-{mistake}{}", if only.is_empty() { "" } else { "-first" }));
+        let (said, start) = (fs::File::create(&said_at)?, Instant::now());
+        let mut args = ship::TEST.to_vec();
+        if self.ended.is_some() {
+            args.extend(["--no-fail-fast", "--", "--test-threads=1"]);
+        } else if !only.is_empty() {
+            args.extend(["--", "--exact"]);
+            args.extend(only.iter().map(String::as_str));
+        }
+        let mut command = cargo(copy, self.near, &args);
+        let _scratch = Scratch::new(copy, mistake, &mut command)?;
+        command.env(switch::SWITCH, mistake.to_string());
+        let mut running = command.process_group(0).stdout(said.try_clone()?).stderr(said).spawn()?;
+        let (mut ended, mut last, mut read) = (Vec::new(), Duration::ZERO, 0);
+        let mut look = |said: &str| {
+            let new = said.rfind('\n').map_or("", |end| &said[read..=end]);
+            read += new.len();
+            for line in new.lines() {
+                let now = start.elapsed();
+                let new = order::ended(line).map(|new| Ended { ms: (now - last).as_millis() as u64, ..new });
+                if new.is_some() || line.starts_with("running ") {
+                    last = now;
+                }
+                ended.extend(new);
+            }
+        };
+        let (status, is_late) = loop {
+            if let Some(status) = running.try_wait()? {
+                break (status, false);
+            }
+            let is_read = most < Duration::MAX || self.ended.is_some();
+            let said = if is_read { fs::read_to_string(&said_at)? } else { String::new() };
+            if self.ended.is_some() {
+                look(&said);
+            }
+            let is_noticed = self.ended.is_none() && said.contains(" ... FAILED\n");
+            if is_noticed || start.elapsed() > most {
+                Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{}", running.id())])
+                    .stderr(Stdio::null())
+                    .status()?;
+                break (running.wait()?, !is_noticed);
+            }
+            thread::sleep(Duration::from_millis(if self.ended.is_some() { 2 } else { 20 }));
+        };
+        let said = fs::read_to_string(&said_at)?;
+        if let Some(all) = &self.ended {
+            look(&said);
+            all.lock().expect("no panic").insert(mistake, ended);
+        }
+        if is_late {
+            return Ok(((false, format!("no end after {} s", most.as_secs())), said));
+        }
+        let failed = said.lines().filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... FAILED"));
+        let failed: Vec<&str> = failed.collect();
+        let why = if failed.is_empty() { cause(&said) } else { failed.join(", ") };
+        Ok(((status.success(), why), said))
+    }
+}
+
+// Only the full run can say that no test notices a mistake.
+fn in_order(first: &[String], run: &dyn Fn(&[String]) -> Result<switch::Outcome>) -> Result<switch::Outcome> {
+    if !first.is_empty() {
+        let outcome = run(first)?;
+        if !outcome.0 {
+            return Ok(outcome);
+        }
+    }
+    run(&[])
+}
+
+pub fn calibrate(attacks: &[Attack]) -> Result<String> {
+    let tests = tried(attacks, true)?.1;
+    let ended = tests.into_iter().flat_map(|all| all.into_inner().expect("no panic")).collect();
+    order::keep(Path::new("target/weaken"), &ended, |mistake| attacks[mistake - 1].name.clone())
+}
+
+type Tried = (Vec<switch::Outcome>, Option<Mutex<BTreeMap<usize, Vec<Ended>>>>);
+
+fn tried(attacks: &[Attack], is_whole: bool) -> Result<Tried> {
     if attacks.is_empty() {
-        return Ok("ok: no changed code to weaken".into());
+        return Err("no changed code to weaken".into());
     }
     let stale = stale(attacks);
     if !stale.is_empty() {
@@ -131,44 +240,15 @@ pub fn weaken(attacks: &[Attack]) -> Result<String> {
     }
     let near = near::all()?;
     fs::create_dir_all(copy.join("target"))?;
-    let limit = OnceLock::new();
-    let test = |mistake: usize| -> Result<switch::Outcome> {
-        let most = if mistake == 0 { Duration::MAX } else { *limit.get().unwrap_or(&Duration::MAX) };
-        let said_at = copy.join(format!("target/said-{mistake}"));
-        let (said, start) = (fs::File::create(&said_at)?, Instant::now());
-        let mut command = cargo(copy, &near, &ship::TEST);
-        let _scratch = Scratch::new(copy, mistake, &mut command)?;
-        command.env(switch::SWITCH, mistake.to_string());
-        let mut running = command.process_group(0).stdout(said.try_clone()?).stderr(said).spawn()?;
-        let status = loop {
-            if let Some(status) = running.try_wait()? {
-                break status;
-            }
-            let said = if most < Duration::MAX { fs::read_to_string(&said_at)? } else { String::new() };
-            let is_noticed = said.contains(" ... FAILED\n");
-            if is_noticed || start.elapsed() > most {
-                Command::new("kill")
-                    .args(["-KILL", "--", &format!("-{}", running.id())])
-                    .stderr(Stdio::null())
-                    .status()?;
-                let status = running.wait()?;
-                if is_noticed {
-                    break status;
-                }
-                return Ok((false, format!("no end after {} s", most.as_secs())));
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
-        let said = fs::read_to_string(&said_at)?;
-        let failed = said.lines().filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... FAILED"));
-        let failed: Vec<&str> = failed.collect();
-        let why = cause(&said);
-        if mistake == 0 {
-            _ = limit.set(start.elapsed() * 3 + Duration::from_secs(20));
+    for entry in fs::read_dir(copy.join("target"))? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with("said-") {
+            fs::remove_file(entry.path())?;
         }
-        Ok((status.success(), if failed.is_empty() { why } else { failed.join(", ") }))
-    };
-    let (mut lines, mut missed, mut skipped) = (Vec::new(), 0, 0);
+    }
+    let ended = is_whole.then(Mutex::default);
+    let tests = Tests { copy, near: &near, limit: OnceLock::new(), first: OnceLock::new(), ended };
+    let test = |mistake: usize| tests.outcome(mistake);
     let map = Map::load().ok();
     let build = || switch::errors(copy, &near);
     let mut results = match &map {
@@ -186,7 +266,15 @@ pub fn weaken(attacks: &[Attack]) -> Result<String> {
         put(&attack.file, text.as_bytes())?;
         results.insert(at, result?);
     }
-    for (attack, result) in attacks.iter().zip(results.into_values()) {
+    Ok((results.into_values().collect(), tests.ended))
+}
+
+pub fn weaken(attacks: &[Attack]) -> Result<String> {
+    if attacks.is_empty() {
+        return Ok("ok: no changed code to weaken".into());
+    }
+    let (mut lines, mut missed, mut skipped) = (Vec::new(), 0, 0);
+    for (attack, result) in attacks.iter().zip(tried(attacks, false)?.0) {
         match judged(attack, &result) {
             None => skipped += 1,
             Some((is_missed, line)) => {
@@ -258,6 +346,18 @@ mod tests {
         ] {
             let result = (passed, why.to_string());
             assert_eq!((judged(&written, &result), judged(&made, &result)), (of_written, of_made), "{why}");
+        }
+        let first = ["tests::first".to_string()];
+        for (noticed, runs) in [("tests::first", 1), ("tests::last", 2), ("", 2)] {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let run = |only: &[String]| {
+                asked.borrow_mut().push(only.len());
+                let is_run = only.is_empty() || only.iter().any(|test| test == noticed);
+                Ok((noticed.is_empty() || !is_run, noticed.to_string()))
+            };
+            let result = in_order(&first, &run).unwrap();
+            assert_eq!(judged(&made, &result).unwrap().0, noticed.is_empty(), "{noticed}");
+            assert_eq!(asked.take(), [1, 0][..runs]);
         }
     }
 
