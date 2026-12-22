@@ -337,6 +337,14 @@ fn index(folders: &[(&str, PathBuf)]) {
     }
 }
 
+// While this is open, `cargo formal clean` leaves the folder of builds around it alone.
+fn held(folder: &Path) -> fs::File {
+    fs::create_dir_all(folder).unwrap();
+    let lock = fs::File::create(folder.join(".cargo-measurement-lock")).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
 fn percentile(times: &mut [u128], percent: usize) -> u128 {
     times.sort_unstable();
     times[(times.len() * percent).div_ceil(100).max(1) - 1]

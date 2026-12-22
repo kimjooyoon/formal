@@ -25,6 +25,7 @@ struct Function {
 
 pub struct Workspace {
     pub root: PathBuf,
+    _held: fs::File,
     pub texts: BTreeMap<(&'static str, String), String>,
 }
 
@@ -51,7 +52,7 @@ pub fn workspace() -> Option<Workspace> {
         }
     }
     fs::write(root.join("cache/formal/builds"), known).unwrap();
-    Some(Workspace { root, texts })
+    Some(Workspace { _held: held(&root), root, texts })
 }
 
 pub fn named(line: &str) -> Option<&str> {

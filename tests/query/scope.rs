@@ -380,6 +380,7 @@ fn scopes_of_pinned_commits() {
         return;
     };
     let root = here.join("target/pinned");
+    let _held = held(&root);
     for one in &PINNED {
         checked_out(&root, around, one);
         let folder = root.join(one.repo);
@@ -444,4 +445,6 @@ fn scopes_of_pinned_commits() {
             Err(why) => println!("answered scope.{}.time = {why}", one.name),
         }
     }
+    // Gigabytes, which would soon cost this repository all its builds.
+    fs::remove_dir_all(root.join("build")).unwrap();
 }
