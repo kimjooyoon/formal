@@ -1,6 +1,7 @@
 mod boundary;
 mod budget;
 mod fresh;
+mod index;
 mod layouts;
 mod real;
 mod symbols;

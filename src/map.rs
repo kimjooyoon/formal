@@ -3,7 +3,8 @@ mod verify;
 
 use serde::Serialize;
 #[cfg(test)]
-use serde_json::{Value, json};
+use serde_json::Value;
+use serde_json::json;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -12,7 +13,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::{Result, builds, docs, files, git, measure, mutants, near, output, rules, ship, worktree, write};
 
@@ -58,6 +59,25 @@ pub struct Map {
     marks: OnceLock<bundle::Marks>,
     read: bundle::Files,
     own: Option<String>,
+    spent: Spent,
+}
+
+// Microseconds since the last `phases`, and what was read and built for them.
+#[derive(Default, Serialize)]
+struct Spent {
+    check: u64,
+    sources: u64,
+    index: u64,
+    read: u64,
+    answer: u64,
+    write: u64,
+    answers: u64,
+    bytes: u64,
+    indexed: BTreeMap<String, u64>,
+}
+
+fn micros(since: Instant) -> u64 {
+    since.elapsed().as_micros() as u64
 }
 
 const SHOWN: usize = 8;
@@ -499,18 +519,32 @@ impl Map {
         for line in input.lines() {
             let line = line?;
             let key = line.trim();
+            if key == "phases" {
+                serde_json::to_writer(&mut output, &json!({"answer":std::mem::take(&mut self.spent)}))?;
+                output.write_all(b"\n")?;
+                output.flush()?;
+                continue;
+            }
+            let start = Instant::now();
+            let ready = |spent: &Spent| spent.sources + spent.index + spent.read;
+            let before = ready(&self.spent);
             if self.refresh() {
                 recent.clear();
             }
+            self.spent.check += micros(start);
+            let start = Instant::now();
             if let Some(bytes) = recent.get(key) {
                 output.write_all(bytes)?;
                 output.flush()?;
+                self.spent.answers += 1;
+                self.spent.write += micros(start);
                 continue;
             }
             let row = match self.reply(key) {
                 Ok(answer) => Row::Answer(answer),
                 Err(error) => Row::Error(error.to_string()),
             };
+            let answered = micros(start);
             output.get_mut().sent = false;
             serde_json::to_writer(&mut output, &row)?;
             output.write_all(b"\n")?;
@@ -524,6 +558,9 @@ impl Map {
                 recent.insert(key.to_owned(), output.buffer().to_vec());
             }
             output.flush()?;
+            self.spent.answers += 1;
+            self.spent.answer += answered.saturating_sub(ready(&self.spent) - before);
+            self.spent.write += micros(start) - answered;
         }
         Ok(String::new())
     }
@@ -609,8 +646,8 @@ impl Map {
     fn refresh(&mut self) -> bool {
         let stale = !self.read.are_fresh();
         if stale {
-            let (folders, own) = (std::mem::take(&mut self.folders), self.own.take());
-            *self = Self { folders, own, deferred: true, ..Self::default() };
+            let Self { folders, own, spent, .. } = std::mem::take(self);
+            *self = Self { folders, own, spent, deferred: true, ..Self::default() };
         }
         stale
     }
@@ -631,14 +668,26 @@ impl Map {
         if missing {
             let here = Path::new(".").canonicalize()?;
             let folders: Vec<_> = self.folders.values().cloned().collect();
+            let start = Instant::now();
             let sources = near::sources(&folders)?;
+            self.spent.sources += micros(start);
+            let start = Instant::now();
             let indexes =
                 ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources, summary)).collect())
                     .map_err(|errors| {
                         let errors = errors.to_string();
                         errors.lines().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join("; ")
                     })?;
-            *self = Self { own: self.own.take(), ..Self::read(&here, &folders, indexes, summary)? };
+            self.spent.index += micros(start);
+            let (mut files, start) = (Vec::new(), Instant::now());
+            for (folder, (file, built)) in folders.iter().zip(indexes) {
+                self.spent.bytes += file.metadata()?.len();
+                self.spent.indexed.extend(built.map(|time| (called(folder), time)));
+                files.push(file);
+            }
+            let map = Self::read(&here, &folders, files, summary)?;
+            self.spent.read += micros(start);
+            *self = Self { own: self.own.take(), spent: std::mem::take(&mut self.spent), ..map };
         }
         Ok(missing)
     }
@@ -1227,9 +1276,12 @@ const PREVIOUS: &str = "target/map.previous.scip";
 const PREVIOUS_STATE: &str = "target/map.previous.state";
 const SETTINGS: &str = "target/map.json";
 
-fn index(folder: &Path, near: &near::Sources, summary: bool) -> Result<fs::File> {
+// The index, and the time it took if it had to be built.
+fn index(folder: &Path, near: &near::Sources, summary: bool) -> Result<(fs::File, Option<u64>)> {
     let (settings, state) = near::seen(folder, near)?;
-    index_for(folder, &state, summary, |path| {
+    let mut built = None;
+    let file = index_for(folder, &state, summary, |path| {
+        let start = Instant::now();
         let mut config: serde_json::Value = serde_json::from_str(&settings)?;
         if summary {
             config["cargo"]["noDeps"] = true.into();
@@ -1247,8 +1299,10 @@ fn index(folder: &Path, near: &near::Sources, summary: bool) -> Result<fs::File>
         if near::seen(folder, &now)? != (settings, state.clone()) {
             return Err("sources changed during indexing; ask again".into());
         }
+        built = Some(micros(start));
         Ok(())
-    })
+    })?;
+    Ok((file, built))
 }
 
 fn index_for(folder: &Path, state: &str, summary: bool, build: impl FnOnce(&str) -> Result<()>) -> Result<fs::File> {

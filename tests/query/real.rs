@@ -3,6 +3,8 @@ use std::collections::BTreeSet;
 use super::*;
 
 const REPOS: [&str; 5] = ["needs", "deals", "lines", "wtn", "wtn-vpn"];
+// The others use it only to be checked.
+const TOOL: &str = "formal";
 const COMMITS: usize = 10;
 const CASES: usize = 12;
 const ROUNDS: usize = 5;
@@ -21,20 +23,21 @@ struct Function {
     name: String,
 }
 
-struct Workspace {
-    root: PathBuf,
+pub struct Workspace {
+    pub root: PathBuf,
     texts: BTreeMap<(&'static str, String), String>,
 }
 
 // Clones of the sibling repositories as they are committed, so that nobody edits them meanwhile.
-fn workspace() -> Option<Workspace> {
+pub fn workspace() -> Option<Workspace> {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let around = here.ancestors().find(|folder| REPOS.iter().all(|repo| folder.join(repo).join(".git").is_dir()))?;
     let root = here.join("target/workspace");
     fs::create_dir_all(root.join("cache/formal")).unwrap();
     let (mut known, mut texts) = (String::new(), BTreeMap::new());
-    for repo in REPOS {
-        let (from, to) = (around.join(repo), root.join(repo));
+    for repo in REPOS.into_iter().chain([TOOL]) {
+        let from = if repo == TOOL { here.to_path_buf() } else { around.join(repo) };
+        let to = root.join(repo);
         if !to.is_dir() {
             git(&root, &["clone", "-q", "--shared", "--no-checkout", &from.display().to_string(), repo]);
             git(&to, &["remote", "set-url", "origin", git(&from, &["remote", "get-url", "origin"]).trim()]);
@@ -42,7 +45,8 @@ fn workspace() -> Option<Workspace> {
         git(&to, &["fetch", "-q", &from.display().to_string(), "HEAD"]);
         git(&to, &["checkout", "-q", "--force", "--detach", "FETCH_HEAD"]);
         known += &format!("{}\n", to.display());
-        for file in git(&to, &["ls-files", "src", "tests"]).lines().filter(|file| file.ends_with(".rs")) {
+        for file in git(&to, &["ls-files", "src", "tests"]).lines().filter(|file| repo != TOOL && file.ends_with(".rs"))
+        {
             texts.insert((repo, file.to_string()), fs::read_to_string(to.join(file)).unwrap());
         }
     }
@@ -57,7 +61,7 @@ fn named(line: &str) -> Option<&str> {
 }
 
 impl Workspace {
-    fn open(&self) -> Session {
+    pub fn open(&self) -> Session {
         Session::open(&self.root.join("wtn"), &[("XDG_CACHE_HOME", self.root.join("cache").display().to_string())])
     }
 
