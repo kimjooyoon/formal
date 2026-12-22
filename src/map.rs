@@ -217,7 +217,12 @@ impl Map {
         let mut unindexed = files.clone();
         let mut from = Vec::new();
         if !files.is_empty() {
-            self.ensure_index()?;
+            let fallback = !deleted.is_empty()
+                || files.iter().any(|path| {
+                    path.split_once('/')
+                        .is_some_and(|(_, file)| file.starts_with("tools/") || file == "spec/graph.json")
+                });
+            self.ensure_index(fallback)?;
             for (at, node) in self.nodes.iter().enumerate() {
                 let file = format!("{}/{}", node.repo, node.file);
                 if files.contains(&file) && !deleted.contains(&file) {
@@ -225,6 +230,10 @@ impl Map {
                     unindexed.remove(&file);
                 }
             }
+        }
+        if self.deferred && !files.is_empty() && unindexed.is_empty() {
+            self.ensure_index(false)?;
+            return self.pending();
         }
         let mut plan = self.plan(unindexed.is_empty().then_some(from.as_slice()), true);
         plan.graph_ids = crate::graph::affected(&self.folders, &files);
@@ -438,7 +447,7 @@ impl Map {
         if words.as_slice() == ["checks"] {
             return self.pending().map(Answer::Plan);
         }
-        self.ensure_index()?;
+        self.ensure_index(false)?;
         match words.as_slice() {
             ["find", words @ ..] if !words.is_empty() => self.find(words).map(Answer::Text),
             ["show", names @ ..] if !names.is_empty() => self.show(names).map(Answer::Text),
@@ -564,23 +573,23 @@ impl Map {
 
     pub fn load() -> Result<Self> {
         let mut map = Self::workspace()?;
-        map.ensure_index()?;
+        map.ensure_index(false)?;
         Ok(map)
     }
 
-    fn ensure_index(&mut self) -> Result<()> {
-        if self.deferred {
+    fn ensure_index(&mut self, summary: bool) -> Result<()> {
+        if self.deferred && (!summary || self.nodes.is_empty()) {
             let here = Path::new(".").canonicalize()?;
             let folders: Vec<_> = self.folders.values().cloned().collect();
             let sources = near::sources(&folders)?;
             let indexes = ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources)).collect())?;
-            *self = Self::read(&here, &folders, indexes)?;
+            *self = Self::read(&here, &folders, indexes, summary)?;
         }
         Ok(())
     }
 
-    fn read(here: &Path, folders: &[PathBuf], indexes: Vec<fs::File>) -> Result<Self> {
-        let mut map = Self { here: called(here), ..Self::default() };
+    fn read(here: &Path, folders: &[PathBuf], indexes: Vec<fs::File>, summary: bool) -> Result<Self> {
+        let mut map = Self { deferred: summary, here: called(here), ..Self::default() };
         let (mut ids, mut uses) = (HashMap::new(), Uses::new());
         assert_eq!(folders.len(), indexes.len());
         for (folder, file) in folders.iter().zip(indexes) {
@@ -591,6 +600,9 @@ impl Map {
         for folder in folders {
             let repo = called(folder);
             map.specs(&repo, folder, &mut ids, &mut uses)?;
+        }
+        if summary {
+            return Ok(map);
         }
         map.users = vec![BTreeSet::new(); map.nodes.len()];
         for (used, users) in uses {
@@ -634,7 +646,7 @@ impl Map {
             for found in of(2).filter_map(Occurrence::read) {
                 if found.is_definition {
                     definitions.push((found.symbol, found.inside));
-                } else {
+                } else if !self.deferred {
                     references.push((found.symbol, found.line, found.column));
                 }
             }
@@ -667,7 +679,8 @@ impl Map {
                     symbol
                 }
             };
-            let mut owners = vec![None; lines.len() + 1];
+            let before = self.nodes.len();
+            let mut owners = if self.deferred { Vec::new() } else { vec![None; lines.len() + 1] };
             for (symbol, inside) in definitions {
                 let Some(inside) = inside else { continue };
                 let symbol = local(symbol);
@@ -679,7 +692,24 @@ impl Map {
                 }
                 let above = lines[..inside.start() - 1].iter().rev().take_while(|line| is_above(line.trim()));
                 let whole = inside.start() - above.count()..=*inside.end();
-                let text = lines[whole.start() - 1..*whole.end().min(&lines.len())].join("\n");
+                let source = &lines[whole.start() - 1..*whole.end().min(&lines.len())];
+                if self.deferred {
+                    let header = source.iter().map(|s| s.trim()).take_while(|s| is_above(s));
+                    let test = header.clone().any(|s| s == "#[test]");
+                    if test || self.nodes.len() == before {
+                        self.add(Node {
+                            repo: repo.into(),
+                            file: file.clone(),
+                            lines: whole,
+                            name: if test { shown(&symbol) } else { String::new() },
+                            text: if test { header.collect::<Vec<_>>().join("\n") } else { String::new() },
+                            about: String::new(),
+                            kind: if test { Kind::Test } else { Kind::Code },
+                        });
+                    }
+                    continue;
+                }
+                let text = source.join("\n");
                 let about = start(&text).filter_map(|line| line.strip_prefix("///")).map(str::trim);
                 let about = about.collect::<Vec<_>>().join(" ");
                 let name = shown(&symbol);
@@ -1609,9 +1639,13 @@ it_is_small = omega
         write(folders[0].join(INDEX), &index.concat());
         write(folders[1].join("src/lib.rs"), UPPER.as_bytes());
         write(folders[1].join(INDEX), &indexed("src/lib.rs", UPPER, &upper));
-        let map =
-            Map::read(&folders[1], &folders, folders.iter().map(|p| fs::File::open(p.join(INDEX)).unwrap()).collect())
-                .unwrap();
+        let map = Map::read(
+            &folders[1],
+            &folders,
+            folders.iter().map(|p| fs::File::open(p.join(INDEX)).unwrap()).collect(),
+            false,
+        )
+        .unwrap();
         (around, map)
     }
 
@@ -1710,8 +1744,9 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
             ],
         );
         fs::write(folder.join(INDEX), index).unwrap();
-        let map = Map::read(&folder, std::slice::from_ref(&folder), vec![fs::File::open(folder.join(INDEX)).unwrap()])
-            .unwrap();
+        let map =
+            Map::read(&folder, std::slice::from_ref(&folder), vec![fs::File::open(folder.join(INDEX)).unwrap()], false)
+                .unwrap();
         let tests = |file: &str| {
             let run = map.nodes.iter().position(|n| n.file == file && n.name == "run").unwrap();
             map.all_users(&[run])
@@ -1809,6 +1844,59 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         map.query(questions.as_bytes(), &mut sink).unwrap();
         assert_eq!(sink.ends, ends);
         assert!(sink.bytes == expected);
+    }
+
+    #[test]
+    fn fallback_keeps_all_tests_and_upgrades_for_named_queries() {
+        let (around, _) = example("fallback-summary");
+        let folders = ["lower", "upper"].map(|name| around.join(name));
+        let extra = format!("#[test]\n{}\nfn rate() {{}}\nfn helper() {{}}", measure::MARK);
+        let integration = "tests/price.rs";
+        fs::create_dir_all(folders[1].join("tests")).unwrap();
+        fs::write(folders[1].join(integration), &extra).unwrap();
+        let mut index = fs::read(folders[1].join(INDEX)).unwrap();
+        index.extend(indexed(
+            integration,
+            &extra,
+            &[("upper 0.1.0 rate().", "fn rate", true), ("upper 0.1.0 helper().", "fn helper", true)],
+        ));
+        fs::write(folders[1].join(INDEX), index).unwrap();
+        for folder in &folders {
+            git(folder, &["init", "-q"]).unwrap();
+            git(folder, &["remote", "add", "origin", &format!("https://example.org/{}", called(folder))]).unwrap();
+            fs::write(folder.join("Cargo.lock"), "").unwrap();
+            fs::write(folder.join(".gitignore"), "/target/\n").unwrap();
+            git(folder, &["add", "."]).unwrap();
+            git(folder, &["-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-qm", "base"]).unwrap();
+        }
+        let marker = folders[0].join("spec/graph.json");
+        fs::write(&marker, "{}").unwrap();
+        fs::write(folders[0].join("src/lib.rs"), format!("{LOWER}\n")).unwrap();
+        let sources = near::sources(&folders).unwrap();
+        for folder in &folders {
+            fs::write(folder.join(INDEXED), near::seen(folder, &sources).unwrap().1).unwrap();
+        }
+        let mut full = Map::read(
+            &folders[1],
+            &folders,
+            folders.iter().map(|p| fs::File::open(p.join(INDEX)).unwrap()).collect(),
+            false,
+        )
+        .unwrap();
+        let mut lazy = Map { folders: full.folders.clone(), deferred: true, ..Default::default() };
+        let expected = full.answer("checks").unwrap();
+        assert_eq!(expected["unindexed"], json!(["lower/spec/graph.json"]));
+        assert_eq!(expected["integration_files"], json!(["upper/tests/price.rs"]));
+        assert_eq!(expected["measurements"].as_array().unwrap().len(), 1);
+        assert_eq!(lazy.answer("checks").unwrap(), expected);
+        assert!(lazy.deferred && lazy.users.is_empty() && lazy.nodes.len() < full.nodes.len());
+        assert_eq!(lazy.answer("checks").unwrap(), expected);
+        fs::remove_file(marker).unwrap();
+        assert_eq!(lazy.answer("checks").unwrap(), full.answer("checks").unwrap());
+        assert!(!lazy.deferred);
+        assert_eq!(lazy.answer("checks fee").unwrap(), full.answer("checks fee").unwrap());
+        assert_eq!(lazy.answer("show fee").unwrap(), full.answer("show fee").unwrap());
+        fs::remove_dir_all(around).unwrap();
     }
 
     #[test]
