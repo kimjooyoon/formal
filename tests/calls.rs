@@ -113,6 +113,33 @@ fn a_mistake_that_no_test_notices_is_no_failed_call() {
 }
 
 #[test]
+fn what_is_committed_but_not_published_is_tested() {
+    let place = Place::new("local");
+    let origin = place.0.join("origin/here");
+    let bare = Command::new("git").args(["clone", "-q", "--bare"]).arg(place.here()).arg(&origin).status().unwrap();
+    assert!(bare.success());
+    place.git(&["remote", "set-url", "origin", &origin.display().to_string()]);
+    assert_eq!(place.call(&["local"]), (true, "ok: nothing unpublished".into()));
+    let code = |least: u8| {
+        let text = format!(
+            "pub fn less(a: u8) -> bool {{\n    a < {least}\n}}\n\n#[test]\nfn one() {{\n    assert!(less(1));\n}}\n"
+        );
+        fs::write(place.here().join("src/lib.rs"), text).unwrap();
+        place.commit();
+    };
+    code(1);
+    let (done, said) = place.call(&["local"]);
+    assert!(!done && said.contains("test one ... FAILED"), "{said}");
+    code(3);
+    let (done, said) = place.call(&["local"]);
+    assert!(done && said.starts_with("here ok: "), "{said}");
+    place.git(&["push", "-q", "origin", "main"]);
+    assert_eq!(place.call(&["local"]), (true, "ok: nothing unpublished".into()));
+    place.git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert!(place.call(&["local"]).1.starts_with("here ok"), "nothing is known to be published");
+}
+
+#[test]
 fn ci_waits_once_for_each_pushed_commit() {
     let place = Place::new("ci");
     let first = place.call(&["ci"]);

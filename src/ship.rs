@@ -168,9 +168,14 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
 pub fn local() -> Result<String> {
     let mut changed = Vec::new();
     for folder in around()? {
-        if !git(&folder, &["status", "--short"])?.is_empty() {
+        // Without the branch of origin nothing is known to be published.
+        let ahead = git(&folder, &["rev-list", "-1", &format!("origin/{}..HEAD", rules::BASE_BRANCH)]);
+        if !git(&folder, &["status", "--short"])?.is_empty() || ahead.map_or(true, |commit| !commit.is_empty()) {
             changed.push(folder);
         }
+    }
+    if changed.is_empty() {
+        return Ok("ok: nothing unpublished".into());
     }
     let all = family(&changed)?.concat();
     let test = |folder: &PathBuf| Ok(format!("{} {}", package(folder)?, near::test(folder, &all)?));
