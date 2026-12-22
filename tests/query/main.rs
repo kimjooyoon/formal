@@ -5,6 +5,7 @@ mod handoff;
 mod index;
 mod layouts;
 mod real;
+mod scope;
 mod symbols;
 mod worktree;
 
