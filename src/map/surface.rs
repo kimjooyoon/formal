@@ -31,10 +31,16 @@ pub(super) fn of(folder: &Path, code: &str) -> Result<String> {
         return Ok(surface.into());
     }
     let files = tracked(folder)?;
-    // Code that runs while others are built can be noticed in any part.
-    let mut is_built = files.iter().any(|file| file.ends_with("build.rs"));
-    for file in files.iter().filter(|file| file.ends_with("Cargo.toml")) {
-        is_built |= fs::read_to_string(folder.join(file))?.contains("proc-macro");
+    // Code that runs while others are built can be noticed in any part, unless it only sets variables.
+    let mut is_built = false;
+    for file in &files {
+        let read = || fs::read_to_string(folder.join(file));
+        if file.ends_with("Cargo.toml") {
+            let text = read()?;
+            is_built |= ["proc-macro", "build-dependencies"].iter().any(|word| text.contains(word));
+        } else if file.ends_with("build.rs") {
+            is_built |= !only_sets_variables(&read()?);
+        }
     }
     let mut seen = Vec::new();
     for file in files {
@@ -47,7 +53,7 @@ pub(super) fn of(folder: &Path, code: &str) -> Result<String> {
         let read = || Ok::<_, std::io::Error>(String::from_utf8_lossy(&fs::read(folder.join(&file))?).into_owned());
         let text = if file.ends_with(".rs") {
             let text = read()?;
-            if is_built { text } else { surface(&text).unwrap_or(text) }
+            if is_built || file.ends_with("build.rs") { text } else { surface(&text).unwrap_or(text) }
         } else if file.ends_with("Cargo.lock") {
             let lock = read()?;
             lock.split("[[package]]").filter(|package| !package.contains("\nsource = \"git+")).collect()
@@ -64,6 +70,13 @@ pub(super) fn of(folder: &Path, code: &str) -> Result<String> {
         write(&kept, format!("{key} {surface}"))?;
     }
     Ok(surface)
+}
+
+fn only_sets_variables(script: &str) -> bool {
+    let said = script.split("cargo:").skip(1).map(|said| said.trim_start_matches(':'));
+    let is_plain = |said: &str| ["rerun-if-", "rustc-env="].iter().any(|plain| said.starts_with(plain));
+    let others = ["OUT_DIR", "write", "create", "copy", "Command", "include", "macro", "unsafe", "print!", "cfg"];
+    said.into_iter().all(is_plain) && !others.iter().any(|other| script.contains(other))
 }
 
 // Leaves out what another crate can't notice: comments, tests, private functions and the bodies of functions.
@@ -297,6 +310,16 @@ pub const fn fixed() -> usize { 3 }
 #[cfg(test)]
 mod tests { #[test] fn one() { assert!(true) } }
 "##;
+
+    #[test]
+    fn a_build_script_that_can_add_names_is_no_plain_one() {
+        let plain = "fn main() { println!(\"cargo::rerun-if-changed=src\"); println!(\"cargo::rustc-env=SOURCE=1\"); }";
+        assert!(only_sets_variables(plain));
+        for other in ["cargo::rustc-cfg=fast", "cargo:rustc-link-lib=z"] {
+            assert!(!only_sets_variables(&plain.replace("cargo::rustc-env=SOURCE=1", other)), "{other}");
+        }
+        assert!(!only_sets_variables(&format!("{plain} fn more() {{ fs::write(OUT_DIR, code()); }}")));
+    }
 
     #[test]
     fn only_what_another_crate_can_notice_changes_the_surface() {

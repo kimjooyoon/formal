@@ -47,6 +47,8 @@ fn an_edit_indexes_again_only_what_can_see_it() {
         append(&place, &format!("{repo}/Cargo.lock"), used);
         git(&place.0.join(repo), &["commit", "-qam", "use the tool"]);
     }
+    // As the real ones have, which only sets a variable.
+    place.write("lower/build.rs", "fn main() {\n    println!(\"cargo::rustc-env=SOURCE=1\");\n}\n");
     let question = "bundle fees::fee twice alone page0 page1 logs::dup";
     let mut session = place.open();
     session.ask(question);
