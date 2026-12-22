@@ -25,7 +25,7 @@ struct Function {
 
 pub struct Workspace {
     pub root: PathBuf,
-    texts: BTreeMap<(&'static str, String), String>,
+    pub texts: BTreeMap<(&'static str, String), String>,
 }
 
 // Clones of the sibling repositories as they are committed, so that nobody edits them meanwhile.
@@ -54,7 +54,7 @@ pub fn workspace() -> Option<Workspace> {
     Some(Workspace { root, texts })
 }
 
-fn named(line: &str) -> Option<&str> {
+pub fn named(line: &str) -> Option<&str> {
     let (before, rest) = line.split_once("fn ")?;
     let is_start = before.split_whitespace().all(|word| word.starts_with("pub") || ["const", "unsafe"].contains(&word));
     rest.split(['(', '<']).next().filter(|name| is_start && !name.is_empty())

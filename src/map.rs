@@ -1,4 +1,5 @@
 mod bundle;
+mod surface;
 mod verify;
 
 use serde::Serialize;
@@ -15,7 +16,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::{Result, builds, docs, files, git, measure, mutants, near, output, rules, ship, worktree, write};
+use crate::{Result, builds, docs, files, git, measure, mutants, near, output, rules, ship, tracked, worktree, write};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
@@ -669,7 +670,7 @@ impl Map {
             let here = Path::new(".").canonicalize()?;
             let folders: Vec<_> = self.folders.values().cloned().collect();
             let start = Instant::now();
-            let sources = near::sources(&folders)?;
+            let sources = seen_sources(&folders)?;
             self.spent.sources += micros(start);
             let start = Instant::now();
             let indexes =
@@ -685,7 +686,16 @@ impl Map {
                 self.spent.indexed.extend(built.map(|time| (called(folder), time)));
                 files.push(file);
             }
-            let map = Self::read(&here, &folders, files, summary)?;
+            let mut map = Self::read(&here, &folders, files, summary)?;
+            let code = ship::side_by_side(folders.iter().map(|folder| || tracked(folder)).collect())?;
+            for (folder, files) in folders.iter().zip(code) {
+                let is_code = |file: &&String| [".rs", ".toml", ".lock"].iter().any(|end| file.ends_with(end));
+                for file in files.iter().filter(is_code) {
+                    let path = folder.join(file);
+                    // Every build changes the root folder.
+                    if file.contains('/') { map.read.note(&path) } else { map.read.note_file(&path) }
+                }
+            }
             self.spent.read += micros(start);
             *self = Self { own: self.own.take(), spent: std::mem::take(&mut self.spent), ..map };
         }
@@ -699,7 +709,6 @@ impl Map {
         for (folder, file) in folders.iter().zip(indexes) {
             let repo = called(folder);
             map.folders.insert(repo.clone(), folder.clone());
-            ["Cargo.toml", "Cargo.lock"].iter().for_each(|file| map.read.note_file(&folder.join(file)));
             map.code(&repo, folder, std::io::BufReader::new(file), &mut ids, &mut uses)?;
         }
         for folder in folders {
@@ -1276,11 +1285,55 @@ const PREVIOUS: &str = "target/map.previous.scip";
 const PREVIOUS_STATE: &str = "target/map.previous.state";
 const SETTINGS: &str = "target/map.json";
 
+struct Seen {
+    own: near::Sources,
+    by_others: near::Sources,
+}
+
+impl Seen {
+    fn from(&self, folder: &Path) -> near::Sources {
+        let mut seen = self.by_others.clone();
+        seen.insert(folder.into(), self.own[folder].clone());
+        seen
+    }
+}
+
+// Each repository, and what an index of another one can depend on of it. The tool is used only by `tools/`, which
+// is in no index.
+fn seen_sources(folders: &[PathBuf]) -> Result<Seen> {
+    let own = near::sources(folders)?;
+    let mut used = BTreeSet::new();
+    for folder in folders {
+        used.extend(ship::sources(&fs::read_to_string(folder.join("Cargo.lock"))?).into_keys());
+    }
+    let others = own.iter().filter(|(_, (name, _))| used.contains(name));
+    let of = |(folder, (name, code)): (&PathBuf, &(String, String))| {
+        let seen = if name == ship::TOOL { String::new() } else { surface::of(folder, code)? };
+        Ok((folder.clone(), (name.clone(), seen)))
+    };
+    let by_others = ship::side_by_side(others.map(|one| move || of(one)).collect())?.into_iter().collect();
+    Ok(Seen { own, by_others })
+}
+
+// A worktree without an index takes that of its main checkout, if the code is the same.
+fn taken(folder: &Path, state: &str, to: &str) -> Option<()> {
+    let main = folder.parent().filter(|around| around.ends_with(rules::WORKTREE_FOLDER))?.parent()?;
+    let lock = fs::File::open(main.join("target/.cargo-map-lock")).ok()?;
+    lock.try_lock().ok()?;
+    let pairs = [(INDEXED, INDEX), (PREVIOUS_STATE, PREVIOUS)];
+    let is_it = |(key, _): &&(&str, &str)| fs::read_to_string(main.join(key)).is_ok_and(|kept| kept == state);
+    let (_, data) = pairs.iter().find(is_it)?;
+    fs::copy(main.join(data), folder.join(to)).ok().map(|_| ())
+}
+
 // The index, and the time it took if it had to be built.
-fn index(folder: &Path, near: &near::Sources, summary: bool) -> Result<(fs::File, Option<u64>)> {
-    let (settings, state) = near::seen(folder, near)?;
+fn index(folder: &Path, sources: &Seen, summary: bool) -> Result<(fs::File, Option<u64>)> {
+    let (settings, state) = near::seen(folder, &sources.from(folder))?;
     let mut built = None;
     let file = index_for(folder, &state, summary, |path| {
+        if taken(folder, &state, path).is_some() {
+            return Ok(());
+        }
         let start = Instant::now();
         let mut config: serde_json::Value = serde_json::from_str(&settings)?;
         if summary {
@@ -1294,9 +1347,8 @@ fn index(folder: &Path, near: &near::Sources, summary: bool) -> Result<(fs::File
             let why = error.to_string().lines().last().unwrap_or_default().trim().to_string();
             format!("{why}; next: rustup component add rust-analyzer")
         })?;
-        let folders: Vec<_> = near.keys().cloned().collect();
-        let now = near::sources(&folders)?;
-        if near::seen(folder, &now)? != (settings, state.clone()) {
+        let folders: Vec<_> = sources.own.keys().cloned().collect();
+        if near::seen(folder, &seen_sources(&folders)?.from(folder))? != (settings, state.clone()) {
             return Err("sources changed during indexing; ask again".into());
         }
         built = Some(micros(start));
