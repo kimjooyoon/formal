@@ -22,10 +22,58 @@ pub fn measure(name: &str, commit: &str) -> Result<String> {
     git(&["-C", "target/measured", "checkout", "-q", "--force", &commit])?;
     let args = ["test", "--release", name, "--", "--ignored", "--nocapture", "--test-threads=1"];
     let then = near::said(Some(old), &args)?;
-    let before: BTreeMap<&str, f32> = then.lines().filter_map(number).map(|(name, value, _)| (name, value)).collect();
     let now = near::said(None, &args)?;
-    let lines = now.lines().filter_map(number).map(|(name, value, unit)| compare(name, value, unit, before.get(name)));
-    let lines: Vec<String> = lines.chain(answers(&then, &now)).collect();
+    comparison(&then, &now)
+}
+
+fn missing<'a>(kind: &str, remaining: impl Iterator<Item = (&'a str, usize)>) -> Option<String> {
+    let mut total = 0;
+    let mut examples = Vec::new();
+    for (name, n) in remaining.filter(|(_, n)| *n != 0) {
+        total += n;
+        if examples.len() < SHOWN {
+            examples.push(format!("{name} ({n})"));
+        }
+    }
+    (total > 0).then(|| format!("{kind}: {total} missing [{}]", examples.join(", ")))
+}
+
+fn comparison(then: &str, now: &str) -> Result<String> {
+    #[derive(Default)]
+    struct Entry<'a> {
+        baseline: Option<(f32, &'a str)>,
+        old: usize,
+        new: usize,
+        index: usize,
+    }
+    let mut metrics = BTreeMap::<&str, Entry>::new();
+    for (name, value, unit) in then.lines().filter_map(number) {
+        let entry = metrics.entry(name).or_default();
+        entry.old += 1;
+        entry.baseline.get_or_insert((value, unit));
+    }
+    let mut lines = Vec::new();
+    for (name, value, unit) in now.lines().filter_map(number) {
+        let entry = metrics.entry(name).or_default();
+        entry.new += 1;
+        if entry.new == 1 {
+            entry.index = lines.len();
+            lines.push(compare(name, value, unit, entry.baseline));
+        }
+    }
+    for (name, e) in &metrics {
+        if e.old > 1 || e.new > 1 {
+            let warning = format!("{name}: duplicate (before {}, now {})", e.old, e.new);
+            if e.new == 0 {
+                lines.push(warning);
+            } else {
+                lines[e.index] = warning;
+            }
+        }
+    }
+    lines.extend(missing("metrics", metrics.iter().map(|(&name, e)| (name, e.old.saturating_sub(e.new)))));
+    drop(metrics);
+    lines.extend(answers(then, now));
     if lines.is_empty() { Err("nothing is measured here by that name".into()) } else { Ok(lines.join("\n")) }
 }
 
@@ -50,8 +98,9 @@ fn answers(then: &str, now: &str) -> Vec<String> {
             Some(then) => others.push((question, then, now)),
         }
     }
+    let absent = missing("answers", before.iter().map(|(&q, values)| (q, values.len())));
     if same + new + others.len() == 0 {
-        return Vec::new();
+        return absent.into_iter().collect();
     }
     let show = |(question, then, now): &(&str, &str, &str)| {
         let start = then.chars().zip(now.chars()).take_while(|(then, now)| then == now).count().saturating_sub(AROUND);
@@ -61,11 +110,14 @@ fn answers(then: &str, now: &str) -> Vec<String> {
     let count = format!("answers: {same} the same, {} OTHERS, {new} new", others.len());
     let more: Vec<&str> = others.iter().skip(SHOWN).map(|(question, ..)| *question).collect();
     let more = (!more.is_empty()).then(|| format!("and {}", more.join(", ")));
-    std::iter::once(count).chain(others.iter().take(SHOWN).map(show)).chain(more).collect()
+    std::iter::once(count).chain(others.iter().take(SHOWN).map(show)).chain(more).chain(absent).collect()
 }
 
-fn compare(name: &str, value: f32, unit: &str, before: Option<&f32>) -> String {
-    let Some(before) = before else { return format!("{name}: {value} {unit}, new") };
+fn compare(name: &str, value: f32, unit: &str, before: Option<(f32, &str)>) -> String {
+    let Some((before, previous_unit)) = before else { return format!("{name}: {value} {unit}, new") };
+    if unit != previous_unit {
+        return format!("{name}: {value} {unit}, unit changed ({before} {previous_unit})");
+    }
     let verdict = match value - before {
         change if change.abs() <= before.abs() * NOISE => "as before",
         change if change < 0.0 => "better",
@@ -88,17 +140,50 @@ mod tests {
             "test a ... answered audit = {same}6\nanswered next = a = b\nanswered more = 1\nanswered most = 1\nanswered next = c\n"
         );
         let end = &same[..AROUND];
-        let shown = ["answers: 2 the same, 1 OTHERS, 2 new".into(), format!("audit\n  then: {end}5\n  now:  {end}6")];
-        assert_eq!((answers(&then, &now), answers(&then, "measured a 5 ms")), (shown.to_vec(), vec![]));
+        let shown = [
+            "answers: 2 the same, 1 OTHERS, 2 new".into(),
+            format!("audit\n  then: {end}5\n  now:  {end}6"),
+            "answers: 1 missing [gone (1)]".into(),
+        ];
+        assert_eq!(
+            (answers(&then, &now), answers(&then, "measured a 5 ms")),
+            (shown.to_vec(), vec!["answers: 4 missing [audit (1), gone (1), next (2)]".into()])
+        );
         let many = |answer| (0..SHOWN + 2).map(|n| format!("answered q{n} = {answer}\n")).collect::<String>();
         assert_eq!(answers(&many(1), &many(2)).pop(), Some(format!("and q{}, q{}", SHOWN, SHOWN + 1)));
+    }
+
+    #[test]
+    fn missing_and_ambiguous_measurements_have_no_verdict() {
+        let then = "measured time 2 ms\nmeasured rss 40 bytes\nanswered q = yes\nanswered q = yes";
+        let now = "measured time 1500 us\nanswered q = yes";
+        assert_eq!(
+            comparison(then, now).unwrap(),
+            "time: 1500 us, unit changed (2 ms)\nmetrics: 1 missing [rss (1)]\nanswers: 1 the same, 0 OTHERS, 0 new\nanswers: 1 missing [q (1)]"
+        );
+        assert_eq!(comparison(then, "").unwrap(), "metrics: 2 missing [rss (1), time (1)]\nanswers: 2 missing [q (2)]");
+        assert_eq!(comparison("", now).unwrap(), "time: 1500 us, new\nanswers: 0 the same, 0 OTHERS, 1 new");
+        let duplicate = "measured time 2 ms\nmeasured time 3 ms";
+        assert_eq!(
+            comparison(duplicate, "measured time 3 ms").unwrap(),
+            "time: duplicate (before 2, now 1)\nmetrics: 1 missing [time (1)]"
+        );
+        assert_eq!(
+            comparison(duplicate, "").unwrap(),
+            "time: duplicate (before 2, now 0)\nmetrics: 2 missing [time (2)]"
+        );
+        assert_eq!(comparison("", duplicate).unwrap(), "time: duplicate (before 0, now 2)");
+        assert_eq!(
+            comparison("measured a 4 ms\nmeasured b 4 ms", "measured b 3 ms\nmeasured a 5 ms").unwrap(),
+            "b: 3 ms, as before (4)\na: 5 ms, as before (4)"
+        );
     }
 
     #[test]
     fn numbers_are_found_and_compared() {
         assert_eq!(number("test tests::speed ... measured next.ms 5.5 ms"), Some(("next.ms", 5.5, "ms")));
         assert_eq!((number("measured next.ms fast ms"), number("test tests::speed ... ok")), (None, None));
-        let verdict = |value| compare("a", value, "ms", Some(&10.0));
+        let verdict = |value| compare("a", value, "ms", Some((10.0, "ms")));
         assert_eq!((verdict(5.0).as_str(), verdict(13.0).as_str()), ("a: 5 ms, better (10)", "a: 13 ms, WORSE (10)"));
         assert!(verdict(12.0).contains("as before") && compare("a", 1.0, "ms", None).ends_with("new"));
     }

@@ -14,6 +14,13 @@ pub fn run(name: &str, args: &[&str]) -> Result<()> {
     let config = fs::read_to_string(root.join(".cargo/config.toml"))?;
     let alias = |line: &str| line.strip_prefix(&format!("{name} = \""))?.strip_suffix('"').map(str::to_string);
     let Some(alias) = config.lines().find_map(alias) else { return Ok(()) };
+    if ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+        || root.join("build.rs").exists()
+    {
+        return Err(Command::new("cargo").arg(name).args(args).exec().into());
+    }
     let words: Vec<&str> = alias.split(' ').collect();
     let ["run", "--quiet", "--release", "--package", package, "--", ref first @ ..] = words[..] else {
         return Err(Command::new("cargo").arg(name).args(args).exec().into());
@@ -21,27 +28,43 @@ pub fn run(name: &str, args: &[&str]) -> Result<()> {
     let program = root.join("target/release").join(package);
     let known = program.with_extension("fast");
     let is_known = |state: &String| fs::read_to_string(&known).is_ok_and(|known| known == *state);
-    if !state(root, &program, SystemTime::now()).as_ref().is_some_and(is_known) {
+    if !state(root, &program, SystemTime::now(), false).as_ref().is_some_and(is_known) {
         let start = SystemTime::now();
         let mut build = Command::new("cargo");
         build.args(["build", "--quiet", "--release", "--package", package]).current_dir(root);
-        if std::env::var_os("CARGO_TARGET_DIR").is_some() || !build.status()?.success() {
+        if !build.status()?.success() {
             return Err(Command::new("cargo").arg(name).args(args).exec().into());
         }
-        if let Some(state) = state(root, &program, start) {
+        if let Some(state) = state(root, &program, start, true) {
             fs::write(&known, state)?;
         }
     }
     Err(Command::new(program).args(first).args(args).exec().into())
 }
 
-fn state(root: &Path, program: &Path, start: SystemTime) -> Option<String> {
+fn external_env(source: &str) -> bool {
+    source.match_indices("env").any(|(i, _)| {
+        let rest = source[i + 3..].trim_start();
+        rest.starts_with('/') || rest.starts_with('!') && !rest.starts_with("!(\"CARGO_PKG_VERSION\")")
+    })
+}
+
+fn state(root: &Path, program: &Path, start: SystemTime, publishing: bool) -> Option<String> {
     let mut seen = Vec::new();
     let built_from = fs::read_to_string(program.with_extension("d")).ok()?;
-    let code = built_from.lines().next()?.split_once(": ").map_or("", |(_, files)| files);
+    let (_, code) = built_from.lines().next()?.split_once(": ")?;
+    if code.is_empty() {
+        return None;
+    }
     let code = code.replace("\\ ", "\0");
     let files = code.split(' ').filter(|file| !file.is_empty()).map(|file| root.join(file.replace('\0', " ")));
     for file in files.chain(SETUP.map(|file| root.join(file))) {
+        if publishing
+            && file.extension().is_some_and(|ext| ext == "rs")
+            && external_env(&fs::read_to_string(&file).ok()?)
+        {
+            return None;
+        }
         match fs::metadata(&file) {
             Ok(about) if about.modified().ok()? > start => return None,
             Ok(about) => seen.push((file, Some((about.len(), about.modified().ok()?)))),
@@ -49,7 +72,7 @@ fn state(root: &Path, program: &Path, start: SystemTime) -> Option<String> {
         }
     }
     let about = fs::metadata(program).ok()?;
-    Some(digest((seen, about.len(), about.modified().ok()?)))
+    Some(digest(("fast-v2", seen, about.len(), about.modified().ok()?)))
 }
 
 #[cfg(test)]
@@ -66,18 +89,18 @@ mod tests {
         fs::write(&code, "code")?;
         fs::write(root.join("program.d"), format!("program: {}\n", code.display().to_string().replace(' ', "\\ ")))?;
         let later = || SystemTime::now() + Duration::from_secs(9);
-        let mut states = vec![state(&root, &program, later())];
-        assert!(states[0].is_some() && states[0] == state(&root, &program, later()));
+        let mut states = vec![state(&root, &program, later(), true)];
+        assert!(states[0].is_some() && states[0] == state(&root, &program, later(), true));
         for file in ["a b.rs", "Cargo.lock", "Cargo.toml", "tools/Cargo.toml", "program"] {
             fs::write(root.join(file), format!("changed {file}"))?;
-            let new = state(&root, &program, later());
+            let new = state(&root, &program, later(), true);
             assert!(new.is_some() && !states.contains(&new), "{file}");
             states.push(new);
         }
         fs::remove_file(&code)?;
-        assert!(!states.contains(&state(&root, &program, later())), "a file that is gone");
+        assert!(!states.contains(&state(&root, &program, later(), true)), "a file that is gone");
         fs::write(&code, "code")?;
-        assert_eq!(state(&root, &program, SystemTime::now() - Duration::from_secs(9)), None);
+        assert_eq!(state(&root, &program, SystemTime::now() - Duration::from_secs(9), true), None);
         Ok(fs::remove_dir_all(root)?)
     }
 }

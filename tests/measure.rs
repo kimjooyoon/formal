@@ -64,5 +64,15 @@ fn what_got_worse_is_seen() {
     commit(&here);
     ours(0);
     assert_eq!(measure(), "cost: 10 ms, better (20)");
+    let fixture = |text: &str| {
+        fs::write(here.join("src/lib.rs"), format!("#[test] #[ignore] fn cost() {{println!({text:?})}}")).unwrap()
+    };
+    fixture("measured wake 2 ms\nmeasured rss 40 bytes\nanswered q = yes\nanswered q = yes");
+    commit(&here);
+    fixture("measured wake 1500 us\nanswered q = yes");
+    assert_eq!(
+        measure(),
+        "wake: 1500 us, unit changed (2 ms)\nmetrics: 1 missing [rss (1)]\nanswers: 1 the same, 0 OTHERS, 0 new\nanswers: 1 missing [q (1)]"
+    );
     fs::remove_dir_all(&around).unwrap();
 }
