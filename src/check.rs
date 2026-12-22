@@ -135,7 +135,12 @@ fn ask(path: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn z3(model: &str) -> Result<String> {
+    #[cfg(test)]
+    ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut z3 = Command::new(setup::Z3)
         .args(["-smt2", "-in"])
         .stdin(Stdio::piped())
@@ -201,4 +206,59 @@ fn unsupported_or_ambiguous_models_are_rejected() {
         assert!(error.to_string().contains("byte"), "{commands}: {error}");
     }
     assert!(query("(assert true)(check-sat)").is_err());
+}
+
+#[test]
+fn contradictory_premises_are_rejected_however_they_are_written() {
+    if !Path::new(setup::Z3).exists() {
+        return println!("no {}", setup::Z3);
+    }
+    let folder = crate::tests::folder("premises");
+    let path = folder.join("model.smt2").display().to_string();
+    let asked = |text: String| {
+        fs::write(&path, text).unwrap();
+        ask(&path).map_err(|e| e.to_string())
+    };
+    for gap in ["", "\n", "\n  ", "\n\t", "\r\n", "\r\n\t", "\n; (assert true) (check-sat)\n"] {
+        for end in [" ", "\n    ", "\r\n\t"] {
+            let model = |premise: &str| {
+                format!(
+                    "(set-info :status unsat){gap}(declare-const people Int){gap}(assert (and (>= people 0) (< people 5000))){gap}(assert {premise}){gap}(assert{end}(>= (* 2 (+ (* 40 people) (* 50 people))) 900000)){gap}(check-sat)"
+                )
+            };
+            assert_eq!(asked(model("(< people 4000)")), Ok(()), "{gap:?} {end:?}");
+            let error = asked(model("(< people 0)")).unwrap_err();
+            assert!(error.contains("the premises alone are unsat"), "{gap:?} {end:?}: {error}");
+        }
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn models() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const ROUNDS: usize = 10;
+    let wtn = crate::worktree::main_checkout().unwrap().with_file_name("wtn").join("spec/smt");
+    let paths = files(&wtn, "smt2").unwrap();
+    assert!(!paths.is_empty());
+    for path in &paths {
+        let (expected, model, premises) =
+            query(&fs::read_to_string(path).unwrap()).map(|q| (q.0.to_string(), q.1, q.2)).unwrap();
+        let name = Path::new(path).file_stem().unwrap().display();
+        assert_eq!((z3(&model).unwrap(), z3(&premises).unwrap()), (expected.clone(), "sat".into()));
+        println!("answered smt.{name} = {expected}, premises sat");
+    }
+    let before = ASKED.load(Relaxed);
+    let mut times: Vec<_> = (0..ROUNDS)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            paths.iter().for_each(|path| ask(path).unwrap());
+            start.elapsed().as_micros() / paths.len() as u128
+        })
+        .collect();
+    times.sort_unstable();
+    let count = ASKED.load(Relaxed) - before;
+    println!("measured smt.z3 {} processes/model", count as f32 / (ROUNDS * paths.len()) as f32);
+    println!("measured smt.median {} us/model", (times[ROUNDS / 2 - 1] + times[ROUNDS / 2]) / 2);
 }
