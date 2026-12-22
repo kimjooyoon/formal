@@ -56,9 +56,22 @@ impl Map {
     pub(crate) fn verify(mut self) -> Result<String> {
         let folders = self.folders.clone();
         let plan = self.pending()?;
-        let run = |job: &CommandLine<'_>| execute(&folders[job.repo], job, None);
-        let checks = ship::in_turns(plan.checks.len(), plan.checks.len().min(4), &|i| run(&plan.checks[i]))?;
-        let measurements = plan.measurements.iter().flatten().map(run).collect::<Result<Vec<_>>>()?;
+        let full = plan.unindexed.as_ref().is_some_and(|files| !files.is_empty());
+        let jobs = plan.measurements.as_deref().unwrap_or_default();
+        let checks = ship::in_turns(plan.checks.len(), plan.checks.len().min(4), &|i| {
+            let check = &plan.checks[i];
+            let mut found = Vec::new();
+            let report = execute(&folders[check.repo], check, full.then_some(&mut found))?;
+            if full {
+                let expected =
+                    jobs.iter().find(|j| j.repo == check.repo).map_or(&[][..], |j| &j.argv[j.argv.len() - j.exact..]);
+                if found != expected {
+                    return Err(format!("{}: measurement mismatch, planned {expected:?}, discovered {found:?}. Run cargo formal verify --all",check.repo).into());
+                }
+            }
+            Ok(report)
+        })?;
+        let measurements = jobs.iter().map(|job| execute(&folders[job.repo], job, None)).collect::<Result<Vec<_>>>()?;
         Ok(json!({"files":plan.files,"checks":checks,"measurements":measurements}).to_string())
     }
 }
@@ -224,6 +237,19 @@ fn workspace_verification_runs_locked_checks_before_measurements() {
     crate::output(Command::new("cargo").current_dir(&folder).args(["generate-lockfile", "--offline"])).unwrap();
     assert!(run("panic!()").unwrap_err().to_string().contains("gate"));
     assert!(workspace().verify_all(&[]).unwrap_err().to_string().contains("gate"));
+    assert!(!folder.join("ran").exists());
+    let mut incomplete = workspace();
+    incomplete.nodes.clear();
+    incomplete.users.clear();
+    write(
+        &source,
+        format!(
+            "#[test]\nfn gate(){{}}\n#[test]\n{}\nfn rate(){{std::fs::write(\"ran\", b\"\").unwrap();}}",
+            measure::MARK
+        ),
+    )
+    .unwrap();
+    assert!(incomplete.verify().unwrap_err().to_string().contains("measurement mismatch"));
     assert!(!folder.join("ran").exists());
     let result: Value = serde_json::from_str(&run("").unwrap()).unwrap();
     assert!(folder.join("ran").is_file());

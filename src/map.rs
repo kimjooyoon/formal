@@ -582,7 +582,8 @@ impl Map {
             let here = Path::new(".").canonicalize()?;
             let folders: Vec<_> = self.folders.values().cloned().collect();
             let sources = near::sources(&folders)?;
-            let indexes = ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources)).collect())?;
+            let indexes =
+                ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources, summary)).collect())?;
             *self = Self::read(&here, &folders, indexes, summary)?;
         }
         Ok(())
@@ -1157,10 +1158,15 @@ const PREVIOUS: &str = "target/map.previous.scip";
 const PREVIOUS_STATE: &str = "target/map.previous.state";
 const SETTINGS: &str = "target/map.json";
 
-fn index(folder: &Path, near: &near::Sources) -> Result<fs::File> {
+fn index(folder: &Path, near: &near::Sources, summary: bool) -> Result<fs::File> {
     let (settings, state) = near::seen(folder, near)?;
-    cached_index(folder, &state, |path| {
-        write(&folder.join(SETTINGS), &settings)?;
+    index_for(folder, &state, summary, |path| {
+        let mut config: serde_json::Value = serde_json::from_str(&settings)?;
+        if summary {
+            config["cargo"]["noDeps"] = true.into();
+            config["cargo"]["sysroot"] = serde_json::Value::Null;
+        }
+        write(&folder.join(SETTINGS), config.to_string())?;
         let args = ["scip", ".", "--output", path, "--config-path", SETTINGS];
         let run = output(Command::new("rust-analyzer").current_dir(folder).args(args));
         run.map_err(|error| format!("{error}\nnext: rustup component add rust-analyzer"))?;
@@ -1173,16 +1179,32 @@ fn index(folder: &Path, near: &near::Sources) -> Result<fs::File> {
     })
 }
 
-fn cached_index(folder: &Path, state: &str, build: impl FnOnce(&str) -> Result<()>) -> Result<fs::File> {
+fn index_for(folder: &Path, state: &str, summary: bool, build: impl FnOnce(&str) -> Result<()>) -> Result<fs::File> {
     fs::create_dir_all(folder.join("target"))?;
     let lock =
         fs::File::options().write(true).create(true).truncate(false).open(folder.join("target/.cargo-map-lock"))?;
     lock.lock()?;
-    let indexed = folder.join(INDEXED);
-    let file = folder.join(INDEX);
-    if fs::read_to_string(&indexed).is_ok_and(|old| old == state) && file.is_file() {
-        return Ok(fs::File::open(file)?);
+    let matches = |key: &str, data: &str| {
+        fs::read_to_string(folder.join(key)).is_ok_and(|old| old == state) && folder.join(data).is_file()
+    };
+    if matches(INDEXED, INDEX) {
+        return Ok(fs::File::open(folder.join(INDEX))?);
     }
+    let restore = matches(PREVIOUS_STATE, PREVIOUS);
+    let (key, data) = if summary {
+        if restore {
+            return Ok(fs::File::open(folder.join(PREVIOUS))?);
+        }
+        let pair = ("target/map.checks.state", "target/map.checks.scip");
+        if matches(pair.0, pair.1) {
+            return Ok(fs::File::open(folder.join(pair.1))?);
+        }
+        pair
+    } else {
+        (INDEXED, INDEX)
+    };
+    let indexed = folder.join(key);
+    let file = folder.join(data);
     let name = format!("target/map-{}.scip", std::process::id());
     let next = folder.join(&name);
     let remove = |path: &Path| match fs::remove_file(path) {
@@ -1192,14 +1214,14 @@ fn cached_index(folder: &Path, state: &str, build: impl FnOnce(&str) -> Result<(
     remove(&next)?;
     let previous = folder.join(PREVIOUS);
     let previous_state = folder.join(PREVIOUS_STATE);
-    if fs::read_to_string(&previous_state).is_ok_and(|key| key == state) && previous.is_file() {
+    if restore {
         fs::rename(&previous, &next)?;
     } else if let Err(error) = build(&name) {
         remove(&next)?;
         return Err(error);
     }
     let ready = fs::File::open(&next)?;
-    if indexed.is_file() && file.is_file() {
+    if !summary && indexed.is_file() && file.is_file() {
         remove(&previous_state)?;
         fs::rename(&file, previous)?;
         fs::rename(&indexed, previous_state)?;
@@ -1337,6 +1359,36 @@ fn number(bytes: &mut &[u8]) -> Option<u64> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    fn cached_index(folder: &Path, state: &str, build: impl FnOnce(&str) -> Result<()>) -> Result<fs::File> {
+        index_for(folder, state, false, build)
+    }
+
+    #[test]
+    fn check_indexes_cannot_replace_call_edges_or_displace_full_snapshots() {
+        let folder = crate::tests::folder("summary-index");
+        let read = |key: &str, summary: bool, build: Option<&str>| {
+            let mut file = index_for(&folder, key, summary, |path| {
+                Ok(fs::write(folder.join(path), build.expect("unexpected rebuild"))?)
+            })
+            .unwrap();
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            text
+        };
+        assert_eq!(read("a", true, Some("headers")), "headers");
+        assert_eq!(read("a", true, None), "headers");
+        assert_eq!(read("a", false, Some("full-a")), "full-a");
+        assert_eq!(read("a", true, None), "full-a");
+        assert_eq!(read("b", false, Some("full-b")), "full-b");
+        assert_eq!(read("c", true, Some("heads-c")), "heads-c");
+        assert_eq!(read("a", true, None), "full-a");
+        assert_eq!(read("b", false, None), "full-b");
+        assert!(index_for(&folder, "d", true, |_| Err("failed".into())).is_err());
+        assert_eq!(read("c", true, None), "heads-c");
+        assert_eq!(read("a", false, None), "full-a");
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn parallel_index_readers_build_once_and_keep_their_open_snapshot() {
