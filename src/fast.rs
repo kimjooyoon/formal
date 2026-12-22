@@ -1,6 +1,7 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
@@ -17,7 +18,6 @@ pub fn run(name: &str, args: &[&str]) -> Result<()> {
     if ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"]
         .iter()
         .any(|key| std::env::var_os(key).is_some())
-        || root.join("build.rs").exists()
     {
         return Err(Command::new("cargo").arg(name).args(args).exec().into());
     }
@@ -49,6 +49,12 @@ fn external_env(source: &str) -> bool {
     })
 }
 
+// Only Cargo knows what a build script reads.
+fn names_script(manifest: &str) -> bool {
+    let mut keys = manifest.lines().filter_map(|line| Some(line.split_once('=')?.0.trim()));
+    keys.any(|key| ["build", "package.build"].contains(&key))
+}
+
 fn state(root: &Path, program: &Path, start: SystemTime, publishing: bool) -> Option<String> {
     let mut seen = Vec::new();
     let built_from = fs::read_to_string(program.with_extension("d")).ok()?;
@@ -58,13 +64,23 @@ fn state(root: &Path, program: &Path, start: SystemTime, publishing: bool) -> Op
     }
     let code = code.replace("\\ ", "\0");
     let files = code.split(' ').filter(|file| !file.is_empty()).map(|file| root.join(file.replace('\0', " ")));
-    for file in files.chain(SETUP.map(|file| root.join(file))) {
-        if publishing
-            && file.extension().is_some_and(|ext| ext == "rs")
-            && external_env(&fs::read_to_string(&file).ok()?)
-        {
+    let mut files: Vec<PathBuf> = files.collect();
+    let is_known = |file: &PathBuf| fs::read(file).is_ok_and(|text| !external_env(&String::from_utf8_lossy(&text)));
+    if publishing && !files.iter().all(is_known) {
+        return None;
+    }
+    let folders: BTreeSet<&Path> = files.iter().filter_map(|file| file.parent()).collect();
+    let manifest = |folder: &&Path| folder.ancestors().map(|at| at.join("Cargo.toml")).find(|file| file.is_file());
+    let manifests: BTreeSet<PathBuf> = folders.iter().filter_map(manifest).collect();
+    for manifest in manifests {
+        let has_script = manifest.with_file_name("build.rs").exists()
+            || publishing && names_script(&fs::read_to_string(&manifest).ok()?);
+        if has_script {
             return None;
         }
+        files.push(manifest);
+    }
+    for file in files.into_iter().chain(SETUP.map(|file| root.join(file))) {
         match fs::metadata(&file) {
             Ok(about) if about.modified().ok()? > start => return None,
             Ok(about) => seen.push((file, Some((about.len(), about.modified().ok()?)))),
@@ -72,7 +88,7 @@ fn state(root: &Path, program: &Path, start: SystemTime, publishing: bool) -> Op
         }
     }
     let about = fs::metadata(program).ok()?;
-    Some(digest(("fast-v2", seen, about.len(), about.modified().ok()?)))
+    Some(digest(("fast-v3", seen, about.len(), about.modified().ok()?)))
 }
 
 #[cfg(test)]
