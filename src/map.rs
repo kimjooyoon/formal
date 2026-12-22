@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use crate::{Result, docs, files, git, measure, mutants, near, output, rules, ship, write};
+use crate::{Result, builds, docs, files, git, measure, mutants, near, output, rules, ship, worktree, write};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
@@ -56,6 +56,7 @@ pub struct Map {
     terms: OnceLock<HashMap<String, Vec<(usize, f64)>>>,
     marks: OnceLock<bundle::Marks>,
     read: bundle::Files,
+    own: Option<String>,
 }
 
 const SHOWN: usize = 8;
@@ -206,7 +207,8 @@ impl Map {
     fn pending(&mut self) -> Result<Plan<'_>> {
         let mut files = BTreeSet::new();
         let mut deleted = BTreeSet::new();
-        let status = self.folders.iter().map(|(repo, folder)| {
+        let own = |repo: &str| self.own.as_deref().is_none_or(|own| own == repo);
+        let status = self.folders.iter().filter(|(repo, _)| own(repo)).map(|(repo, folder)| {
             move || {
                 let entries =
                     git(folder, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])?;
@@ -575,8 +577,19 @@ impl Map {
     }
 
     pub fn workspace() -> Result<Self> {
-        let folders = ship::around()?.into_iter().map(|path| (called(&path), path)).collect();
-        Ok(Self { folders, deferred: true, ..Self::default() })
+        let here = Path::new(".").canonicalize()?;
+        Self::beside(here, worktree::main_checkout()?.canonicalize()?, builds::known()?)
+    }
+
+    // A worktree stands in for its main checkout, whose siblings are its own.
+    fn beside(here: PathBuf, main: PathBuf, known: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+        let around = main.parent().ok_or("no folder around this one")?;
+        let near = known.into_iter().filter(|path| path.parent() == Some(around) && *path != main);
+        let mut folders: BTreeMap<_, _> =
+            near.filter(|path| path.join(".git").is_dir()).map(|path| (called(&path), path)).collect();
+        let own = (here != main).then(|| called(&here));
+        folders.insert(called(&here), here);
+        Ok(Self { folders, own, deferred: true, ..Self::default() })
     }
 
     pub fn load() -> Result<Self> {
@@ -592,7 +605,7 @@ impl Map {
             let sources = near::sources(&folders)?;
             let indexes =
                 ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources, summary)).collect())?;
-            *self = Self::read(&here, &folders, indexes, summary)?;
+            *self = Self { own: self.own.take(), ..Self::read(&here, &folders, indexes, summary)? };
         }
         Ok(())
     }
@@ -1064,6 +1077,8 @@ impl Map {
 }
 
 fn called(folder: &Path) -> String {
+    let around = folder.parent().filter(|around| around.ends_with(rules::WORKTREE_FOLDER));
+    let folder = around.and_then(Path::parent).unwrap_or(folder);
     folder.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 

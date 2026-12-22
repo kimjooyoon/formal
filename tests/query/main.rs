@@ -3,6 +3,7 @@ mod budget;
 mod layouts;
 mod real;
 mod symbols;
+mod worktree;
 
 use std::collections::BTreeMap;
 use std::fs;
