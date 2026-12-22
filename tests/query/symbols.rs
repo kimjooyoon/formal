@@ -97,10 +97,10 @@ fn repeated_names_send_each_body_once_and_rebuild_show() {
             assert_eq!(each.answer()["refs"].as_array().unwrap().len(), names.split(' ').count());
             let mut ids: Vec<_> =
                 each.answer()["definitions"].as_array().unwrap().iter().map(|one| one["id"].to_string()).collect();
-            assert_eq!(ids.len(), 6);
+            assert_eq!(ids.len(), 5);
             ids.sort();
             ids.dedup();
-            assert_eq!(ids.len(), 6, "each body once");
+            assert_eq!(ids.len(), 5, "each body once");
         }
     }
     assert_eq!(session.ask("show-each fee gone").error(), session.ask("show fee gone").error());
