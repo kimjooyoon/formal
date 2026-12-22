@@ -1,7 +1,36 @@
-{"commit":"3dc5fff","file":"src/map.rs","request":"`cargo formal query -` answers `checks-map NAME...` again as `cargo formal graph checks-map` and its callers say. Write the bodies that are `todo!()` in FILE, and change nothing else.","cases":[
+[
+{"commit":"3dc5fff","file":"src/map.rs","hidden":"checks_map","request":"`cargo formal query -` there runs your code, and answers `tests`, `checks`, `checks-each` and `checks-map NAME...` again as `cargo formal graph tests checks checks-map` and the callers say. Write the bodies that are `todo!()` in FILE, and change nothing else.",
+"restating":{"src/map.rs":["fn wire_rows_keep_distances_groups_and_omitted_fields_distinct(","fn batch_tests_keep_the_shortest_path_and_reject_partial_results(","fn checks_include_only_linked_measurements_and_keep_the_full_fallback(","fn independent_plans_share_commands_but_keep_counts_and_input_order(","fn separate_checks_reconstruct_each_cross_repository_plan(","fn parallel_scopes_match_individual_walks_through_cycles_across_word_boundaries(","fn checks_map_keeps_test_membership_across_chunks_and_duplicate_inputs("]},
+"cases":[
 {"name":"links","blank":["fn scopes("]},
 {"name":"groups","blank":["fn checks_each("]},
 {"name":"commands","blank":["fn commands<'a>("]},
 {"name":"links-groups","blank":["fn scopes(","fn checks_each("]},
-{"name":"all","blank":["fn called(&self","fn scopes(","fn checks_each(","fn commands<'a>("]}
+{"name":"all","blank":["fn called(&self","fn scopes(","fn checks_each(","fn commands<'a>("]},
+{"name":"links-withheld","withheld":true,"blank":["fn scopes("]},
+{"name":"walks-withheld","withheld":true,"blank":["fn scope(","fn scopes(","fn visit_users("]},
+{"name":"all-withheld","withheld":true,"blank":["fn called(&self","fn scope(","fn scopes(","fn visit_users(","fn checks_each(","fn commands<'a>("]}
+],
+"mistakes":[
+["offset","&inputs[offset + bits","&inputs[bits"],
+["repeated","inputs[positions[name]].push(i);","if inputs[positions[name]].is_empty() { inputs[positions[name]].push(i) }"],
+["links","links.entry(at).or_default().push((offset, bits));","_ = (&links, offset);"],
+["distance","next.push_back((*user, far + 1));","next.push_back((*user, far));"],
+["self","            for &at in from {\n                record(at, 0);\n            }\n","            for &at in from.iter().skip(usize::from(from.len() == 1)) {\n                record(at, 0);\n            }\n"],
+["measurement","if measured {","if measured && *count > 1 {"]
+]},
+{"commit":"313fcf0","file":"src/map/bundle.rs","hidden":"symbols","request":"`cargo formal query -` there runs your code, and answers `find-ids`, `ids`, `show-each` and `bundle`, and takes an ID for a NAME, again as `cargo formal graph find-ids show-each bundle` and the callers say. An ID that opens nothing is refused with the first of these that is true, where IDS are the present ones: `no ID ID` when it is none, `ambiguous ID: IDS`, `changed ID: IDS` when its file still has the name, `moved ID: IDS` when its text stands elsewhere, `deleted ID`. Write the bodies that are `todo!()` in FILE, and change nothing else.",
+"restating":{"tests/query/symbols.rs":["fn id_of(","fn an_id_from_find_opens_only_what_it_named(","fn twins_in_one_file_are_told_apart_by_line_or_not_at_all(","fn repeated_names_send_each_body_once_and_rebuild_show(","fn one_bundle_says_what_find_show_impact_and_tests_say(","fn a_bundle_keeps_its_limits_and_names_every_wrong_name_at_once("],"tests/query/budget.rs":["fn what_an_older_revision_answered_is_not_used_again("]},
+"cases":[
+{"name":"marks-withheld","withheld":true,"blank":["fn mark(","fn identified("]},
+{"name":"bundles-withheld","withheld":true,"blank":["fn mark(","fn identified(","fn definitions(","fn show_each(","fn bundle_of("]}
+],
+"mistakes":[
+["file","self.mark(at) == mark && is_here(at)","self.mark(at) == mark"],
+["name","&digest(&node.name)[..NAME]","&digest(\"\")[..NAME]"],
+["first","[at] => return Ok(*at),","[at, ..] => return Ok(*at),"],
+["start","from.iter().filter(|at| self.nodes[**at].is_promise()).for_each(|at| add(*at, 0));",""],
+["longer","{ each } else { plain }","{ plain } else { each }"],
+["have","(!have.contains(&at)).then_some(","(have.len() < 9 || !have.contains(&at)).then_some("]
 ]}
+]

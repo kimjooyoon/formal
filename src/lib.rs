@@ -17,7 +17,9 @@ mod rules;
 mod setup;
 mod ship;
 mod steady;
+mod subject;
 mod switch;
+mod tasks;
 mod time;
 mod trial;
 mod worktree;
@@ -102,10 +104,18 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
             ("trial", "calls and wrong guesses of agents new to the program"),
             ("trial new", "prepare one as spec/trial says; prints the brief"),
             (
-                "trial blank [CASE]",
-                "a copy of a fixed commit whose helpers of checks-map are todo!(), and what to ask of an agent; without CASE: all cases",
+                "trial blank [CASE [SUBJECT]]",
+                "a copy of a fixed commit for one agent whose helpers are todo!(), what to ask of it and how to judge it; without CASE: all cases and the tests they withhold",
             ),
-            ("trial judge CASE.patch..", "tries each on a new copy with hidden inputs and all tests"),
+            (
+                "trial plan [TASK ARM [SUBJECT]]",
+                "the same with a question that is looked up by separate|checks-map; without TASK: what both arms came to, and which to choose",
+            ),
+            ("trial edit [TASK ARM [SUBJECT]]", "the same with a change that was really made, looked up by names|ids"),
+            (
+                "trial judge RUN..",
+                "each on a new copy with hidden inputs and all tests, or against the present answer; what fails runs once more alone",
+            ),
             (
                 "measure [NAME [COMMIT]]",
                 "compare with the published version or COMMIT: ignored tests that print `measured NAME NUMBER UNIT` (less is better) or `answered QUESTION = ANSWER`; a line `under mode=alone|shared processes=N sessions=N at_once=N span=WHAT` before them says how, and shared is compared with alone in units like KiB/group, KiB/process, ms/request; raw runs: target/measures.jsonl",
@@ -143,6 +153,9 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
 pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Some(code) = subject::call(&args) {
+        return code;
+    }
     if let Err(error) = hook::renew() {
         eprintln!("the hooks stay as they are: {error}");
     }
@@ -242,10 +255,15 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["trial"] => trial::show(),
         ["trial", "new"] => trial::new(),
         ["trial", "blank"] => blank::list(),
-        ["trial", "blank", case] => blank::start(case),
-        ["trial", "judge", patches @ ..] if !patches.is_empty() => {
-            blank::judge(&patches.iter().map(|patch| here.join(patch)).collect::<Vec<_>>())
-        }
+        ["trial", "blank", case] => blank::start(case, None),
+        ["trial", "blank", case, subject] => blank::start(case, Some(subject)),
+        ["trial", "plan"] => tasks::plan_arms(),
+        ["trial", "plan", task, arm] => tasks::plan(task, arm, None),
+        ["trial", "plan", task, arm, subject] => tasks::plan(task, arm, Some(subject)),
+        ["trial", "edit"] => tasks::edit_arms(),
+        ["trial", "edit", task, arm] => tasks::edit(task, arm, None),
+        ["trial", "edit", task, arm, subject] => tasks::edit(task, arm, Some(subject)),
+        ["trial", "judge", runs @ ..] if !runs.is_empty() => subject::judge(runs),
         ["measure"] => measure::measure("", &published),
         ["measure", name] => measure::measure(name, &published),
         ["measure", name, commit] => measure::measure(name, commit),

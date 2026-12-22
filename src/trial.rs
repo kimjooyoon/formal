@@ -56,7 +56,7 @@ fn shown(trials: &Path) -> Result<String> {
     if lines.is_empty() { Err("no trials yet\nnext: cargo formal trial new".into()) } else { Ok(lines.join("\n")) }
 }
 
-fn read(said: &str) -> (usize, BTreeMap<String, usize>) {
+pub fn read(said: &str) -> (usize, BTreeMap<String, usize>) {
     let (mut calls, mut errors, mut call) = (0, BTreeMap::new(), "");
     for line in said.lines() {
         if let Some(next) = line.strip_prefix("> ") {

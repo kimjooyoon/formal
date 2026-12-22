@@ -125,13 +125,100 @@ mod hidden {
         assert!(graph.map.answer("checks-map").is_err());
     }
 
-    #[test]
-    fn random_uses() {
-        let mut dice = 7u64;
-        let mut roll = |most: usize| {
+    fn dice(mut dice: u64) -> impl FnMut(usize) -> usize {
+        move |most| {
             dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (dice >> 33) as usize % most
-        };
+        }
+    }
+
+    fn texts(of: &Value) -> BTreeSet<String> {
+        of.as_array().unwrap().iter().map(|one| one.as_str().unwrap().to_string()).collect()
+    }
+
+    // Every step from some names, against `tests`, `checks` and `checks-each`.
+    #[test]
+    fn distances_repositories_and_measurements() {
+        let mut roll = dice(11);
+        for _ in 0..40 {
+            let count = 1 + roll(30);
+            let mut graph = line(count);
+            for n in 0..2 * count {
+                if n % 3 == 0 {
+                    graph.map.nodes[n].repo = "other".into();
+                }
+                if n % 4 == 1 {
+                    graph.map.nodes[n].text = format!("#[test]\n{}\nfn t() {{}}", measure::MARK);
+                }
+            }
+            for _ in 0..roll(4 * count) {
+                graph.used(roll(2 * count), roll(2 * count));
+            }
+            let from: Vec<usize> = (0..1 + roll(3)).map(|_| roll(2 * count)).collect();
+            let (mut far, mut edge) = (BTreeMap::new(), from.iter().copied().collect::<BTreeSet<_>>());
+            for step in 0.. {
+                edge.iter().for_each(|at| _ = far.insert(*at, step));
+                let users = edge.iter().flat_map(|at| graph.map.users[*at].iter().copied());
+                edge = users.filter(|at| !far.contains_key(at)).collect();
+                if edge.is_empty() {
+                    break;
+                }
+            }
+            let names = from.iter().map(|at| graph.names[*at].clone()).collect::<Vec<_>>().join(" ");
+            let wanted: BTreeMap<String, u64> = far
+                .iter()
+                .filter(|(at, _)| graph.tests.contains(at))
+                .map(|(at, far)| (graph.names[*at].clone(), *far))
+                .collect();
+            let tests = graph.map.answer(&format!("tests {names}")).unwrap();
+            let rows = tests["linked"].as_array().unwrap();
+            let linked: BTreeMap<String, u64> = rows
+                .iter()
+                .map(|row| (row["name"].as_str().unwrap().into(), row["distance"].as_u64().unwrap()))
+                .collect();
+            assert_eq!((&linked, rows.len()), (&wanted, wanted.len()), "{names}");
+            let checks = graph.map.answer(&format!("checks {names}")).unwrap();
+            assert_eq!(checks["linked_count"], wanted.len());
+            let repos: BTreeSet<&str> = far.keys().map(|at| &*graph.map.nodes[*at].repo).collect();
+            for plan in [&tests, &checks] {
+                let all = plan["checks"].as_array().unwrap();
+                assert_eq!(all.iter().map(|one| one["repo"].as_str().unwrap()).collect::<Vec<_>>(), Vec::from_iter(repos.clone()));
+            }
+            let mut measured = BTreeSet::new();
+            for one in checks["measurements"].as_array().unwrap() {
+                let argv = texts(&one["argv"]);
+                measured.extend(argv.into_iter().filter(|word| word.starts_with("test") && word != "test"));
+            }
+            let is_measured = |at: &&usize| **at % 4 == 1;
+            assert_eq!(measured, far.keys().filter(is_measured).map(|at| graph.names[*at].clone()).collect());
+        }
+    }
+
+    #[test]
+    fn many_plans_are_those_of_each() {
+        let mut roll = dice(5);
+        for count in [3, 12, 90] {
+            let mut graph = line(count);
+            for n in 0..2 * count {
+                graph.map.nodes[n].repo = format!("r{}", roll(4));
+                if n % 2 == 1 && roll(3) == 0 {
+                    graph.map.nodes[n].text = format!("#[test]\n{}\nfn t() {{}}", measure::MARK);
+                }
+                graph.used(roll(2 * count), roll(2 * count));
+            }
+            let names = graph.names.clone();
+            let each = graph.map.answer(&format!("checks-each {}", names.join(" "))).unwrap();
+            for (at, name) in names.iter().enumerate() {
+                let mut plan = each["plans"][each["plan_ids"][at].as_u64().unwrap() as usize].clone();
+                plan["linked_count"] = each["linked_counts"][at].clone();
+                assert_eq!(plan, graph.map.answer(&format!("checks {name}")).unwrap(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn random_uses() {
+        let mut roll = dice(7);
         for _ in 0..30 {
             let count = 1 + roll(150);
             let mut graph = line(count);

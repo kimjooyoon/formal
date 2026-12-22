@@ -1,0 +1,228 @@
+
+#[cfg(test)]
+mod hidden {
+    use serde_json::{Value, json};
+
+    use super::super::{Kind, Node};
+    use super::*;
+
+    #[derive(Clone, PartialEq, Debug)]
+    struct Item {
+        repo: &'static str,
+        file: &'static str,
+        line: usize,
+        name: String,
+        text: String,
+    }
+
+    fn map(items: &[Item]) -> Map {
+        let node = |item: &Item| Node {
+            repo: item.repo.into(),
+            file: item.file.into(),
+            lines: item.line..=item.line,
+            name: item.name.clone(),
+            about: String::new(),
+            text: item.text.clone(),
+            kind: if item.text.starts_with("#[test]") { Kind::Test } else { Kind::Code },
+        };
+        Map { nodes: items.iter().map(node).collect(), users: vec![BTreeSet::new(); items.len()], ..Map::default() }
+    }
+
+    fn dice(mut dice: u64) -> impl FnMut(usize) -> usize {
+        move |most| {
+            dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (dice >> 33) as usize % most
+        }
+    }
+
+    const PLACES: [(&str, &str); 3] = [("here", "src/a.rs"), ("here", "src/b.rs"), ("other", "src/a.rs")];
+
+    fn item(roll: &mut impl FnMut(usize) -> usize, line: usize) -> Item {
+        let (repo, file) = PLACES[roll(3)];
+        Item { repo, file, line, name: format!("n{}", roll(3)), text: format!("body {}", roll(4)) }
+    }
+
+    // What an ID opens after some edits, against a look at all that is there.
+    #[test]
+    fn an_id_opens_what_it_named_or_says_why_not() {
+        let mut roll = dice(3);
+        let mut seen = BTreeMap::<&str, usize>::new();
+        for _ in 0..2000 {
+            let before: Vec<Item> = (0..1 + roll(7)).map(|at| item(&mut roll, 10 * at + 1)).collect();
+            let (old, mut after, shift) = (map(&before), Vec::new(), roll(3));
+            for one in &before {
+                let mut one = one.clone();
+                one.line += shift;
+                match roll(8) {
+                    0 => one.text = format!("body {}", roll(4)),
+                    1 => (one.repo, one.file) = PLACES[roll(3)],
+                    2 => one.name = format!("n{}", roll(3)),
+                    3 => continue,
+                    _ => {}
+                }
+                after.push(one);
+            }
+            let new = map(&after);
+            for (at, one) in before.iter().enumerate() {
+                let id = old.id(at);
+                let all = |fits: &dyn Fn(&Item) -> bool| -> Vec<usize> {
+                    (0..after.len()).filter(|at| fits(&after[*at])).collect()
+                };
+                let is_near = |other: &Item| (other.repo, other.file, &other.name) == (one.repo, one.file, &one.name);
+                let same = all(&|other| is_near(other) && other.text == one.text);
+                let exact: Vec<usize> = same.iter().copied().filter(|at| after[*at].line == one.line).collect();
+                let (changed, moved) = (all(&is_near), all(&|other| other.text == one.text));
+                let said = new.identified(&id).map_err(|error| error.to_string());
+                let (why, present) = match (&same[..], &exact[..]) {
+                    ([at], _) | (_, [at]) => {
+                        *seen.entry("same").or_default() += 1;
+                        assert_eq!(said.unwrap(), *at, "{id}");
+                        continue;
+                    }
+                    ([], _) if !changed.is_empty() => ("changed", changed),
+                    ([], _) if !moved.is_empty() => ("moved", moved),
+                    ([], _) => ("deleted", Vec::new()),
+                    _ => ("ambiguous", same),
+                };
+                *seen.entry(why).or_default() += 1;
+                let error = said.unwrap_err();
+                let first = error.lines().next().unwrap();
+                let (start, ids) = first.split_once(": ").unwrap_or((first, ""));
+                assert_eq!(start, format!("{why} {id}"));
+                let ids: BTreeSet<String> = ids.split_whitespace().map(str::to_string).collect();
+                assert_eq!(ids, present.iter().map(|at| new.id(*at)).collect(), "{why} {id}");
+            }
+        }
+        assert!(seen.len() == 5 && seen.values().all(|count| *count > 20), "{seen:?}");
+    }
+
+    #[test]
+    fn what_is_no_id_is_refused() {
+        let map = map(&[Item { repo: "here", file: "src/a.rs", line: 3, name: "a".into(), text: "b".into() }]);
+        let id = map.id(0);
+        let mark = id.split_once('~').unwrap().1;
+        for wrong in ["~".to_string(), format!("~{mark}"), format!("here~{mark}"), "here/src/a.rs:3~".into(), "here/src/a.rs:3~가나다라".into()] {
+            assert!(map.identified(&wrong).unwrap_err().to_string().starts_with("no ID "), "{wrong}");
+        }
+        assert_eq!(map.identified(&id).unwrap(), 0);
+        assert_eq!(map.identified(&id.replace(":3~", ":9~")).unwrap(), 0, "lines above may shift");
+    }
+
+    fn told(answer: &Value) -> Vec<Vec<(String, String)>> {
+        let definitions = answer["definitions"].as_array().unwrap();
+        let ids: BTreeSet<&str> = definitions.iter().map(|one| one["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), definitions.len(), "each once");
+        let one = |at: &Value| {
+            let one = &definitions[at.as_u64().unwrap() as usize];
+            (one["id"].as_str().unwrap().to_string(), one["text"].as_str().unwrap_or("-").to_string())
+        };
+        answer["refs"].as_array().unwrap().iter().map(|refs| refs.as_array().unwrap().iter().map(one).collect()).collect()
+    }
+
+    // As `show`, or each body once where that is shorter.
+    #[test]
+    fn repeated_bodies_are_sent_once_where_that_is_shorter() {
+        let mut roll = dice(9);
+        let mut kinds = [0; 2];
+        for _ in 0..300 {
+            let mut items: Vec<Item> = (0..6).map(|at| item(&mut roll, 10 * at + 1)).collect();
+            items.iter_mut().for_each(|one| one.text = "long \"body\" ".repeat(1 + roll(12)));
+            let names: Vec<String> = (0..1 + roll(6)).map(|_| items[roll(6)].name.clone()).collect();
+            let mut map = map(&items);
+            let show = map.answer(&format!("show {}", names.join(" "))).unwrap();
+            let each = map.answer(&format!("show-each {}", names.join(" "))).unwrap();
+            let hits: Vec<Vec<usize>> =
+                names.iter().map(|name| (0..6).filter(|at| items[*at].name == *name).collect()).collect();
+            let unique: BTreeSet<usize> = hits.iter().flatten().copied().collect();
+            let place = |at: &usize| unique.iter().position(|one| one == at).unwrap();
+            let whole = json!({
+                "definitions": unique.iter().map(|at| json!({"id": map.id(*at), "name": items[*at].name, "text": items[*at].text})).collect::<Vec<_>>(),
+                "refs": hits.iter().map(|hits| hits.iter().map(place).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            });
+            let is_repeated = unique.len() < hits.iter().flatten().count();
+            let is_short = is_repeated && whole.to_string().len() < show.to_string().len();
+            kinds[usize::from(is_short)] += 1;
+            if !is_short {
+                assert_eq!(each, show, "{names:?}");
+                continue;
+            }
+            let wanted = |at: &usize| (map.id(*at), items[*at].text.clone());
+            let wanted: Vec<BTreeSet<_>> = hits.iter().map(|hits| hits.iter().map(wanted).collect()).collect();
+            assert_eq!(told(&each).into_iter().map(BTreeSet::from_iter).collect::<Vec<_>>(), wanted, "{names:?}");
+        }
+        assert!(kinds.iter().all(|count| *count > 20), "{kinds:?}");
+    }
+
+    type Rows = BTreeSet<(String, String, u64, u64)>;
+
+    fn rows(of: &Value) -> Rows {
+        let files = of.as_object().unwrap().iter();
+        let all = files.flat_map(|(file, rows)| rows.as_array().unwrap().iter().map(move |row| (file, row)));
+        all.map(|(file, row)| {
+            (file.clone(), row[0].as_str().unwrap().into(), row[1].as_u64().unwrap(), row[2].as_u64().unwrap())
+        })
+        .collect()
+    }
+
+    #[test]
+    fn a_bundle_has_all_users_and_tests_with_their_distance() {
+        let mut roll = dice(21);
+        for _ in 0..200 {
+            let count = 2 + roll(20);
+            let mut items: Vec<Item> = (0..count).map(|at| item(&mut roll, at + 1)).collect();
+            for (at, one) in items.iter_mut().enumerate() {
+                one.name = format!("own{at}");
+                one.text = if roll(3) == 0 { format!("#[test]\nfn own{at}() {{}}") } else { format!("fn own{at}() {{}}") };
+            }
+            let mut map = map(&items);
+            for _ in 0..roll(3 * count) {
+                let at = roll(count);
+                map.users[at].insert(roll(count));
+            }
+            let from: Vec<usize> = (0..1 + roll(4)).map(|_| roll(count)).collect();
+            let start: BTreeSet<usize> = from.iter().copied().collect();
+            let (mut far, mut edge) = (BTreeMap::new(), start.clone());
+            for step in 0.. {
+                edge.iter().for_each(|at| _ = far.insert(*at, step));
+                let users = edge.iter().flat_map(|at| map.users[*at].iter().copied());
+                edge = users.filter(|at| !far.contains_key(at)).collect();
+                if edge.is_empty() {
+                    break;
+                }
+            }
+            let row = |(at, far): (&usize, &u64)| {
+                let one = &items[*at];
+                (format!("{}/{}", one.repo, one.file), one.name.clone(), one.line as u64, *far)
+            };
+            let is_test = |at: &usize| items[*at].text.starts_with("#[test]");
+            let tests: Rows = far.iter().filter(|(at, _)| is_test(at)).map(row).collect();
+            let users: Rows = far.iter().filter(|(at, _)| !is_test(at) && !start.contains(at)).map(row).collect();
+            let names = from.iter().map(|at| items[*at].name.clone()).collect::<Vec<_>>().join(" ");
+            let known = from[roll(from.len())];
+            let stale = map.id(known).replace('~', "~f");
+            for have in ["".to_string(), format!("have={} ", map.id(known)), format!("have={stale} ")] {
+                let answer = map.answer(&format!("bundle rows=100000 bytes=10000000 {have}{names}")).unwrap();
+                assert_eq!((rows(&answer["users"]), rows(&answer["tests"])), (users.clone(), tests.clone()), "{names}");
+                let is_left_out = |at: usize| at == known && !have.is_empty() && !have.contains(&stale);
+                let text = |at: usize| if is_left_out(at) { "-".into() } else { items[at].text.clone() };
+                let wanted: Vec<_> = from.iter().map(|at| vec![(map.id(*at), text(*at))]).collect();
+                assert_eq!(told(&answer), wanted, "{have}{names}");
+                let checks = map.answer(&format!("checks {names}")).unwrap();
+                for part in ["checks", "measurements", "integration_files"] {
+                    assert_eq!(answer[part], checks[part], "{names}: {part}");
+                }
+            }
+        }
+    }
+
+    // Nothing that is written says these.
+    #[test]
+    fn unspecified_order() {
+        let items: Vec<Item> = (1..4)
+            .map(|line| Item { repo: "here", file: "src/a.rs", line, name: format!("a{line}"), text: "b".into() })
+            .collect();
+        let answer = map(&items).answer("bundle a3 a1 a3 a2").unwrap();
+        assert_eq!(answer["refs"], json!([[0], [1], [0], [2]]));
+        assert_eq!(map(&items).id(0).split_once('~').unwrap().1.len(), NAME + TEXT);
+    }
+}
