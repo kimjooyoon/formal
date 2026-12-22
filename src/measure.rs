@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -71,16 +72,16 @@ type Under<'a> = BTreeMap<&'a str, &'a str>;
 
 struct Number<'a> {
     test: &'a str,
-    name: String,
+    name: Cow<'a, str>,
     value: f32,
     unit: &'a str,
     under: Under<'a>,
-    raw: Under<'a>,
+    said: &'a str,
 }
 
 struct Answer<'a> {
     test: &'a str,
-    question: String,
+    question: Cow<'a, str>,
     answer: &'a str,
     under: Under<'a>,
 }
@@ -92,9 +93,9 @@ struct Said<'a> {
 }
 
 // What is measured in another mode has a name of its own.
-fn named(name: &str, under: &Under) -> String {
+fn named<'a>(name: &'a str, under: &Under) -> Cow<'a, str> {
     match under.get("mode") {
-        Some(mode) if *mode != ALONE => format!("{name} {mode}"),
+        Some(mode) if *mode != ALONE => format!("{name} {mode}").into(),
         _ => name.into(),
     }
 }
@@ -110,9 +111,8 @@ impl<'a> Said<'a> {
             if let Some(new) = conditions(payload) {
                 under = new;
             } else if let Some((name, value, unit)) = number(payload) {
-                let raw = payload.split(' ').filter_map(|word| word.split_once('=')).collect();
                 let (name, under) = (named(name, &under), under.clone());
-                said.numbers.push(Number { test, name, value, unit, under, raw });
+                said.numbers.push(Number { test, name, value, unit, under, said: payload });
             } else if let Some((question, answer)) =
                 payload.split_once("answered ").and_then(|(_, said)| said.split_once(" = "))
             {
@@ -124,7 +124,8 @@ impl<'a> Said<'a> {
     }
 
     fn raw(&self) -> Value {
-        let numbers = self.numbers.iter().map(|n| json!([n.test, n.name, n.value, n.unit, n.under, n.raw]));
+        let more = |said: &'a str| said.split(' ').filter_map(|word| word.split_once('=')).collect::<Under>();
+        let numbers = self.numbers.iter().map(|n| json!([n.test, n.name, n.value, n.unit, n.under, more(n.said)]));
         let answers = self.answers.iter().map(|a| json!([a.test, a.question, a.answer, a.under]));
         json!({"measured":numbers.collect::<Vec<_>>(),"answered":answers.collect::<Vec<_>>()})
     }
@@ -208,13 +209,13 @@ fn comparison(then: &[String], now: &[String]) -> Result<String> {
     }
     doubtful.extend(&unsure);
     // The least of all runs: what else the machine does only adds.
-    let least = |runs: &[Said]| {
-        let mut least = BTreeMap::<String, f32>::new();
-        for n in runs.iter().flat_map(|run| &run.numbers) {
-            least.entry(format!("{} {}", n.unit, n.name)).and_modify(|v| *v = v.min(n.value)).or_insert(n.value);
+    fn least<'a>(runs: &'a [Said]) -> impl Fn(&Number) -> f32 + 'a {
+        let mut least = BTreeMap::<(&str, &str), f32>::new();
+        for n in runs.iter().skip(1).flat_map(|run| &run.numbers) {
+            least.entry((&n.name, n.unit)).and_modify(|v| *v = v.min(n.value)).or_insert(n.value);
         }
-        move |n: &Number| least.get(&format!("{} {}", n.unit, n.name)).copied().unwrap_or(n.value)
-    };
+        move |n| least.get(&(&*n.name, n.unit)).map_or(n.value, |v| v.min(n.value))
+    }
     let (least_then, least_now) = (least(&olds), least(&news));
     let mut metrics = BTreeMap::<&str, Entry>::new();
     for number in &then.numbers {
@@ -268,11 +269,11 @@ fn answers<'a>(then: &'a Said, now: &'a Said) -> (Vec<String>, BTreeSet<&'a str>
     then.answers.iter().for_each(|a| before.entry(&a.question).or_default().push_back(a));
     let (mut same, mut new, mut others, mut tests) = (0, 0, Vec::new(), BTreeSet::new());
     for a in &now.answers {
-        match before.get_mut(a.question.as_str()).and_then(VecDeque::pop_front) {
+        match before.get_mut(&*a.question).and_then(VecDeque::pop_front) {
             None => new += 1,
             Some(then) if then.answer == a.answer => same += 1,
             Some(then) => {
-                others.push((a.question.as_str(), then.answer, a.answer));
+                others.push((&*a.question, then.answer, a.answer));
                 tests.extend([then.test, a.test]);
             }
         }
@@ -462,13 +463,15 @@ mod tests {
 
     const ROUNDS: usize = 10;
 
-    // Half are numbers, of which each 20th has another unit now, and half are answers.
+    // Half are numbers, of which each 20th has another unit now, and half are answers of another test.
     fn compare_lines(lines: usize, percent: usize) {
         let half = lines / 2;
         let gone = half * percent / 100;
         let said = |from: usize, unit: &str| -> String {
             let metric = |n| format!("measured m{n} 2 {}\n", if n % 20 == 19 { unit } else { "ms" });
-            (from..half).map(metric).chain((from..half).map(|n| format!("answered q{n} = {n}\n"))).collect()
+            let metrics: String = (from..half).map(metric).collect();
+            let answers: String = (from..half).map(|n| format!("answered q{n} = {n}\n")).collect();
+            format!("test numbers ... \n{metrics}ok\ntest answers ... \n{answers}ok\n")
         };
         let (then, now) = (said(0, "ms"), said(gone, "us"));
         let mut times = Vec::new();
