@@ -187,4 +187,68 @@ mod tests {
         assert_eq!((verdict(5.0).as_str(), verdict(13.0).as_str()), ("a: 5 ms, better (10)", "a: 13 ms, WORSE (10)"));
         assert!(verdict(12.0).contains("as before") && compare("a", 1.0, "ms", None).ends_with("new"));
     }
+
+    // The most memory that this process ever took, in KiB.
+    fn peak() -> i64 {
+        unsafe extern "C" {
+            fn getrusage(who: i32, usage: *mut i64) -> i32;
+        }
+        let mut usage = [0; 32];
+        assert_eq!(unsafe { getrusage(0, usage.as_mut_ptr()) }, 0);
+        usage[4] / if cfg!(target_os = "macos") { 1024 } else { 1 }
+    }
+
+    const ROUNDS: usize = 10;
+
+    // Half are numbers, of which each 20th has another unit now, and half are answers.
+    fn compare_lines(lines: usize, percent: usize) {
+        let half = lines / 2;
+        let gone = half * percent / 100;
+        let said = |from: usize, unit: &str| -> String {
+            let metric = |n| format!("measured m{n} 2 {}\n", if n % 20 == 19 { unit } else { "ms" });
+            (from..half).map(metric).chain((from..half).map(|n| format!("answered q{n} = {n}\n"))).collect()
+        };
+        let (then, now) = (said(0, "ms"), said(gone, "us"));
+        let mut times = Vec::new();
+        let mut shown = String::new();
+        for _ in 0..ROUNDS {
+            let start = std::time::Instant::now();
+            shown = comparison(&then, &now).unwrap();
+            times.push(start.elapsed().as_micros());
+        }
+        times.sort_unstable();
+        let count = |text: &str| shown.lines().filter(|line| line.contains(text)).count();
+        let changed = (gone..half).filter(|n| n % 20 == 19).count();
+        let missing = |kind| usize::from(gone == 0 || shown.contains(&format!("{kind}: {gone} missing [")));
+        let is_wrong = [count("unit changed") != changed, count("as before") != half - gone - changed];
+        let wrong = is_wrong.iter().filter(|wrong| **wrong).count() + 2 - missing("metrics") - missing("answers");
+        let name = format!("compare.{lines}.{percent}");
+        println!("measured {name}.median {} us", (times[ROUNDS / 2 - 1] + times[ROUNDS / 2]) / 2);
+        println!("measured {name}.peak {} KiB/process", peak());
+        println!("measured {name}.said {} bytes", shown.len());
+        println!("measured {name}.wrong {wrong} verdicts");
+        assert_eq!(wrong, 0);
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn comparisons() {
+        const CASE: &str = "FORMAL_COMPARE";
+        if let Ok(case) = std::env::var(CASE) {
+            let (lines, percent) = case.split_once(' ').unwrap();
+            return compare_lines(lines.parse().unwrap(), percent.parse().unwrap());
+        }
+        // Each in a process of its own: the most memory of a process never sinks.
+        for lines in [2_000, 100_000] {
+            for percent in [0, 10, 100] {
+                let mut case = std::process::Command::new(std::env::current_exe().unwrap());
+                case.args(["measure::tests::comparisons", "--exact", "--ignored", "--nocapture"]);
+                let said = crate::output(case.env(CASE, format!("{lines} {percent}"))).unwrap();
+                said.lines()
+                    .filter_map(|line| line.find("measured ").map(|at| &line[at..]))
+                    .filter(|line| number(line).is_some())
+                    .for_each(|line| println!("{line}"));
+            }
+        }
+    }
 }
