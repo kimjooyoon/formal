@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::{Result, Scratch, cargo, ship, worktree};
 
-fn near() -> Result<Vec<PathBuf>> {
+pub fn near() -> Result<Vec<PathBuf>> {
     let main = worktree::main_checkout()?;
     let around = main.parent().ok_or("no folder around this one")?;
     let packages = ship::sources(&fs::read_to_string("Cargo.lock")?).into_keys();

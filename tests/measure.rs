@@ -74,5 +74,38 @@ fn what_got_worse_is_seen() {
         measure(),
         "wake: 1500 us, unit changed (2 ms)\nmetrics: 1 missing [rss (1)]\nanswers: 1 the same, 0 OTHERS, 0 new\nanswers: 1 missing [q (1)]"
     );
+    let kept = fs::read_to_string(here.join("target/measures.jsonl")).unwrap();
+    assert_eq!(kept.lines().count(), 5);
+    let last: serde_json::Value = serde_json::from_str(kept.lines().last().unwrap()).unwrap();
+    let runs = last["runs"].as_array().unwrap();
+    let of = |name: &str| runs.iter().map(|run| run[name].clone()).collect::<Vec<_>>();
+    assert_eq!(of("build"), ["before", "now", "now", "before"], "in both orders");
+    let head = run(&here, "git", &["rev-parse", "HEAD"]);
+    assert!(of("commit").iter().all(|commit| *commit == head.trim()));
+    assert!(of("code")[0] != of("code")[1] && of("lock")[0] == of("lock")[1]);
+    assert!(runs[1]["near"]["near"].is_string() && last["args"].as_array().unwrap().contains(&"cost".into()));
+    assert_eq!(runs[1]["said"]["measured"], serde_json::json!([["cost", "wake", 1500.0, "us", {}, {}]]));
+    let modes = |alone: u32, shared: u32, q: &str| {
+        let under = |mode, processes| format!("under mode={mode} processes={processes} sessions=4 span=all");
+        let (one, other) = (under("alone", 4), under("shared", 1));
+        fixture(&format!(
+            "{one}\nmeasured rss {alone} KiB/group\nanswered q = yes\n{other}\nmeasured rss {shared} KiB/group\nanswered q = {q}"
+        ));
+    };
+    modes(800, 400, "yes");
+    commit(&here);
+    modes(400, 100, "yes");
+    assert_eq!(
+        measure(),
+        "rss: 400 KiB/group, better (800)\nrss shared: 100 KiB/group, better (400), 0.25 of alone (400)\nanswers: 2 the same, 0 OTHERS, 0 new"
+    );
+    modes(400, 100, "no");
+    let said = measure();
+    assert!(
+        said.contains(
+            "rss shared: 100 KiB/group, not compared (400): other answers, not compared with alone: other answers"
+        ),
+        "{said}"
+    );
     fs::remove_dir_all(&around).unwrap();
 }

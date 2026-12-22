@@ -1,5 +1,5 @@
 use super::{CommandLine, Map};
-use crate::{Result, measure, ship};
+use crate::{Result, digest, git, measure, ship};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;
@@ -89,6 +89,12 @@ fn execute(folder: &Path, job: &CommandLine<'_>, discover: Option<&mut Vec<Strin
         *names = found;
         report["ignored"] = json!(count);
     }
+    if job.exact > 0 {
+        let commit = git(folder, &["describe", "--always", "--dirty", "--abbrev=40", "--exclude", "*"]);
+        report["commit"] = json!(commit.ok());
+        report["lock"] = json!(digest(std::fs::read(folder.join("Cargo.lock"))?));
+        report["argv"] = json!(job.argv);
+    }
     report["repo"] = json!(job.repo);
     report["ms"] = json!(start.elapsed().as_millis());
     Ok(report)
@@ -117,21 +123,25 @@ fn summarize(out: &str, exact: &[&str]) -> Result<Value> {
     let mut answers = 0usize;
     let mut measured = Vec::new();
     let mut missing = exact.to_vec();
+    let mut under = None;
     for line in out.lines() {
         if let Some(summary) = line.strip_prefix("test result: ok. ") {
             passed += summary.split_once(" passed;").ok_or("invalid test summary")?.0.parse::<usize>()?;
         }
         if !exact.is_empty() {
-            let payload = match line.strip_prefix("test ").and_then(|s| s.split_once(" ... ")) {
-                Some((name, text)) if !text.starts_with("ignored") => {
-                    missing.retain(|&test| test != name);
-                    text
-                }
-                _ => line,
-            };
+            let (test, payload) = measure::payload(line);
+            if let Some(name) = test {
+                missing.retain(|&test| test != name);
+                under = None;
+            }
+            under = measure::conditions(payload).or(under);
             if payload.starts_with("measured ") {
                 let metric =
                     measure::metric::<f64>(payload).filter(|m| m.1.is_finite()).ok_or("invalid measurement")?;
+                let mut metric = json!(metric);
+                if let (Some(under), Some(metric)) = (&under, metric.as_array_mut()) {
+                    metric.push(json!(under));
+                }
                 measured.push(metric);
             }
             answers += usize::from(payload.starts_with("answered ") && payload.contains(" = "));
@@ -186,6 +196,11 @@ mod tests {
             json!({"passed":2,"exact":["a","b"],"answers":1,"measured":[["latency",12.0,"ms"]]})
         );
         assert_eq!(summarize(&both, &[]).unwrap(), json!({"passed":2}));
+        let under = "test a ... under mode=shared processes=1\nmeasured rss 3 KiB/group\nok\ntest b ... measured time 1 ms\nok\ntest result: ok. 2 passed; 0 failed";
+        assert_eq!(
+            summarize(under, &["a", "b"]).unwrap()["measured"],
+            json!([["rss", 3.0, "KiB/group", {"mode":"shared","processes":"1"}], ["time", 1.0, "ms"]])
+        );
     }
 }
 
@@ -254,12 +269,18 @@ fn workspace_verification_runs_locked_checks_before_measurements() {
     assert_eq!(result["checks"][0]["passed"], 2);
     assert_eq!(result["measurements"][0]["exact"], json!(["rate"]));
     assert_eq!(result["measurements"][0]["measured"], json!([["time", 0.2, "ms"]]));
+    let lock = digest(std::fs::read(folder.join("Cargo.lock")).unwrap());
+    assert_eq!(result["measurements"][0]["lock"], json!(lock));
+    assert!(result["measurements"][0]["argv"].as_array().unwrap().contains(&json!("rate")));
     std::fs::remove_file(folder.join("ran")).unwrap();
+    git(&folder, &["add", "Cargo.toml"]).unwrap();
+    git(&folder, &["-c", "user.name=a", "-c", "user.email=a@localhost", "commit", "-q", "-m", "a"]).unwrap();
     let all: Value = serde_json::from_str(&workspace().verify_all(&[]).unwrap()).unwrap();
     assert_eq!(all["scope"], "all");
     assert_eq!(all["checks"][0]["passed"], 2);
     assert_eq!(all["checks"][0]["ignored"], 1);
     assert_eq!(all["measurements"][0]["exact"], json!(["rate"]));
+    assert_eq!(all["measurements"][0]["commit"], json!(git(&folder, &["rev-parse", "HEAD"]).unwrap()));
     assert!(folder.join("ran").is_file());
     assert!(workspace().verify_all(&[".."]).is_err());
     std::fs::remove_dir_all(folder).unwrap();

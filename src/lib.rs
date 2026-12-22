@@ -96,7 +96,7 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
             ("trial new", "prepare one as spec/trial says; prints the brief"),
             (
                 "measure [NAME [COMMIT]]",
-                "compare with the published version or COMMIT: ignored tests that print `measured NAME NUMBER UNIT` (less is better) or `answered QUESTION = ANSWER`",
+                "compare with the published version or COMMIT: ignored tests that print `measured NAME NUMBER UNIT` (less is better) or `answered QUESTION = ANSWER`; a line `under mode=alone|shared processes=N sessions=N at_once=N span=WHAT` before them says how, and shared is compared with alone in units like KiB/group, KiB/process, ms/request; raw runs: target/measures.jsonl",
             ),
         ],
     ),
