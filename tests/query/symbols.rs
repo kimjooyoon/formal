@@ -1,10 +1,9 @@
 use super::*;
 
 fn id_of(session: &mut Session, name: &str) -> String {
-    let answer = session.ask(&format!("show-each {name}"));
-    let all = answer.answer()["definitions"].as_array().unwrap();
-    assert_eq!(all.len(), 1, "{}", answer.text);
-    all[0]["id"].as_str().unwrap().into()
+    let ids = session.ask(&format!("ids {name}")).answer().as_str().unwrap().to_string();
+    assert_eq!(ids.lines().count(), 1, "{ids}");
+    ids
 }
 
 #[test]
@@ -57,9 +56,8 @@ fn twins_in_one_file_are_told_apart_by_line_or_not_at_all() {
     let twin = "#[cfg(unix)]\npub fn twin() {}\n\n";
     place.write("lower/src/fees.rs", &twin.repeat(2));
     let mut session = place.open();
-    let both = session.ask("show-each twin").answer().clone();
-    let ids: Vec<&str> =
-        both["definitions"].as_array().unwrap().iter().map(|one| one["id"].as_str().unwrap()).collect();
+    let both = session.ask("ids twin").answer().as_str().unwrap().to_string();
+    let ids: Vec<&str> = both.lines().collect();
     assert_eq!(ids.len(), 2);
     for id in &ids {
         assert!(
@@ -81,18 +79,29 @@ fn twins_in_one_file_are_told_apart_by_line_or_not_at_all() {
 fn repeated_names_send_each_body_once_and_rebuild_show() {
     let place = Place::new("each", 4);
     let mut session = place.open();
-    for names in
-        ["fee", "dup", "page1 fee page1 dup Log::entry logs::dup fee", "Plain::entry entry", "page3 page2 page1 page0"]
-    {
+    let long = "page1 fee page1 dup page1 Log::entry logs::dup page1 fee page1";
+    for (names, is_short) in [
+        ("fee", false),
+        ("dup", false),
+        ("alone alone", false),
+        ("Plain::entry entry", false),
+        ("page3 page2 page1 page0", false),
+        (long, true),
+    ] {
         let each = session.ask(&format!("show-each {names}"));
-        assert_eq!(shown(each.answer()), session.ask(&format!("show {names}")).answer().as_str().unwrap(), "{names}");
-        assert_eq!(each.answer()["refs"].as_array().unwrap().len(), names.split(' ').count());
-        let mut ids: Vec<_> =
-            each.answer()["definitions"].as_array().unwrap().iter().map(|one| one["id"].to_string()).collect();
-        let all = ids.len();
-        ids.sort();
-        ids.dedup();
-        assert_eq!(ids.len(), all, "each body once");
+        let show = session.ask(&format!("show {names}"));
+        assert_eq!(shown(each.answer()), show.answer().as_str().unwrap(), "{names}");
+        assert!(each.text.len() < show.text.len() || each.text == show.text, "never more than show: {names}");
+        assert_eq!(each.answer().is_object(), is_short, "{names}");
+        if is_short {
+            assert_eq!(each.answer()["refs"].as_array().unwrap().len(), names.split(' ').count());
+            let mut ids: Vec<_> =
+                each.answer()["definitions"].as_array().unwrap().iter().map(|one| one["id"].to_string()).collect();
+            assert_eq!(ids.len(), 6);
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), 6, "each body once");
+        }
     }
     assert_eq!(session.ask("show-each fee gone").error(), session.ask("show fee gone").error());
 }

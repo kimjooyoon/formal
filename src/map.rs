@@ -178,12 +178,16 @@ impl Map {
     }
 
     pub fn show(&self, names: &[&str]) -> Result<String> {
-        let show = |at: usize| {
-            let Node { repo, file, lines, text, .. } = &self.nodes[at];
+        let all = names.iter().map(|name| self.called(name)).collect::<Result<Vec<_>>>()?;
+        Ok(self.shown(all.iter().flatten()))
+    }
+
+    fn shown<'a>(&self, all: impl Iterator<Item = &'a usize>) -> String {
+        let show = |at: &usize| {
+            let Node { repo, file, lines, text, .. } = &self.nodes[*at];
             format!("{repo}/{file}:{}\n{text}", lines.start())
         };
-        let all = names.iter().map(|name| self.called(name)).collect::<Result<Vec<_>>>()?;
-        Ok(all.into_iter().flatten().map(show).collect::<Vec<_>>().join("\n\n"))
+        all.map(show).collect::<Vec<_>>().join("\n\n")
     }
 
     fn tests(&self, names: &[&str], compact: bool) -> Result<Plan<'_>> {
@@ -453,7 +457,8 @@ impl Map {
         self.ensure_index(false)?;
         match words.as_slice() {
             ["find-ids", words @ ..] if !words.is_empty() => self.found(words, |at| self.identified_line(at)).map(Answer::Text),
-            ["show-each", names @ ..] if !names.is_empty() => self.show_each(names).map(Answer::Definitions),
+            ["show-each", names @ ..] if !names.is_empty() => self.show_each(names),
+            ["ids", names @ ..] if !names.is_empty() => self.ids_of(names).map(Answer::Text),
             ["bundle", args @ ..] if !args.is_empty() => self.bundle(args).map(Answer::Bundle),
             ["find", words @ ..] if !words.is_empty() => self.find(words).map(Answer::Text),
             ["show", names @ ..] if !names.is_empty() => self.show(names).map(Answer::Text),
@@ -461,7 +466,7 @@ impl Map {
             [kind @ ("checks-each" | "checks-map"), names @ ..] if !names.is_empty() => self.checks_each(names, *kind=="checks-map"),
             [kind @ ("tests" | "checks"), names @ ..] if !names.is_empty() => self.tests(names, *kind == "checks").map(Answer::Plan),
             _ => Err(
-                "expected find WORDS, find-ids WORDS, show NAME.., show-each NAME.., bundle [rows=N] [bytes=N] [have=ID].. NAME.., impact NAME, tests NAME.., checks-each NAME.., checks-map NAME.. or checks [NAME..]"
+                "expected find WORDS, find-ids WORDS, ids NAME.., show NAME.., show-each NAME.., bundle [rows=N] [bytes=N] [have=ID].. NAME.., impact NAME, tests NAME.., checks-each NAME.., checks-map NAME.. or checks [NAME..]"
                     .into(),
             ),
         }

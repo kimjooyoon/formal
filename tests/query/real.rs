@@ -130,9 +130,9 @@ impl Workspace {
 }
 
 fn id(session: &mut Session, one: &Function) -> Option<String> {
-    let reply = session.ask(&format!("show-each {}", one.name));
+    let reply = session.ask(&format!("ids {}", one.name));
     let prefix = format!("{}/{}:", one.repo, one.file);
-    let ids = reply.value["answer"]["definitions"].as_array()?.iter().filter_map(|one| one["id"].as_str());
+    let ids = reply.value["answer"].as_str()?.lines();
     let line = |id: &str| id.strip_prefix(&prefix)?.split_once('~')?.0.parse::<usize>().ok();
     let near = ids.filter_map(|id| Some((line(id).filter(|line| *line <= one.line)?, id)));
     near.max().map(|(_, id)| id.to_string())
@@ -173,6 +173,7 @@ fn show_each_against_show() {
             if call == "show-each" {
                 let show = session.ask(&format!("show {}", names.join(" ")));
                 assert_eq!(shown(replies[0].answer()), show.answer().as_str().unwrap());
+                assert!(replies[0].text.len() <= show.text.len(), "{what}: more bytes than show");
             }
             let name = format!("symbols.{what}.{call}");
             measured(&format!("{name}.bytes"), replies.iter().map(|reply| reply.text.len()).sum::<usize>(), "bytes");

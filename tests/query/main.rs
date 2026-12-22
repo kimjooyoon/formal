@@ -340,6 +340,9 @@ fn measured(name: &str, value: impl std::fmt::Display, unit: &str) {
 
 // What `show` prints, made again from what `show-each` or `bundle` answered.
 fn shown(answer: &Value) -> String {
+    if let Some(text) = answer.as_str() {
+        return text.into();
+    }
     let definitions = answer["definitions"].as_array().unwrap();
     let one = |at: &Value| {
         let one = &definitions[at.as_u64().unwrap() as usize];

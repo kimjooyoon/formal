@@ -47,15 +47,14 @@ fn work(place: &Place, task: Task, how: How) -> Log {
         Task::Unlinked => "alone",
     };
     for attempt in 0..2 {
-        let found = log.ask(&mut session, &format!("show-each {name}"));
+        let found = log.ask(&mut session, &format!("ids {name}"));
         log.times.pop(); // it waited for the index
         let Some(found) = found else { return log };
-        let definitions = found["definitions"].as_array().unwrap();
-        let [one] = definitions.as_slice() else {
+        let ids: Vec<&str> = found.as_str().unwrap().lines().collect();
+        let [id] = ids.as_slice() else {
             log.events.push("choice needed");
             return log;
         };
-        let id = one["id"].as_str().unwrap().to_string();
         if task == Task::Stale && attempt == 0 {
             place.edit("upper/src/page1.rs", "words", "other words");
             place.index("upper");

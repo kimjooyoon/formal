@@ -58,7 +58,7 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
             ("show NAME..", "the definition alone"),
             (
                 "query -",
-                "read find WORDS, find-ids WORDS (REPO/FILE:LINE~MARK, usable as NAME; refused once changed, moved or deleted), show NAME.., show-each NAME.. (each body once), impact NAME, tests NAME.. (test locations), bundle [rows=N] [bytes=N] [have=ID].. NAME.. (definitions, all users, tests and checks, or what is missing; no body for have), checks-each NAME.. (independent plans), checks-map NAME.. (plans and test membership) or checks [NAME..] (commands for names or dirty files) from stdin on one repository snapshot. One JSON answer or error per line. Files are read again after an edit",
+                "read find WORDS, find-ids WORDS (REPO/FILE:LINE~MARK, usable as NAME; refused once changed, moved or deleted), ids NAME.., show NAME.., show-each NAME.. (as show, or each body once where that is shorter), impact NAME, tests NAME.. (test locations), bundle [rows=N] [bytes=N] [have=ID].. NAME.. (definitions, all users, tests and checks, or what is missing; no body for have), checks-each NAME.. (independent plans), checks-map NAME.. (plans and test membership) or checks [NAME..] (commands for names or dirty files) from stdin on one repository snapshot. One JSON answer or error per line. Files are read again after an edit",
             ),
             ("unused", "code that no sibling repository uses"),
             ("time [SESSION]", "where a session's time went"),

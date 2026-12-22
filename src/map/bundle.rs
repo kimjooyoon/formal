@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::{CommandLine, Map, Plan, SHOWN};
+use super::{Answer, CommandLine, Map, Plan, SHOWN};
 use crate::{Result, digest, rules};
 
 const NAME: usize = 4;
@@ -146,9 +146,21 @@ impl Map {
         Definitions { refs: refs.collect(), definitions }
     }
 
-    pub(super) fn show_each(&self, names: &[&str]) -> Result<Definitions<'_>> {
-        let found = names.iter().map(|name| self.called(name)).collect::<Result<_>>()?;
-        Ok(self.definitions(found, &BTreeSet::new()))
+    // As `show` where that takes no more bytes: always when nothing repeats.
+    pub(super) fn show_each(&self, names: &[&str]) -> Result<Answer<'_>> {
+        let found = names.iter().map(|name| self.called(name)).collect::<Result<Vec<_>>>()?;
+        let plain = Answer::Text(self.shown(found.iter().flatten()));
+        let count = found.iter().flatten().count();
+        if found.iter().flatten().collect::<BTreeSet<_>>().len() == count {
+            return Ok(plain);
+        }
+        let each = Answer::Definitions(self.definitions(found, &BTreeSet::new()));
+        Ok(if serde_json::to_vec(&each)?.len() < serde_json::to_vec(&plain)?.len() { each } else { plain })
+    }
+
+    pub(super) fn ids_of(&self, names: &[&str]) -> Result<String> {
+        let found = names.iter().map(|name| self.called(name)).collect::<Result<Vec<_>>>()?;
+        Ok(found.into_iter().flatten().map(|at| self.id(at)).collect::<Vec<_>>().join("\n"))
     }
 
     fn one(&self, name: &str) -> Result<usize> {
