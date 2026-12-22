@@ -1,3 +1,4 @@
+mod bundle;
 mod verify;
 
 use serde::Serialize;
@@ -53,6 +54,8 @@ pub struct Map {
     integration: OnceLock<BTreeMap<String, BTreeSet<String>>>,
     promises: OnceLock<Vec<bool>>,
     terms: OnceLock<HashMap<String, Vec<(usize, f64)>>>,
+    marks: OnceLock<bundle::Marks>,
+    read: bundle::Files,
 }
 
 const SHOWN: usize = 8;
@@ -142,16 +145,22 @@ enum Answer<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         tests: Option<Locations<'a>>,
     },
+    Definitions(bundle::Definitions<'a>),
+    Bundle(bundle::Bundle<'a>),
 }
 
 impl Map {
     pub fn find(&self, words: &[&str]) -> Result<String> {
+        self.found(words, |at| self.line(at))
+    }
+
+    fn found(&self, words: &[&str], line: impl Fn(usize) -> String) -> Result<String> {
         let mut texts = 0;
         let found = self.search(&words.join(" ")).into_iter().filter(|at| {
             texts += usize::from(self.nodes[*at].kind == Kind::Text);
             self.nodes[*at].kind != Kind::Text || texts <= SHOWN / 4
         });
-        let found: Vec<String> = found.take(SHOWN).map(|at| self.line(at)).collect();
+        let found: Vec<String> = found.take(SHOWN).map(line).collect();
         if found.is_empty() { Err("nothing is about that".into()) } else { Ok(found.join("\n")) }
     }
 
@@ -176,7 +185,7 @@ impl Map {
         let mut from = Vec::new();
         let mut missing = BTreeSet::new();
         for name in names {
-            let hits = self.matches(name);
+            let hits = if bundle::is_id(name) { vec![self.identified(name)?] } else { self.matches(name) };
             if hits.is_empty() {
                 missing.insert(*name);
             }
@@ -436,14 +445,22 @@ impl Map {
             return self.pending().map(Answer::Plan);
         }
         self.ensure_index(false)?;
+        if matches!(words.first(), Some(&("find-ids" | "show-each" | "bundle")))
+            || words.iter().any(|w| bundle::is_id(w))
+        {
+            self.fresh()?;
+        }
         match words.as_slice() {
+            ["find-ids", words @ ..] if !words.is_empty() => self.found(words, |at| self.identified_line(at)).map(Answer::Text),
+            ["show-each", names @ ..] if !names.is_empty() => self.show_each(names).map(Answer::Definitions),
+            ["bundle", args @ ..] if !args.is_empty() => self.bundle(args).map(Answer::Bundle),
             ["find", words @ ..] if !words.is_empty() => self.find(words).map(Answer::Text),
             ["show", names @ ..] if !names.is_empty() => self.show(names).map(Answer::Text),
             ["impact", name] => self.impact(Some(name)).map(Answer::Text),
             [kind @ ("checks-each" | "checks-map"), names @ ..] if !names.is_empty() => self.checks_each(names, *kind=="checks-map"),
             [kind @ ("tests" | "checks"), names @ ..] if !names.is_empty() => self.tests(names, *kind == "checks").map(Answer::Plan),
             _ => Err(
-                "expected find WORDS, show NAME.., impact NAME, tests NAME.., checks-each NAME.., checks-map NAME.. or checks [NAME..]"
+                "expected find WORDS, find-ids WORDS, show NAME.., show-each NAME.., bundle [rows=N] [bytes=N] [have=ID].. NAME.., impact NAME, tests NAME.., checks-each NAME.., checks-map NAME.. or checks [NAME..]"
                     .into(),
             ),
         }
@@ -550,6 +567,9 @@ impl Map {
     }
 
     fn called(&self, name: &str) -> Result<Vec<usize>> {
+        if bundle::is_id(name) {
+            return Ok(vec![self.identified(name)?]);
+        }
         let found = self.matches(name);
         if found.is_empty() { Err(format!("no {name}\nnext: cargo formal find WORDS").into()) } else { Ok(found) }
     }
@@ -607,6 +627,7 @@ impl Map {
         self.by_name.take();
         self.integration.take();
         self.promises.take();
+        self.marks.take();
         self.nodes.push(node);
         self.nodes.len() - 1
     }
@@ -628,6 +649,7 @@ impl Map {
             if file.starts_with("tools/") || !path.is_file() {
                 continue;
             }
+            self.read.note(&path);
             let text = fs::read_to_string(path)?;
             let lines: Vec<&str> = text.lines().collect();
             let mut definitions = Vec::new();
@@ -758,6 +780,7 @@ impl Map {
         for path in files(&root, "antt")? {
             let module = path.rsplit('/').next().unwrap_or(&path).trim_end_matches(".antt").to_string();
             let file = format!("{}/{module}.antt", docs::SPECS);
+            self.read.note(Path::new(&path));
             let text = fs::read_to_string(&path)?;
             let mut document = None;
             let mut start = 1;
@@ -844,13 +867,18 @@ impl Map {
 
     fn line(&self, at: usize) -> String {
         let node = &self.nodes[at];
+        self.line_as(at, format_args!("{}/{}:{}", node.repo, node.file, node.lines.start()))
+    }
+
+    fn line_as(&self, at: usize, place: impl std::fmt::Display) -> String {
+        let node = &self.nodes[at];
         let about = if node.about.is_empty() { &node.text } else { &node.about };
         let about = about.lines().find(|line| !line.starts_with("#[")).unwrap_or_default().trim();
         let about = about.split_inclusive(". ").next().unwrap_or_default();
         let about: String = about.chars().take(110).collect();
         let about = about.trim().trim_start_matches("--@doc ").trim_start_matches("-- ");
         let (name, about) = (&node.name, about.strip_prefix(&*node.name).unwrap_or(about).trim());
-        format!("{}/{}:{} {name}: {about}", node.repo, node.file, node.lines.start())
+        format!("{place} {name}: {about}")
     }
 
     fn all_users(&self, from: &[usize]) -> Vec<(usize, usize)> {

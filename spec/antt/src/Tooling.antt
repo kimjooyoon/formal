@@ -44,6 +44,14 @@ patience_seconds = 120
 abbrev pub record_bytes : ℕ
 record_bytes = 8192
 
+-- `query` answers `bundle` with at most this many bytes, unless it is told another limit.
+abbrev pub answer_bytes : ℕ
+answer_bytes = 30000
+
+-- `query` answers `bundle` with at most this many definitions, users and tests, unless it is told another limit.
+abbrev pub answer_rows : ℕ
+answer_rows = 1000
+
 -- `setup --build` takes this much memory, by AnTT's README, and warns where there is less.
 abbrev pub min_memory_mib : ℕ
 min_memory_mib = 9216
