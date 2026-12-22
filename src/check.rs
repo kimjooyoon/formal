@@ -50,23 +50,85 @@ fn prove(fresh: bool) -> Result<()> {
     Err(format!("{}: {}\n{}", docs::SPECS, antt.status, findings.join("\n")).into())
 }
 
-fn ask(path: &str) -> Result<()> {
-    let model = fs::read_to_string(path)?;
-    let expected = model
-        .lines()
-        .find_map(|line| line.strip_prefix("(set-info :status ")?.strip_suffix(')'))
-        .ok_or(format!("{path}: no :status"))?
-        .to_string();
-    if model.matches("(check-sat)").count() != 1 || model.contains("(echo ") {
-        return Err(format!("{path}: has to ask (check-sat), once, and print nothing else").into());
+fn query(model: &str) -> Result<(&str, String, String)> {
+    let mut full = String::new();
+    let (mut status, mut last, mut checked) = (None, None, false);
+    let (mut depth, mut start, mut quote) = (0usize, 0, None);
+    let mut chars = model.char_indices().peekable();
+    while let Some((pos, c)) = chars.next() {
+        if let Some(end) = quote {
+            if c == end && !(end == '"' && chars.next_if(|(_, v)| *v == '"').is_some()) {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            ';' => {
+                for (_, b) in chars.by_ref() {
+                    if b == '\n' {
+                        break;
+                    }
+                }
+            }
+            ' ' | '\t' | '\n' | '\r' => {}
+            '(' => {
+                if depth == 0 {
+                    if checked {
+                        return Err(format!("byte {pos}: command after check-sat").into());
+                    }
+                    start = pos;
+                }
+                depth += 1;
+            }
+            _ if depth == 0 => return Err(format!("byte {pos}: expected command").into()),
+            '"' | '|' => quote = Some(c),
+            ')' => {
+                depth -= 1;
+                if depth != 0 {
+                    continue;
+                }
+                let command = &model[start..=pos];
+                let mut words = command[1..command.len() - 1].split_ascii_whitespace();
+                let op = words.next().unwrap_or("");
+                match op {
+                    "set-info" if status.is_none() && words.next() == Some(":status") => {
+                        let value = words.next();
+                        if !matches!(value, Some("sat" | "unsat")) || words.next().is_some() {
+                            return Err(format!("byte {start}: expected sat or unsat").into());
+                        }
+                        status = value;
+                        continue;
+                    }
+                    "set-logic" | "declare-const" | "declare-fun" | "define-fun" | "declare-sort" | "define-sort" => {}
+                    "assert" => last = Some(full.len()..full.len() + command.len() + 1),
+                    "check-sat" if words.next().is_none() && last.is_some() => checked = true,
+                    _ => return Err(format!("byte {start}: unsupported or misplaced command {op}").into()),
+                }
+                full.push_str(command);
+                full.push('\n');
+            }
+            _ => {}
+        }
     }
-    let model = model.replace(&format!("(set-info :status {expected})"), "");
+    if depth != 0 {
+        return Err(format!("byte {start}: unfinished command").into());
+    }
+    if !checked {
+        return Err(format!("byte {}: missing final check-sat", model.len()).into());
+    }
+    let mut premises = full.clone();
+    premises.replace_range(last.ok_or("missing assertion")?, "");
+    Ok((status.ok_or("byte 0: missing :status")?, full, premises))
+}
+
+fn ask(path: &str) -> Result<()> {
+    let source = fs::read_to_string(path)?;
+    let (expected, model, premises) = query(&source).map_err(|e| format!("{path}: {e}"))?;
     let found = z3(&model)?;
     if found != expected {
         return Err(format!("{path}: expected {expected}, got {found}").into());
     }
-    let (premises, _) = model.rsplit_once("\n(assert ").ok_or(format!("{path}: no assertion"))?;
-    let premises = z3(&format!("{premises}\n(check-sat)"))?;
+    let premises = z3(&premises)?;
     if premises != "sat" {
         return Err(format!("{path}: the premises alone are {premises}, so the answer says nothing").into());
     }
@@ -81,7 +143,11 @@ fn z3(model: &str) -> Result<String> {
         .spawn()
         .map_err(|e| format!("z3: {e}"))?;
     z3.stdin.take().ok_or("z3: no input")?.write_all(model.as_bytes())?;
-    Ok(String::from_utf8(z3.wait_with_output()?.stdout)?.trim().to_string())
+    let output = z3.wait_with_output()?;
+    if !output.status.success() {
+        return Err(format!("z3: {}", output.status).into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_string())
 }
 
 fn compare() -> Result<()> {
@@ -99,4 +165,40 @@ fn compare() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn only_the_final_assertion_is_removed() {
+    let prefix = r#"(set-info :status unsat) ; (check-sat)
+(declare-const |a()| String)
+(assert (= |a()| "a)""(; (assert x)"))"#;
+    for gap in ["", "\n", "  ", "\n  ", "\t", "\r\n\t", "; (assert false)\n"] {
+        for premise in ["true", "false"] {
+            let model = format!("{prefix}{gap}(assert {premise}){gap}(assert\n ; )\n false){gap}(check-sat)");
+            let (expected, full, base) = query(&model).unwrap();
+            assert_eq!(expected, "unsat");
+            assert_eq!(base, format!("{}\n(assert {premise})\n(check-sat)\n", prefix.split_once('\n').unwrap().1));
+            assert!(full.ends_with("(assert\n ; )\n false)\n(check-sat)\n"));
+        }
+    }
+}
+
+#[test]
+fn unsupported_or_ambiguous_models_are_rejected() {
+    for commands in [
+        "(check-sat)",
+        "(assert true)",
+        "(assert true)(check-sat)(check-sat)",
+        "(assert false)(check-sat)(assert true)",
+        "(set-info :status sat)(assert true)(check-sat)",
+        "(push 1)(assert true)(check-sat)",
+        "(echo \"sat\")(check-sat)",
+        ")",
+        "(assert \"oops)",
+        "(assert |oops)",
+    ] {
+        let error = query(&format!("(set-info :status sat){commands}")).unwrap_err();
+        assert!(error.to_string().contains("byte"), "{commands}: {error}");
+    }
+    assert!(query("(assert true)(check-sat)").is_err());
 }
