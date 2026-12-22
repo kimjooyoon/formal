@@ -41,11 +41,13 @@ impl Place {
             root.display()
         );
         write(&root.join("gitconfig"), &git);
+        // The folder may be within this repository, whose alias would be asked.
+        write(&root.join(".cargo/config.toml"), "[alias]\nformal = \"played\"\n");
         let run = r#"[{"id":1,"workflow":"check","status":"completed","conclusion":"success","seconds":7}]"#;
         let provers = format!("cache/formal/{}", rules::RATTLE_COMMIT);
         for (file, script) in [
             ("bin/gh", format!("[ \"$1\" = run ] && echo '{run}'\nexit 0")),
-            ("bin/cargo-formal", format!("shift\nexec '{}' \"$@\"", env!("CARGO_BIN_EXE_formal"))),
+            ("bin/cargo-played", format!("shift\nexec '{}' \"$@\"", env!("CARGO_BIN_EXE_formal"))),
             (&format!("{provers}/antt"), "exit 0".into()),
             (&format!("{provers}/z3"), "exit 1".into()),
         ] {

@@ -54,7 +54,9 @@ fn run_cargo(folder: &Path, config: &[String], args: &[&str], most: usize) -> Re
             "Adding",
             "Blocking",
         ];
-        !usual.contains(&first) && !line.ends_with("... ok") && !line.is_empty()
+        let is_fine = ["running ", "test result: ok"].iter().any(|start| line.starts_with(start))
+            || line.starts_with("test ") && (line.ends_with("... ok") || line.contains(" ... ignored"));
+        !usual.contains(&first) && !is_fine && !line.is_empty()
     };
     let news: Vec<&str> = text.lines().filter(is_news).collect();
     if output.status.success() {
