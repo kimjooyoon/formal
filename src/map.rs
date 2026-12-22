@@ -1,3 +1,4 @@
+mod basis;
 mod bundle;
 mod surface;
 mod verify;
@@ -173,6 +174,8 @@ enum Answer<'a> {
     },
     Definitions(bundle::Definitions<'a>),
     Bundle(bundle::Bundle<'a>),
+    Handoff(Box<basis::Handoff<'a>>),
+    Current(basis::Current),
 }
 
 impl Map {
@@ -475,6 +478,12 @@ impl Map {
         if words.as_slice() == ["checks"] {
             return self.pending().map(Answer::Plan);
         }
+        match words.as_slice() {
+            ["handoff", names @ ..] => return self.handoff(names),
+            ["reuse"] => return self.reuse(None),
+            ["reuse", basis] => return self.reuse(Some(basis)),
+            _ => {}
+        }
         self.ensure_index(false)?;
         match words.as_slice() {
             ["find-ids", words @ ..] if !words.is_empty() => self.found(words, |at| self.identified_line(at)).map(Answer::Text),
@@ -487,7 +496,7 @@ impl Map {
             [kind @ ("checks-each" | "checks-map"), names @ ..] if !names.is_empty() => self.checks_each(names, *kind=="checks-map"),
             [kind @ ("tests" | "checks"), names @ ..] if !names.is_empty() => self.tests(names, *kind == "checks").map(Answer::Plan),
             _ => Err(
-                "expected find WORDS, find-ids WORDS, ids NAME.., show NAME.., show-each NAME.., bundle [rows=N] [bytes=N] [have=ID].. NAME.., impact NAME, tests NAME.., checks-each NAME.., checks-map NAME.. or checks [NAME..]"
+                "expected find WORDS, find-ids WORDS, ids NAME.., show NAME.., show-each NAME.., bundle [rows=N] [bytes=N] [have=ID].. NAME.., impact NAME, tests NAME.., checks-each NAME.., checks-map NAME.., checks [NAME..], handoff [NAME..] or reuse [BASIS]"
                     .into(),
             ),
         }

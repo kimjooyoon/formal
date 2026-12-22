@@ -1,10 +1,12 @@
 use super::*;
 
-const KINDS: [&str; 12] = [
+const KINDS: [&str; 14] = [
     "find page alone",
     "find-ids page alone",
     "show fee alone",
     "ids page0 alone",
+    "handoff",
+    "handoff fee page0",
     "show-each fee alone fee",
     "impact alone",
     "tests alone",
