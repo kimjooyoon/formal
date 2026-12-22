@@ -40,6 +40,10 @@ min_free_mib = 4000
 abbrev pub patience_seconds : ℕ
 patience_seconds = 120
 
+-- The longest wait for another agent that ships in the same folder.
+abbrev pub wait_seconds : ℕ
+wait_seconds = 1200
+
 -- The times of all tools fit in a file of this size.
 abbrev pub record_bytes : ℕ
 record_bytes = 8192

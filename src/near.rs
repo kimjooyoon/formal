@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use serde_json::json;
 
-use crate::{Result, Scratch, cargo, ship, worktree};
+use crate::{Result, Scratch, cargo, ship, worktree, write};
 
 pub fn near() -> Result<Vec<PathBuf>> {
     let main = worktree::main_checkout()?;
@@ -14,8 +15,14 @@ pub fn near() -> Result<Vec<PathBuf>> {
     Ok(near.filter(|folder| folder.join("Cargo.toml").is_file()).collect())
 }
 
+const PATCH: &str = "patch.";
+
+pub fn is_patched(settings: &[String]) -> bool {
+    settings.iter().any(|setting| setting.starts_with(PATCH))
+}
+
 fn patch(folder: &Path, name: &str, address: &str) -> String {
-    format!("patch.{address:?}.{name}.path={:?}", folder.display().to_string())
+    format!("{PATCH}{address:?}.{name}.path={:?}", folder.display().to_string())
 }
 
 fn settings(lock: &[u8], near: &[PathBuf]) -> Result<Vec<String>> {
@@ -54,12 +61,18 @@ pub fn all() -> Result<Vec<String>> {
     settings(&fs::read("Cargo.lock")?, &near()?)
 }
 
+// Cargo gets a lock file of its own, so nobody sees that of the folder change.
 fn with<T>(folder: &Path, near: &[PathBuf], work: impl FnOnce(&[String]) -> Result<T>) -> Result<T> {
-    let lock = folder.join("Cargo.lock");
-    let before = fs::read(&lock)?;
-    let settings = settings(&before, near)?;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let before = fs::read(folder.join("Cargo.lock"))?;
+    let own = format!("target/lock-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed));
+    let own = std::path::absolute(folder)?.join(own);
+    let lock = own.join("Cargo.lock");
+    write(&lock, &before)?;
+    let mut settings = settings(&before, near)?;
+    settings.push(format!("resolver.lockfile-path={:?}", lock.display().to_string()));
     let done = work(&settings);
-    fs::write(&lock, before)?;
+    fs::remove_dir_all(own)?;
     done
 }
 

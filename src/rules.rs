@@ -5,6 +5,7 @@ pub const MAX_WORKTREES: u64 = 8;
 pub const MAX_TARGET_MIB: u64 = 200;
 pub const MIN_FREE_MIB: u64 = 4000;
 pub const PATIENCE_SECONDS: u64 = 120;
+pub const WAIT_SECONDS: u64 = 1200;
 pub const RECORD_BYTES: u64 = 8192;
 pub const ANSWER_BYTES: u64 = 30000;
 pub const ANSWER_ROWS: u64 = 1000;

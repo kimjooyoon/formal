@@ -4,7 +4,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
-use std::{fs, iter};
+use std::{
+    fs::{self, File},
+    iter,
+};
 
 use crate::{
     Result, Scratch, attack, builds, check, digest, docs, git, near, output, record, rules, tracked, worktree, write,
@@ -62,8 +65,9 @@ pub fn test(folder: &Path, config: &[String]) -> Result<String> {
     if !folder.join("src").exists() {
         return Ok("ok".into());
     }
+    let is_alone = !near::is_patched(config);
     let (state, tested) = (code(folder)?, folder.join("target/tested"));
-    if config.is_empty() {
+    if is_alone {
         if fs::read_to_string(&tested).is_ok_and(|tested| tested == state) {
             return Ok("ok".into());
         }
@@ -71,7 +75,7 @@ pub fn test(folder: &Path, config: &[String]) -> Result<String> {
     }
     let works = [&CLIPPY[..], &TEST].map(|args| move || cargo(folder, config, args));
     let done = side_by_side(works.into()).map_err(|errors| once(&errors.to_string()))?;
-    if config.is_empty() {
+    if is_alone {
         fs::write(tested, state)?;
     }
     Ok(format!("ok: {}", done.join(", ")))
@@ -122,7 +126,7 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     let here = Path::new(".").canonicalize()?;
     let mut given = with.to_vec();
     given.push(here.clone());
-    let waves = family(&given)?;
+    let (waves, _held) = held(&given)?;
     let all = waves.concat();
     for folder in all.iter().filter(|folder| !given.contains(folder)) {
         if !git(folder, &["status", "--short"])?.is_empty() {
@@ -147,7 +151,15 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
         let is_tested = all.len() > 1 && codes()? == tested;
         let push = |folder: &PathBuf| {
             let (folder, shipped) = (folder.clone(), &shipped);
-            move || push_there(&folder, shipped, is_tested, message)
+            move || {
+                let is_clean = git(&folder, &["status", "--short", "Cargo.lock"])?.is_empty();
+                push_there(&folder, shipped, is_tested, message).inspect_err(|_| {
+                    // Nobody else can ship where a failed one leaves a changed file.
+                    if is_clean {
+                        _ = git(&folder, &["checkout", "-q", "HEAD", "--", "Cargo.lock"]);
+                    }
+                })
+            }
         };
         if let Err(error) = side_by_side(wave.iter().map(push).collect()) {
             let done: Vec<&String> = shipped.keys().collect();
@@ -163,6 +175,53 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     }
     let names: Vec<&str> = shipped.keys().map(String::as_str).collect();
     Ok(format!("pushed {}\nnext: cargo formal ci, which waits for the CI", names.join(" ")))
+}
+
+// Only one at a time changes a folder; the others wait.
+fn held(given: &[PathBuf]) -> Result<(Vec<Vec<PathBuf>>, Vec<File>)> {
+    loop {
+        let waves = family(given)?;
+        let mut all = waves.concat();
+        all.sort();
+        let start = Instant::now();
+        let hold =
+            |folder: &PathBuf| wait_for(&folder.join("target/ship.lock"), &format!("a ship in {}", folder.display()));
+        let held = all.iter().map(hold).collect::<Result<Vec<_>>>()?;
+        // What was shipped meanwhile may have other users.
+        if start.elapsed() < LOOK || family(given)? == waves {
+            return Ok((waves, held));
+        }
+    }
+}
+
+const LOOK: Duration = Duration::from_millis(100);
+
+pub fn wait_for(path: &Path, what: &str) -> Result<File> {
+    fs::create_dir_all(path.parent().ok_or("no folder")?)?;
+    let file = File::options().append(true).create(true).open(path)?;
+    let start = Instant::now();
+    let mut is_told = false;
+    while let Err(error) = file.try_lock() {
+        if let fs::TryLockError::Error(error) = error {
+            return Err(format!("{}: {error}", path.display()).into());
+        }
+        if start.elapsed().as_secs() >= rules::WAIT_SECONDS {
+            return Err(format!("{what} takes longer than {} s", rules::WAIT_SECONDS).into());
+        }
+        if !is_told && start.elapsed() > LOOK * 10 {
+            eprintln!("waits for {what}");
+            is_told = true;
+        }
+        sleep(LOOK);
+    }
+    Ok(file)
+}
+
+// Two at once can't move the same branch of origin.
+pub fn with_origin(folder: &Path, args: &[&str]) -> Result<String> {
+    let common = git(folder, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let _held = wait_for(&Path::new(&common).join("formal.lock"), &format!("Git in {}", folder.display()))?;
+    git(folder, args)
 }
 
 pub fn local() -> Result<String> {
@@ -237,7 +296,7 @@ fn family(given: &[PathBuf]) -> Result<Vec<Vec<PathBuf>>> {
 
 fn has_new_code(folder: &Path) -> Result<bool> {
     let base = format!("origin/{}", rules::BASE_BRANCH);
-    git(folder, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
+    with_origin(folder, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
     let changed = git(folder, &["diff", "--name-only", &base])?;
     let new = git(folder, &["ls-files", "--others", "--exclude-standard"])?;
     Ok(changed.lines().chain(new.lines()).any(is_code))
@@ -264,7 +323,7 @@ fn waves(mut left: Uses) -> Result<Vec<Vec<PathBuf>>> {
 }
 
 fn push_there(folder: &Path, shipped: &Shipped, is_tested: bool, message: &str) -> Result<String> {
-    git(folder, &["pull", "-q", "--ff-only", "origin", rules::BASE_BRANCH])?;
+    with_origin(folder, &["pull", "-q", "--ff-only", "origin", rules::BASE_BRANCH])?;
     let commit = |(name, (_, commit)): (&String, &(PathBuf, String))| (name.clone(), commit.clone());
     let mut moved: BTreeMap<String, String> = shipped.iter().map(commit).collect();
     let used = sources(&fs::read_to_string(folder.join("Cargo.lock"))?);
@@ -297,7 +356,7 @@ fn watched(folder: &Path) -> Result<String> {
 
 pub fn push(message: &str) -> Result<String> {
     let here = Path::new(".");
-    git(here, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
+    with_origin(here, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
     let base = format!("origin/{}", rules::BASE_BRANCH);
     if git(here, &["merge-base", "--is-ancestor", &base, "HEAD"]).is_err() {
         return Err(format!("{base} has commits that aren't here\nnext: git rebase {base}").into());
@@ -314,7 +373,7 @@ pub fn push(message: &str) -> Result<String> {
     if git(here, &["diff", "--cached", "--quiet"]).is_err() {
         git(here, &["commit", "-q", "-m", message])?;
     }
-    git(here, &["push", "-q", "origin", &format!("HEAD:{}", rules::BASE_BRANCH)])?;
+    with_origin(here, &["push", "-q", "origin", &format!("HEAD:{}", rules::BASE_BRANCH)])?;
     Ok("ok".into())
 }
 
@@ -505,7 +564,7 @@ fn wait(ci: &Ci) -> Result<u64> {
 }
 
 fn address(folder: &Path) -> Result<String> {
-    Ok(git(folder, &["remote", "get-url", "origin"])?.trim_end_matches(".git").to_string())
+    Ok(git(folder, &["config", "--get", "remote.origin.url"])?.trim_end_matches(".git").to_string())
 }
 
 pub fn package(folder: &Path) -> Result<String> {
