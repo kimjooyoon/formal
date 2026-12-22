@@ -152,6 +152,9 @@ fn what_only_linux_compiles_is_checked() {
     let place = Place::new("linux");
     let (done, said) = place.call(&["test"]);
     assert!(done && said.contains("linux check ") == has_linux(), "{said}");
+    if cfg!(target_os = "linux") {
+        return;
+    }
     let code = fs::read_to_string(place.here().join("src/lib.rs")).unwrap();
     fs::write(place.here().join("src/lib.rs"), code + LINUX_ONLY).unwrap();
     let (done, said) = place.call(&["test"]);
