@@ -4,7 +4,7 @@ use serde::Serialize;
 #[cfg(test)]
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::ops::RangeInclusive;
@@ -629,7 +629,15 @@ impl Map {
             }
             let text = fs::read_to_string(path)?;
             let lines: Vec<&str> = text.lines().collect();
-            let mut all: Vec<Occurrence> = of(2).filter_map(Occurrence::read).collect();
+            let mut definitions = Vec::new();
+            let mut references = Vec::new();
+            for found in of(2).filter_map(Occurrence::read) {
+                if found.is_definition {
+                    definitions.push((found.symbol, found.inside));
+                } else {
+                    references.push((found.symbol, found.line, found.column));
+                }
+            }
             let binary = match file.as_str() {
                 "src/main.rs" => Some(repo),
                 path => path
@@ -637,23 +645,35 @@ impl Map {
                     .and_then(|p| p.strip_suffix("/main.rs").or_else(|| p.strip_suffix(".rs")))
                     .filter(|name| !name.contains('/')),
             };
+            let mut aliases = HashMap::new();
             if ["tests/", "examples/", "src/bin/"]
                 .iter()
                 .any(|prefix| file.strip_prefix(prefix).is_some_and(|path| !path.contains('/')))
             {
-                let own: HashSet<_> =
-                    all.iter().filter(|found| found.is_definition).map(|found| found.symbol.clone()).collect();
-                all.iter_mut().filter(|found| own.contains(&found.symbol)).for_each(|found| {
-                    if let Some((package, rest)) = found.symbol.split_once(' ')
+                for (symbol, _) in &definitions {
+                    if let Some((package, rest)) = symbol.split_once(' ')
                         && let Some((_, item)) = rest.split_once(' ')
                     {
-                        found.symbol = format!("{package} {file} {item}").into();
+                        aliases.insert(symbol.clone(), format!("{package} {file} {item}"));
                     }
-                });
+                }
             }
+            let local = |symbol| {
+                if aliases.is_empty() {
+                    symbol
+                } else if let Some(alias) = aliases.get(&symbol) {
+                    Cow::Borrowed(alias.as_str())
+                } else {
+                    symbol
+                }
+            };
             let mut owners = vec![None; lines.len() + 1];
-            for found in all.iter().filter(|found| found.is_definition && !found.symbol.ends_with('/')) {
-                let Some(inside) = found.inside.clone() else { continue };
+            for (symbol, inside) in definitions {
+                let Some(inside) = inside else { continue };
+                let symbol = local(symbol);
+                if symbol.ends_with('/') {
+                    continue;
+                }
                 if inside.is_empty() || !(1..=lines.len()).contains(inside.start()) {
                     continue;
                 }
@@ -662,7 +682,7 @@ impl Map {
                 let text = lines[whole.start() - 1..*whole.end().min(&lines.len())].join("\n");
                 let about = start(&text).filter_map(|line| line.strip_prefix("///")).map(str::trim);
                 let about = about.collect::<Vec<_>>().join(" ");
-                let name = shown(&found.symbol);
+                let name = shown(&symbol);
                 let is_test = start(&text).any(|line| line == "#[test]")
                     || name.contains("tests::")
                     || file.starts_with("tests/");
@@ -675,7 +695,7 @@ impl Map {
                     text,
                     kind: if is_test { Kind::Test } else { Kind::Code },
                 });
-                ids.entry(found.symbol.to_string()).or_insert(at);
+                ids.entry(symbol.into_owned()).or_insert(at);
                 if self.nodes[at].name == "main"
                     && let Some(name) = binary
                 {
@@ -683,12 +703,13 @@ impl Map {
                 }
                 mark_owner(&mut owners, whole, at);
             }
-            for found in all.into_iter().filter(|found| !found.is_definition) {
-                if let Some(&Some((_, user))) = owners.get(found.line) {
+            for (symbol, line, column) in references {
+                if let Some(&Some((_, user))) = owners.get(line) {
+                    let symbol = local(symbol);
                     if file.starts_with("tests/")
-                        && found.symbol.ends_with(" macros/builtin/env!")
-                        && let Some(line) = lines.get(found.line - 1)
-                        && let Some(call) = line.get(found.column..)
+                        && symbol.ends_with(" macros/builtin/env!")
+                        && let Some(line) = lines.get(line - 1)
+                        && let Some(call) = line.get(column..)
                         && let Some(arg) = call.strip_prefix("env!").and_then(|s| s.trim_start().strip_prefix('('))
                         && let Some(name) = arg
                             .trim_start()
@@ -696,10 +717,12 @@ impl Map {
                             .and_then(|s| s.split_once('"').map(|(name, _)| name))
                     {
                         uses.entry(executable(name)).or_default().push(user);
-                    } else if let Some(users) = uses.get_mut(found.symbol.as_ref()) {
-                        users.push(user);
+                    } else if let Some(users) = uses.get_mut(symbol.as_ref()) {
+                        if users.last() != Some(&user) {
+                            users.push(user);
+                        }
                     } else {
-                        uses.insert(found.symbol.into_owned(), vec![user]);
+                        uses.insert(symbol.into_owned(), vec![user]);
                     }
                 }
             }
@@ -936,42 +959,59 @@ impl Map {
     }
 
     fn search(&self, words: &str) -> Vec<usize> {
-        let wanted: BTreeSet<String> = split(words).collect();
+        let wanted: BTreeSet<_> = split(words).collect();
         let terms = self.terms.get_or_init(|| {
             let mut terms: HashMap<String, Vec<(usize, f64)>> = HashMap::new();
+            let mut lengths = vec![0usize; self.nodes.len()];
             for (at, node) in self.nodes.iter().enumerate() {
-                let mut counts = HashMap::new();
-                let mut length = 0;
                 for (text, weight) in [(&node.name, 6), (&node.about, 3), (&node.text, 1)] {
                     for word in split(text) {
-                        *counts.entry(word).or_insert(0usize) += weight;
-                        length += usize::from(weight == 1);
+                        lengths[at] += usize::from(weight == 1);
+                        let hits = match terms.get_mut(word.as_ref()) {
+                            Some(hits) => hits,
+                            None => terms.entry(word.into_owned()).or_default(),
+                        };
+                        if let Some((last, count)) = hits.last_mut()
+                            && *last == at
+                        {
+                            *count += weight as f64;
+                        } else {
+                            hits.push((at, weight as f64));
+                        }
                     }
                 }
-                for (word, count) in counts {
-                    let count = count as f64;
-                    let frequency = count / (count + 1.0 + length as f64 / 60.0);
-                    terms.entry(word).or_default().push((at, frequency));
+            }
+            for hits in terms.values_mut() {
+                for (at, count) in hits {
+                    *count /= *count + 1.0 + lengths[*at] as f64 / 60.0;
                 }
             }
             terms
         });
         let mut scores = vec![0.0; self.nodes.len()];
-        for hits in wanted.iter().filter_map(|word| terms.get(word)) {
+        let mut found = Vec::new();
+        for hits in wanted.iter().filter_map(|word| terms.get(word.as_ref())) {
             let rare = (self.nodes.len() as f64 / (1.0 + hits.len() as f64)).ln().max(0.1);
             for &(at, frequency) in hits {
+                if scores[at] == 0.0 {
+                    found.push(at);
+                }
                 scores[at] += frequency * rare;
             }
         }
+        if found.len() < 2 {
+            return found;
+        }
         let mut whole = scores.clone();
-        for (used, users) in self.users.iter().enumerate() {
-            for user in users {
-                whole[used] = f64::max(whole[used], scores[used] + 0.2 * scores[*user]);
-                whole[*user] = f64::max(whole[*user], scores[*user] + 0.2 * scores[used]);
+        for &used in &found {
+            for &user in &self.users[used] {
+                if scores[user] > 0.0 {
+                    whole[used] = f64::max(whole[used], scores[used] + 0.2 * scores[user]);
+                    whole[user] = f64::max(whole[user], scores[user] + 0.2 * scores[used]);
+                }
             }
         }
-        let mut found: Vec<usize> = (0..whole.len()).filter(|at| scores[*at] > 0.0).collect();
-        found.sort_by(|a, b| whole[*b].total_cmp(&whole[*a]));
+        found.sort_unstable_by(|a, b| whole[*b].total_cmp(&whole[*a]).then_with(|| a.cmp(b)));
         found
     }
 }
@@ -1011,7 +1051,7 @@ fn function(line: &str) -> Option<&str> {
     rest.split(['(', '<']).next().filter(|_| is_start)
 }
 
-fn split(text: &str) -> impl Iterator<Item = String> + '_ {
+fn split(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     let words = text.split(|c: char| !c.is_alphanumeric()).flat_map(|word| {
         let mut rest = word;
         std::iter::from_fn(move || {
@@ -1034,9 +1074,23 @@ fn split(text: &str) -> impl Iterator<Item = String> + '_ {
     });
     words.filter(|word| word.len() > 1 && !["the", "of", "is", "it", "to", "in", "and", "an"].contains(word)).map(
         |word| {
-            let word = word.to_lowercase();
-            let end = ["ing", "es", "ed", "s", "e"].iter().find_map(|end| word.strip_suffix(end));
-            end.filter(|short| short.len() > 2).map(str::to_string).unwrap_or(word)
+            let mut word = if word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+                Cow::Borrowed(word)
+            } else {
+                Cow::Owned(word.to_lowercase())
+            };
+            if let Some(len) = ["ing", "es", "ed", "s", "e"]
+                .iter()
+                .find_map(|end| word.strip_suffix(end))
+                .filter(|s| s.len() > 2)
+                .map(str::len)
+            {
+                match &mut word {
+                    Cow::Borrowed(s) => *s = &s[..len],
+                    Cow::Owned(s) => s.truncate(len),
+                }
+            }
+            word
         },
     )
 }
@@ -1583,6 +1637,41 @@ it_is_small = omega
     }
 
     #[test]
+    fn forward_references_stay_local_across_test_files() {
+        let (around, _) = example("forward");
+        let folder = around.join("upper");
+        fs::create_dir_all(folder.join("tests")).unwrap();
+        let mut index = Vec::new();
+        for name in ["first", "second"] {
+            let path = format!("tests/{name}.rs");
+            let text = format!("#[test]\nfn {name}() {{ helper(); helper(); }}\nfn helper() {{}}");
+            fs::write(folder.join(&path), &text).unwrap();
+            let helper = "upper 0.1.0 helper().";
+            index.extend(indexed(
+                &path,
+                &text,
+                &[
+                    (helper, "helper();", false),
+                    (helper, "helper();", false),
+                    (&format!("upper 0.1.0 {name}()."), &format!("fn {name}"), true),
+                    (helper, "fn helper", true),
+                ],
+            ));
+        }
+        let mut map = Map::default();
+        let mut ids = Ids::new();
+        let mut uses = Uses::new();
+        map.code("upper", &folder, index.as_slice(), &mut ids, &mut uses).unwrap();
+        for name in ["first", "second"] {
+            let key = format!("upper tests/{name}.rs helper().");
+            assert_eq!(map.nodes[ids[&key]].file, format!("tests/{name}.rs"));
+            assert_eq!(uses[&key].len(), 1);
+            assert_eq!(map.nodes[uses[&key][0]].name, name);
+        }
+        fs::remove_dir_all(around).unwrap();
+    }
+
+    #[test]
     fn executable_references_link_only_their_own_tests() {
         let (around, _) = example("spawn");
         let folder = around.join("upper");
@@ -1934,6 +2023,45 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         assert!(map.answer("checks-map").is_err());
         assert!(map.answer("checks-map job1 missing job2").is_err());
         assert!(map.answer("checks-map job1").is_ok());
+    }
+
+    #[test]
+    fn sparse_ranking_matches_all_edges_and_breaks_ties_by_definition() {
+        let mut map = Map::default();
+        for i in 0..48 {
+            map.add(node(&format!("term{}", i % 8), "", Kind::Code));
+            map.users.push((0..48).filter(|j| (i * 17 + j * 5) % 11 == 0).collect());
+        }
+        for mask in 0..256 {
+            let matches = |i: usize| mask & (1 << (i % 8)) != 0;
+            let query = (0..8).filter(|&i| matches(i)).map(|i| format!("term{i}")).collect::<Vec<_>>().join(" ");
+            let mut expected = (0..48).filter(|&i| matches(i)).collect::<Vec<_>>();
+            let mut linked = [false; 48];
+            for (i, users) in map.users.iter().enumerate() {
+                for &j in users {
+                    linked[i] |= matches(j);
+                    linked[j] |= matches(i);
+                }
+            }
+            expected.sort_by_key(|&i| !linked[i]);
+            assert_eq!(map.search(&query), expected, "{mask}");
+        }
+    }
+
+    #[test]
+    fn repeated_terms_keep_weights_and_node_lengths() {
+        let mut map = Map::default();
+        for (name, about, text) in [("pay", "pay pay", "pay pay fee"), ("fee", "pay", "fee fee"), ("pay", "", "")] {
+            let mut n = node(name, about, Kind::Code);
+            n.text = text.into();
+            map.add(n);
+            map.users.push(BTreeSet::new());
+        }
+        map.search("pay");
+        let index = map.terms.get().unwrap();
+        assert_eq!(index["pay"], [(0, 14.0 / (15.0 + 3.0 / 60.0)), (1, 3.0 / (4.0 + 2.0 / 60.0)), (2, 6.0 / 7.0)]);
+        assert_eq!(index["fee"], [(0, 1.0 / (2.0 + 3.0 / 60.0)), (1, 8.0 / (9.0 + 2.0 / 60.0))]);
+        assert!(matches!(split("payments").next(), Some(Cow::Borrowed("payment"))));
     }
 
     #[test]
