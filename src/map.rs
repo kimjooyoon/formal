@@ -628,7 +628,8 @@ impl Map {
         }
         map.users = vec![BTreeSet::new(); map.nodes.len()];
         for (used, users) in uses {
-            if let Some(used) = ids.get(&used) {
+            let whole = || ids.get(used.split_once('\0')?.1);
+            if let Some(used) = ids.get(&used).or_else(whole) {
                 map.users[*used].extend(users);
             }
         }
@@ -694,14 +695,17 @@ impl Map {
                     }
                 }
             }
-            let local = |symbol| {
-                if aliases.is_empty() {
-                    symbol
-                } else if let Some(alias) = aliases.get(&symbol) {
-                    Cow::Borrowed(alias.as_str())
-                } else {
-                    symbol
-                }
+            // The modules of tests/NAME/main.rs are a crate of their own; what it lacks is the library's.
+            let mut parts = file.split('/');
+            let target = match (parts.next(), parts.next(), parts.next()) {
+                (Some("tests"), Some(name), Some(_)) => Some(format!("tests/{name}")),
+                _ => None,
+            };
+            let target = target.filter(|target| folder.join(target).join("main.rs").is_file());
+            let local = |symbol| match (&target, aliases.get(&symbol)) {
+                (Some(target), _) => Cow::Owned(format!("{target}\0{symbol}")),
+                (_, Some(alias)) => Cow::Borrowed(alias.as_str()),
+                _ => symbol,
             };
             let before = self.nodes.len();
             let mut owners = if self.deferred { Vec::new() } else { vec![None; lines.len() + 1] };
@@ -1785,6 +1789,43 @@ it_is_small = omega
             assert_eq!(uses[&key].len(), 1);
             assert_eq!(map.nodes[uses[&key][0]].name, name);
         }
+        fs::remove_dir_all(around).unwrap();
+    }
+
+    #[test]
+    fn a_test_crate_of_several_files_keeps_its_own_names() {
+        let (around, _) = example("crate");
+        let folder = around.join("upper");
+        fs::create_dir_all(folder.join("tests/deep")).unwrap();
+        let mut index = fs::read(folder.join(INDEX)).unwrap();
+        let [page, deep, more] = ["page().", "deep().", "more/more()."].map(|name| format!("upper 0.1.0 {name}"));
+        let shop = "upper 0.1.0 Shop#";
+        for (file, text, all) in [
+            (
+                "main.rs",
+                "fn page() {}\nfn deep() { page() }",
+                vec![(&*page, "fn page", true), (&*deep, "fn deep", true), (&*page, "page() }", false)],
+            ),
+            (
+                "more.rs",
+                "fn more() { page(Shop) }",
+                vec![(&*more, "fn more", true), (&*page, "page(", false), (shop, "Shop", false)],
+            ),
+        ] {
+            let file = format!("tests/deep/{file}");
+            fs::write(folder.join(&file), text).unwrap();
+            index.extend(indexed(&file, text, &all));
+        }
+        fs::write(folder.join(INDEX), index).unwrap();
+        let file = fs::File::open(folder.join(INDEX)).unwrap();
+        let map = Map::read(&folder, std::slice::from_ref(&folder), vec![file], false).unwrap();
+        let users = |file: &str, name: &str| -> Vec<&str> {
+            let at = map.nodes.iter().position(|node| node.file == file && node.name == name).unwrap();
+            map.users[at].iter().map(|user| &*map.nodes[*user].name).collect()
+        };
+        assert_eq!(users("tests/deep/main.rs", "page"), ["deep", "more::more"]);
+        assert_eq!(users("src/lib.rs", "page"), ["a_page_shows_the_fee"]);
+        assert_eq!(users("src/lib.rs", "Shop"), ["more::more"]);
         fs::remove_dir_all(around).unwrap();
     }
 
