@@ -187,11 +187,19 @@ mod tests {
     #[test]
     fn tools_are_judged_over_all_repositories() {
         let record = |name: &str, worked, failed, mean| Record { worked, failed, mean, ..Record::new(name) };
-        let records = [record("ship a", 10, 0, 50.0), record("ship b", 10, 1, 30.0), record("check a", 5, 5, 0.1)];
-        let names = [("publish", "ship"), ("prove", "check"), ("prove", "gen")];
+        let records = [
+            record("ship a", 10, 0, 50.0),
+            record("ship b", 10, 1, 30.0),
+            record("check a", 4, 4, 0.1),
+            record("test a", 6, 2, 2.0),
+        ];
+        let names = [("prove", "check"), ("publish", "ship"), ("prove", "gen"), ("try", "test")];
         let lines = judged(names.into_iter(), &records);
-        let wanted =
-            ["ship: 21 times, 40.00 s each, 800 s, 1 failed", "check: 10 times, 0.10 s each, 0 s, 5 failed, TOO OFTEN"];
+        let wanted = [
+            "ship: 21 times, 40.00 s each, 800 s, 1 failed",
+            "test: 8 times, 2.00 s each, 12 s, 2 failed",
+            "check: 8 times, 0.10 s each, 0 s, 4 failed, TOO OFTEN",
+        ];
         assert_eq!(lines, wanted);
     }
 

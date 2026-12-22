@@ -107,8 +107,9 @@ fn a_mistake_that_no_test_notices_is_no_failed_call() {
     let place = Place::new("verdict");
     let (done, said) = place.call(&["weaken", &place.attacks("attack src/lib.rs: most\n- a < 2\n+ a < 3\n")]);
     assert_eq!((done, said.as_str()), (false, "error: 1 of 1\nmost: NOT noticed"));
+    assert!(place.call(&["weaken"]).0);
     let tools = place.call(&["tools"]).1;
-    assert!(tools.lines().any(|line| line.starts_with("weaken: 1 times") && line.ends_with(" 0 failed")), "{tools}");
+    assert!(tools.lines().any(|line| line.starts_with("weaken: 2 times") && line.ends_with(" 0 failed")), "{tools}");
 }
 
 #[test]
@@ -117,6 +118,10 @@ fn ci_waits_once_for_each_pushed_commit() {
     let first = place.call(&["ci"]);
     assert!(first.0 && first.1.ends_with("CI 7 s"), "{}", first.1);
     let asked = place.asked();
+    let kept =
+        |file: &str| String::from_utf8_lossy(&fs::read(place.0.join("cache/formal").join(file)).unwrap()).into_owned();
+    assert!(kept("times").contains("run here"));
+    assert_eq!(kept("builds"), format!("{}\n", place.here().canonicalize().unwrap().display()));
     assert_eq!((place.call(&["ci"]), place.asked()), (first, asked), "what passed is known");
     place.commit();
     let (done, said) = place.call(&["ci"]);

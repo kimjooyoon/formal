@@ -89,6 +89,13 @@ fn judged(attack: &Attack, (passed, why): &switch::Outcome) -> Option<(bool, Opt
     }
 }
 
+fn cause(said: &str) -> String {
+    let mut lines = said.lines().skip_while(|line| !line.starts_with("error"));
+    let error = lines.next().unwrap_or_default();
+    let place = lines.next().and_then(|line| line.trim_start().strip_prefix("--> "));
+    place.map_or_else(|| error.into(), |place| format!("{error} at {place}"))
+}
+
 fn stale(attacks: &[Attack]) -> Vec<String> {
     let written = attacks.iter().filter(|attack| attack.at.is_none());
     let wrong = written.filter_map(|attack| {
@@ -155,11 +162,11 @@ pub fn weaken(attacks: &[Attack]) -> Result<String> {
         let said = fs::read_to_string(&said_at)?;
         let failed = said.lines().filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... FAILED"));
         let failed: Vec<&str> = failed.collect();
-        let why = said.lines().find(|line| line.starts_with("error")).unwrap_or_default();
+        let why = cause(&said);
         if mistake == 0 {
             _ = limit.set(start.elapsed() * 3 + Duration::from_secs(20));
         }
-        Ok((status.success(), if failed.is_empty() { why.into() } else { failed.join(", ") }))
+        Ok((status.success(), if failed.is_empty() { why } else { failed.join(", ") }))
     };
     let (mut lines, mut missed, mut skipped) = (Vec::new(), 0, 0);
     let map = Map::load().ok();
@@ -252,6 +259,12 @@ mod tests {
             let result = (passed, why.to_string());
             assert_eq!((judged(&written, &result), judged(&made, &result)), (of_written, of_made), "{why}");
         }
+    }
+
+    #[test]
+    fn a_cause_names_its_place() {
+        assert_eq!(cause("warning: x\n --> b.rs:1:1\nerror[E1]: y\n  --> a.rs:2:3\n"), "error[E1]: y at a.rs:2:3");
+        assert_eq!((cause("error: z\n\n --> c"), cause("ok")), ("error: z".into(), String::new()));
     }
 
     #[test]
