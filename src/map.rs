@@ -291,25 +291,13 @@ impl Map {
             files
         });
         let integration: BTreeSet<_> = repos.iter().filter_map(|repo| files.get(*repo)).flatten().collect();
-        let checks = repos
-            .iter()
-            .map(|repo| CommandLine { exact: 0, repo, argv: vec!["cargo", "test", "--locked", "--all-targets"] })
-            .collect();
+        let checks = repos.iter().map(|repo| CommandLine { exact: 0, repo, argv: verify::TESTS.to_vec() }).collect();
         let measurements = linked.is_none().then(|| {
             measurements
                 .iter()
                 .map(|(repo, names)| {
-                    let mut argv = vec![
-                        "cargo",
-                        "test",
-                        "--locked",
-                        "--all-targets",
-                        "--",
-                        "--ignored",
-                        "--exact",
-                        "--nocapture",
-                        "--test-threads=1",
-                    ];
+                    let mut argv = verify::TESTS.to_vec();
+                    argv.extend(["--", "--ignored", "--exact", "--nocapture", "--test-threads=1"]);
                     argv.extend(names.iter().map(|name| name.as_str()));
                     CommandLine { exact: names.len(), repo, argv }
                 })
@@ -1848,7 +1836,7 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         map.nodes[3].text = "#[test]\nfn selling() {}".into();
         let mut bytes = Vec::new();
         map.query(&b"tests fee\nchecks-map pay fee pay\nchecks-each sell\n"[..], &mut bytes).unwrap();
-        let check = r#"{"argv":["cargo","test","--locked","--all-targets"],"repo":"here"}"#;
+        let check = r#"{"argv":["cargo","test","--locked","--workspace","--all-targets"],"repo":"here"}"#;
         let expected = [
             r#"{"answer":{"checks":[CHECK],"integration_files":[],"linked":[{"distance":2,"file":"src/lib.rs","line":1,"name":"tests::selling","repo":"here"}]}}"#,
             r#"{"answer":{"groups":[[0,1,2]],"linked_counts":[1,1,1],"plan_ids":[0,0,0],"plans":[{"checks":[CHECK],"integration_files":[],"measurements":[]}],"tests":[{"file":"src/lib.rs","group":0,"line":1,"name":"tests::selling","repo":"here"}]}}"#,
@@ -2009,7 +1997,7 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         assert_eq!(plan["linked"], map.answer("tests page").unwrap()["linked"]);
         assert_eq!(plan["checks"].as_array().unwrap().len(), 2);
         assert_eq!(plan["checks"][1]["repo"], "upper");
-        assert_eq!(plan["checks"][1]["argv"], json!(["cargo", "test", "--locked", "--all-targets"]));
+        assert_eq!(plan["checks"][1]["argv"], json!(["cargo", "test", "--locked", "--workspace", "--all-targets"]));
         assert!(map.answer("tests page zzz aaa zzz").unwrap_err().to_string().contains("aaa, zzz"));
         assert!(map.answer("tests").is_err());
         fs::remove_dir_all(around).unwrap();
@@ -2032,7 +2020,7 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         assert!(plan.get("linked").is_none());
         assert_eq!(
             plan["measurements"],
-            json!([{"repo":"here","argv":["cargo","test","--locked","--all-targets","--","--ignored","--exact","--nocapture","--test-threads=1","tests::selling"]}])
+            json!([{"repo":"here","argv":["cargo","test","--locked","--workspace","--all-targets","--","--ignored","--exact","--nocapture","--test-threads=1","tests::selling"]}])
         );
         assert_eq!(map.answer("checks fee").unwrap(), plan);
         assert_eq!(map.answer("checks alone").unwrap()["measurements"], json!([]));

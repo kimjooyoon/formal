@@ -5,6 +5,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
+pub(super) const TESTS: [&str; 5] = ["cargo", "test", "--locked", "--workspace", "--all-targets"];
+
 impl Map {
     pub(crate) fn verify_all(mut self, extra: &[&str]) -> Result<String> {
         let parent = Path::new("..").canonicalize()?;
@@ -20,18 +22,8 @@ impl Map {
             self.folders.insert(name.to_string(), folder);
         }
         let repos: Vec<_> = self.folders.keys().collect();
-        let args = [
-            "cargo",
-            "test",
-            "--locked",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "--format",
-            "pretty",
-            "--color",
-            "never",
-        ];
+        let mut args = TESTS.to_vec();
+        args.extend(["--", "--format", "pretty", "--color", "never"]);
         let checked = ship::in_turns(repos.len(), repos.len().min(4), &|i| {
             let repo = repos[i];
             let job = CommandLine { repo, argv: args.to_vec(), exact: 0 };
@@ -219,8 +211,11 @@ fn workspace_verification_runs_locked_checks_before_measurements() {
     };
     let clean = workspace().verify().unwrap();
     assert_eq!(serde_json::from_str::<Value>(&clean).unwrap(), json!({"checks":[],"files":[],"measurements":[]}));
-    write(&folder.join("Cargo.toml"), "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n[workspace]\n")
+    write(&folder.join("Cargo.toml"), "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n[workspace]\nmembers=['member']\ndefault-members=['.']\n")
         .unwrap();
+    write(&folder.join("member/Cargo.toml"), "[package]\nname='member'\nversion='0.1.0'\nedition='2024'\n").unwrap();
+    let member = folder.join("member/src/lib.rs");
+    write(&member, "#[test]\nfn member_gate(){panic!()}").unwrap();
     let source = folder.join("src/lib.rs");
     let run = |body: &str| {
         write(
@@ -235,6 +230,9 @@ fn workspace_verification_runs_locked_checks_before_measurements() {
     };
     write(&source, "").unwrap();
     crate::output(Command::new("cargo").current_dir(&folder).args(["generate-lockfile", "--offline"])).unwrap();
+    assert!(run("").unwrap_err().to_string().contains("member_gate"));
+    assert!(!folder.join("ran").exists());
+    write(&member, "#[test]\nfn member_gate(){}").unwrap();
     assert!(run("panic!()").unwrap_err().to_string().contains("gate"));
     assert!(workspace().verify_all(&[]).unwrap_err().to_string().contains("gate"));
     assert!(!folder.join("ran").exists());
@@ -253,12 +251,13 @@ fn workspace_verification_runs_locked_checks_before_measurements() {
     assert!(!folder.join("ran").exists());
     let result: Value = serde_json::from_str(&run("").unwrap()).unwrap();
     assert!(folder.join("ran").is_file());
-    assert_eq!(result["checks"][0]["passed"], 1);
+    assert_eq!(result["checks"][0]["passed"], 2);
     assert_eq!(result["measurements"][0]["exact"], json!(["rate"]));
     assert_eq!(result["measurements"][0]["measured"], json!([["time", 0.2, "ms"]]));
     std::fs::remove_file(folder.join("ran")).unwrap();
     let all: Value = serde_json::from_str(&workspace().verify_all(&[]).unwrap()).unwrap();
     assert_eq!(all["scope"], "all");
+    assert_eq!(all["checks"][0]["passed"], 2);
     assert_eq!(all["checks"][0]["ignored"], 1);
     assert_eq!(all["measurements"][0]["exact"], json!(["rate"]));
     assert!(folder.join("ran").is_file());
