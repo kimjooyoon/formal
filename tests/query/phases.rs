@@ -149,7 +149,6 @@ fn measure(place: &Place, question: &str) -> Scenario {
         let phases = [ready.saturating_sub(index), index, of(&then, &["check", "answer"]), of(&then, &["write"])];
         best.phases = std::array::from_fn(|at| best.phases[at].min(phases[at]));
         let mut hasher = DefaultHasher::new();
-        // The places of temporary folders are in no answer.
         reply.text.hash(&mut hasher);
         best.answers = hasher.finish() >> 1;
     }
@@ -170,11 +169,19 @@ fn next_bottleneck() {
         measured(&format!("phases.{name}.memory"), one.memory, "KiB");
         println!("answered phases.{name}.next = {}", next(&now)[name]);
     }
+    let mut session = place.open_as_is();
+    session.ask("show alone");
+    let mut check = || {
+        session.ask("phases");
+        session.ask("show alone");
+        session.ask("phases").answer()["check"].as_u64().unwrap()
+    };
+    measured("phases.check", (0..100).map(|_| check()).min().unwrap(), "us");
     // Every row is kept, also those that are no baseline.
     let kept = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/phases.jsonl");
     let rows = fs::read_to_string(&kept).unwrap_or_default();
-    let rows = rows.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
-    let baseline = rows.filter(|row| row["rejected"] == json!([])).next_back();
+    let mut rows = rows.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let baseline = rows.rfind(|row| row["rejected"] == json!([]));
     let why = baseline.map(|row| against(&from_json(&row["scenarios"]), &now)).unwrap_or_default();
     let commit = git(Path::new(env!("CARGO_MANIFEST_DIR")), &["describe", "--always", "--dirty", "--exclude", "*"]);
     let row = json!({"commit":commit.trim(),"rejected":why,"scenarios":to_json(&now)});
