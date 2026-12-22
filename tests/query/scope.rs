@@ -34,6 +34,7 @@ struct Verdict {
     over_commands: BTreeSet<String>,
     over_tests: Tests,
     unknown: Tests,
+    unknown_commands: BTreeSet<String>,
 }
 
 // Whether the chosen checks were called, and whether a test was missed, are two questions.
@@ -44,7 +45,8 @@ fn judge(chosen: &Selection, called: &BTreeSet<String>, before: &Run, planted: &
         before.passed.iter().chain(&before.failed).chain(&before.ignored).chain(&chosen.linked).cloned().collect();
     let unknown: Tests = all.into_iter().filter(|test| !before.passed.contains(test) || !said.contains(test)).collect();
     let hurt_repos: BTreeSet<String> = hurt.iter().map(|(repo, _)| repo.clone()).collect();
-    let is_known = |repo: &&String| !planted.unfinished.contains(*repo) && !before.unfinished.contains(*repo);
+    let is_whole = |run: &Run, repo: &String| run.ms.contains_key(repo) && !run.unfinished.contains(repo);
+    let is_known = |repo: &&String| is_whole(before, repo) && is_whole(planted, repo);
     Verdict {
         uncalled: chosen.repos.difference(called).cloned().collect(),
         missing_commands: hurt_repos.difference(&chosen.repos).cloned().collect(),
@@ -52,6 +54,7 @@ fn judge(chosen: &Selection, called: &BTreeSet<String>, before: &Run, planted: &
         over_commands: chosen.repos.difference(&hurt_repos).filter(is_known).cloned().collect(),
         over_tests: chosen.linked.difference(&hurt).filter(|test| !unknown.contains(*test)).cloned().collect(),
         unknown,
+        unknown_commands: chosen.repos.iter().filter(|repo| !is_known(repo)).cloned().collect(),
     }
 }
 
@@ -74,6 +77,7 @@ impl Verdict {
             ("over_commands", self.over_commands.len()),
             ("over_tests", self.over_tests.len()),
             ("unknown", self.unknown.len()),
+            ("unknown_commands", self.unknown_commands.len()),
         ] {
             measured(&format!("scope.{name}.{what}"), count, "found");
         }
@@ -275,6 +279,12 @@ fn not_called_and_missed_and_over_and_unknown_are_told_apart() {
     assert!(verdict.missing_tests.is_empty() && verdict.missing_commands.is_empty(), "{verdict:?}");
     assert_eq!(verdict.speed(&chosen, &before).unwrap_err(), "refused: 0 missing, 1 not called");
 
+    let mut wider = chosen.clone();
+    wider.repos.insert("never-run".into());
+    let verdict = judge(&wider, &wider.repos, &before, &planted);
+    assert_eq!(all(&verdict.unknown_commands), ["never-run"]);
+    assert!(verdict.over_commands.is_empty(), "{verdict:?}");
+
     // A plan that still stands says nothing about its tests.
     let basis = place.open().ask("handoff").answer()["basis"].as_str().unwrap().to_string();
     place.edit("upper/tests/pages.rs", "    page0();", "    assert_eq!(page0(), 1);");
@@ -384,6 +394,7 @@ fn scopes_of_pinned_commits() {
             let text = planted.entry(file.clone()).or_insert_with(|| fs::read_to_string(folder.join(&file)).unwrap());
             let (Some(id), Some(next)) = (id, plant(text, line)) else {
                 skipped += 1;
+                println!("answered scope.{}.skipped = {file}:{line} {name}", one.name);
                 continue;
             };
             ids.push(id.to_string());
