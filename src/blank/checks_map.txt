@@ -1,0 +1,157 @@
+
+#[cfg(test)]
+mod hidden {
+    use super::*;
+
+    struct Graph {
+        map: Map,
+        names: Vec<String>,
+        tests: BTreeSet<usize>,
+    }
+
+    impl Graph {
+        fn new() -> Graph {
+            Graph { map: Map::default(), names: Vec::new(), tests: BTreeSet::new() }
+        }
+
+        fn add(&mut self, name: &str, is_test: bool) -> usize {
+            let at = self.names.len();
+            let (kind, text) = if is_test { (Kind::Test, "#[test]\nfn t() {}") } else { (Kind::Code, "") };
+            self.map.nodes.push(Node {
+                repo: "here".into(),
+                file: "src/lib.rs".into(),
+                lines: at + 1..=at + 1,
+                name: name.into(),
+                about: String::new(),
+                text: text.into(),
+                kind,
+            });
+            self.map.users.push(BTreeSet::new());
+            self.names.push(name.into());
+            if is_test {
+                self.tests.insert(at);
+            }
+            at
+        }
+
+        fn used(&mut self, at: usize, by: usize) {
+            self.map.users[at].insert(by);
+        }
+
+        // One name after another, without any of what the answer shares between them.
+        fn reached(&self, name: &str) -> BTreeSet<String> {
+            let mut seen = BTreeSet::from([self.names.iter().position(|other| other == name).unwrap()]);
+            loop {
+                let more: BTreeSet<usize> = seen.iter().flat_map(|at| self.map.users[*at].iter().copied()).collect();
+                let before = seen.len();
+                seen.extend(more);
+                if seen.len() == before {
+                    return seen.intersection(&self.tests).map(|at| self.names[*at].clone()).collect();
+                }
+            }
+        }
+
+        fn judge(&mut self, asked: &[String]) {
+            let answer = self.map.answer(&format!("checks-map {}", asked.join(" "))).unwrap();
+            let mut found = vec![BTreeSet::new(); asked.len()];
+            let mut listed = BTreeSet::new();
+            for test in answer["tests"].as_array().unwrap() {
+                let name = test["name"].as_str().unwrap().to_string();
+                assert!(listed.insert(name.clone()), "{name} is there twice");
+                for at in answer["groups"][test["group"].as_u64().unwrap() as usize].as_array().unwrap() {
+                    assert!(found[at.as_u64().unwrap() as usize].insert(name.clone()), "a position is there twice");
+                }
+            }
+            for (at, name) in asked.iter().enumerate() {
+                assert_eq!(found[at], self.reached(name), "{at} {name}");
+                assert_eq!(answer["linked_counts"][at], found[at].len(), "{at} {name}");
+                let plan = &answer["plans"][answer["plan_ids"][at].as_u64().unwrap() as usize];
+                assert_eq!(plan["checks"][0]["repo"], "here");
+            }
+        }
+    }
+
+    fn line(count: usize) -> Graph {
+        let mut graph = Graph::new();
+        for n in 0..count {
+            let (code, test) = (graph.add(&format!("code{n}"), false), graph.add(&format!("test{n}"), true));
+            graph.used(code, test);
+        }
+        graph
+    }
+
+    fn asked(numbers: impl IntoIterator<Item = usize>) -> Vec<String> {
+        numbers.into_iter().map(|n| format!("code{n}")).collect()
+    }
+
+    #[test]
+    fn many_names() {
+        for count in [1, 5, 64, 65, 130, 200] {
+            line(count).judge(&asked(0..count));
+        }
+    }
+
+    #[test]
+    fn repeated_names() {
+        line(3).judge(&asked([0, 0]));
+        line(3).judge(&asked([2, 0, 2, 1, 2]));
+        line(90).judge(&asked((0..90).chain([70, 1, 1, 89])));
+    }
+
+    #[test]
+    fn shared_tests_and_circles() {
+        let mut graph = line(100);
+        for n in 0..100 {
+            graph.used(2 * n, 2 * ((n + 1) % 100));
+        }
+        graph.judge(&asked([99, 3, 50]));
+        graph.judge(&asked(0..100));
+    }
+
+    #[test]
+    fn names_without_tests() {
+        let mut graph = line(2);
+        graph.add("alone", false);
+        graph.judge(&["alone".into()]);
+        graph.judge(&["alone".into(), "code1".into(), "test0".into(), "alone".into()]);
+    }
+
+    #[test]
+    fn unknown_names() {
+        let mut graph = line(80);
+        assert!(graph.map.answer("checks-map code1 absent").is_err());
+        let late = asked(0..80).join(" ");
+        assert!(graph.map.answer(&format!("checks-map {late} absent")).is_err());
+        assert!(graph.map.answer("checks-map").is_err());
+    }
+
+    #[test]
+    fn random_uses() {
+        let mut dice = 7u64;
+        let mut roll = |most: usize| {
+            dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (dice >> 33) as usize % most
+        };
+        for _ in 0..30 {
+            let count = 1 + roll(150);
+            let mut graph = line(count);
+            for _ in 0..roll(3 * count) {
+                graph.used(2 * roll(count), roll(2 * count));
+            }
+            let names: Vec<usize> = (0..1 + roll(2 * count)).map(|_| roll(count)).collect();
+            graph.judge(&asked(names));
+        }
+    }
+
+    // Nothing that is written says these: they only tell whether an answer is the same as before, byte for byte.
+    #[test]
+    fn unspecified_order() {
+        let mut graph = line(70);
+        let answer = graph.map.answer(&format!("checks-map {}", asked((0..70).chain([3, 0])).join(" "))).unwrap();
+        for group in answer["groups"].as_array().unwrap() {
+            assert!(group.as_array().unwrap().is_sorted_by_key(|at| at.as_u64()));
+        }
+        assert_eq!(answer["plan_ids"][0], 0);
+        assert!(answer["tests"].as_array().unwrap().is_sorted_by_key(|test| test["group"].as_u64()));
+    }
+}

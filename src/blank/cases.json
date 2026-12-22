@@ -1,0 +1,7 @@
+{"commit":"3dc5fff","file":"src/map.rs","request":"`cargo formal query -` answers `checks-map NAME...` again as `cargo formal graph checks-map` and its callers say. Write the bodies that are `todo!()` in FILE, and change nothing else.","cases":[
+{"name":"links","blank":["fn scopes("]},
+{"name":"groups","blank":["fn checks_each("]},
+{"name":"commands","blank":["fn commands<'a>("]},
+{"name":"links-groups","blank":["fn scopes(","fn checks_each("]},
+{"name":"all","blank":["fn called(&self","fn scopes(","fn checks_each(","fn commands<'a>("]}
+]}
