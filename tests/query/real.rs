@@ -8,6 +8,8 @@ const TOOL: &str = "formal";
 const COMMITS: usize = 10;
 const CASES: usize = 12;
 const ROUNDS: usize = 5;
+// How often a single call is asked, for a percentile of its own.
+const ONE_CALL: usize = 20;
 const REPEATED: [&str; 5] = [
     "map::Map<()>::build_set",
     "map::Entry::fits",
@@ -167,13 +169,19 @@ fn show_each_against_show() {
                 _ => vec![format!("{call} {}", names.join(" "))],
             };
             let mut session = workspace.open();
-            let first = session.ask("show main").micros;
+            // Answered without any index: what the process alone takes.
+            let process = session.ask("phases").micros;
+            let index = session.ask("show main").micros;
             let replies: Vec<Reply> = questions.iter().map(|question| session.ask(question)).collect();
             let mut best: Vec<u128> = replies.iter().map(|reply| reply.micros).collect();
-            for _ in 1..ROUNDS {
-                best.iter_mut()
-                    .zip(&questions)
-                    .for_each(|(best, question)| *best = session.ask(question).micros.min(*best));
+            if let [question] = &questions[..] {
+                best.extend((1..ONE_CALL).map(|_| session.ask(question).micros));
+            } else {
+                for _ in 1..ROUNDS {
+                    best.iter_mut()
+                        .zip(&questions)
+                        .for_each(|(best, question)| *best = session.ask(question).micros.min(*best));
+                }
             }
             if call == "show-each" {
                 let show = session.ask(&format!("show {}", names.join(" ")));
@@ -182,10 +190,17 @@ fn show_each_against_show() {
             }
             let name = format!("symbols.{what}.{call}");
             measured(&format!("{name}.bytes"), replies.iter().map(|reply| reply.text.len()).sum::<usize>(), "bytes");
-            measured(&format!("{name}.start"), first, "us");
+            measured(&format!("{name}.process"), process, "us");
+            measured(&format!("{name}.index"), index, "us");
             times(&name, &mut best);
             measured(&format!("{name}.memory"), workspace.open().memory(&questions), "KiB");
         }
+        let alone = |name: &&str| {
+            let start = Instant::now();
+            assert!(!workspace.open().ask(&format!("show {name}")).failed());
+            start.elapsed().as_micros()
+        };
+        times(&format!("symbols.{what}.show-processes"), &mut names.iter().step_by(5).map(alone).collect::<Vec<_>>());
     }
 }
 
