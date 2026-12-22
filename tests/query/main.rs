@@ -1,3 +1,4 @@
+mod boundary;
 mod budget;
 mod layouts;
 mod real;
