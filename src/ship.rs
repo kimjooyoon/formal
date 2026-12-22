@@ -340,40 +340,148 @@ fn github_name(url: &str) -> Option<&str> {
     (valid(owner) && valid(repo)).then_some(name)
 }
 
-fn watch(folder: &Path) -> Result<u64> {
-    let (url, commit) = (address(folder)?, git(folder, &["rev-parse", "HEAD"])?);
-    let name = github_name(&url).ok_or("CI requires a GitHub origin")?;
-    let owner = name.split('/').next().unwrap_or_default();
-    let token = output(Command::new("gh").args(["auth", "token", "-u", owner]));
-    let gh = |args: &[&str]| {
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Run {
+    id: u64,
+    workflow: String,
+    status: String,
+    conclusion: String,
+    seconds: u64,
+}
+
+impl Run {
+    fn failed(&self) -> bool {
+        self.status == "completed" && !matches!(self.conclusion.as_str(), "success" | "skipped")
+    }
+}
+
+fn state(runs: &[Run]) -> &'static str {
+    if runs.is_empty() {
+        "missing"
+    } else if runs.iter().any(Run::failed) {
+        "failed"
+    } else if runs.iter().any(|run| run.status != "completed") {
+        "pending"
+    } else {
+        "passed"
+    }
+}
+
+struct Ci {
+    repo: String,
+    head: String,
+    token: Option<String>,
+}
+
+impl Ci {
+    fn new(folder: &Path) -> Result<Self> {
+        let url = address(folder)?;
+        let repo = github_name(&url).ok_or("CI requires a GitHub origin")?;
+        let owner = repo.split('/').next().unwrap_or_default();
+        let token = output(Command::new("gh").args(["auth", "token", "-u", owner])).ok();
+        Ok(Self { repo: repo.into(), head: git(folder, &["rev-parse", "HEAD"])?, token })
+    }
+
+    fn gh(&self, args: &[&str]) -> Result<String> {
         let mut command = Command::new("gh");
-        if let Ok(token) = &token {
+        if let Some(token) = &self.token {
             command.env("GH_TOKEN", token);
         }
-        output(command.args(args).args(["-R", name]))
+        command.args(args);
+        if args[0] == "run" {
+            command.args(["-R", &self.repo]);
+        }
+        output(&mut command)
+    }
+
+    fn runs(&self) -> Result<Vec<Run>> {
+        const ROW: &str = r#"map({id:.databaseId,workflow:.workflowName,status,conclusion,
+            seconds:(try ((.updatedAt|fromdate)-(.startedAt|fromdate)) catch 0)})"#;
+        const FIELDS: &str = "status,conclusion,databaseId,workflowName,startedAt,updatedAt";
+        let json = self.gh(&["run", "list", "--commit", &self.head, "--json", FIELDS, "--jq", ROW])?;
+        Ok(serde_json::from_str(&json)?)
+    }
+
+    fn failure(&self, run: &Run) -> serde_json::Value {
+        failure(&self.repo, run, &|args| self.gh(args))
+    }
+
+    fn snapshot(&self) -> Result<serde_json::Value> {
+        let runs = self.runs()?;
+        let failures = runs.iter().filter(|r| r.failed()).map(|r| self.failure(r)).collect::<Vec<_>>();
+        Ok(serde_json::json!({"repo":self.repo,"head":self.head,"state":state(&runs),"runs":runs,"failures":failures}))
+    }
+}
+
+fn failure(repo: &str, run: &Run, gh: &dyn Fn(&[&str]) -> Result<String>) -> serde_json::Value {
+    let url = format!("https://github.com/{repo}/actions/runs/{}", run.id);
+    let mut detail = serde_json::json!({"workflow":run.workflow,"conclusion":run.conclusion,"url":url});
+    let jobs = gh(&[
+        "run",
+        "view",
+        &run.id.to_string(),
+        "--json",
+        "jobs",
+        "--jq",
+        r#"[.jobs[]|select(.conclusion!="success" and .conclusion!="skipped")|{id:.databaseId,name,conclusion,url}]"#,
+    ]);
+    if let Some(mut jobs) = jobs.ok().and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok()) {
+        for job in jobs.iter_mut().take(3) {
+            if let Some(id) = job["id"].as_u64()
+                && let Ok(notes) = gh(&[
+                    "api",
+                    &format!("repos/{repo}/check-runs/{id}/annotations"),
+                    "--jq",
+                    r#"[.[:3][]|.message[:300]]"#,
+                ])
+                && let Ok(messages) = serde_json::from_str(&notes)
+            {
+                job["annotations"] = messages;
+            }
+        }
+        detail["jobs"] = jobs.into();
+    }
+    detail
+}
+
+pub fn ci_once() -> Result<String> {
+    let report = |folder: &PathBuf| -> Result<serde_json::Value> {
+        Ok(Ci::new(folder).and_then(|ci| ci.snapshot()).unwrap_or_else(|e| {
+            serde_json::json!({
+                "repo":folder.file_name().and_then(|s|s.to_str()),"state":"unknown","error":e.to_string()
+            })
+        }))
     };
-    const ROW: &str = r#".[] | [.status, .conclusion, .databaseId, .workflowName,
-        ((.updatedAt | fromdate) - (.startedAt | fromdate))] | map(tostring) | join("\t")"#;
-    const FIELDS: &str = "status,conclusion,databaseId,workflowName,startedAt,updatedAt";
+    let repos = side_by_side(around()?.iter().map(|folder| || report(folder)).collect())?;
+    Ok(serde_json::json!({"repos":repos,"_links":{"wait":{"argv":["cargo","formal","ci"]}}}).to_string())
+}
+
+fn watch(folder: &Path) -> Result<u64> {
+    let ci = Ci::new(folder)?;
     let mut quiet = 0;
     for _ in 0..300 {
-        let runs = gh(&["run", "list", "--commit", &commit, "--json", FIELDS, "--jq", ROW])?;
-        let runs: Vec<Vec<&str>> = runs.lines().map(|run| run.split('\t').collect()).collect();
-        quiet = if runs.iter().all(|run| run[0] == "completed") { quiet + 1 } else { 0 };
+        let runs = ci.runs()?;
+        quiet = if runs.iter().all(|r| r.status == "completed") { quiet + 1 } else { 0 };
         if quiet >= if runs.is_empty() { 20 } else { 2 } {
             if runs.is_empty() {
-                return Err(format!("{name}: no CI started for {commit}").into());
+                return Err(format!("{}: no CI started for {}", ci.repo, ci.head).into());
             }
-            let Some(failed) = runs.iter().find(|run| !["success", "skipped"].contains(&run[1])) else {
-                return Ok(runs.iter().filter_map(|run| run[4].parse().ok()).max().unwrap_or_default());
+            let Some(failed) = runs.iter().find(|r| r.failed()) else {
+                return Ok(runs.iter().map(|r| r.seconds).max().unwrap_or_default());
             };
-            let log = gh(&["run", "view", failed[2], "--log-failed"])?;
+            let log = ci.gh(&["run", "view", &failed.id.to_string(), "--log-failed"]).unwrap_or_default();
             let lines: Vec<&str> = log.lines().map(|line| line.rsplit('\t').next().unwrap_or(line)).collect();
-            return Err(format!("{name}: {}\n{}", failed[3], lines[lines.len().saturating_sub(40)..].join("\n")).into());
+            return Err(format!(
+                "{}: {}\n{}",
+                ci.repo,
+                ci.failure(failed),
+                lines[lines.len().saturating_sub(40)..].join("\n")
+            )
+            .into());
         }
         sleep(Duration::from_secs(3));
     }
-    Err(format!("{name}: the CI is still running after 15 minutes").into())
+    Err(format!("{}: the CI is still running after 15 minutes", ci.repo).into())
 }
 
 fn address(folder: &Path) -> Result<String> {
@@ -488,7 +596,7 @@ fn workflow() -> String {
 mod tests {
     use std::fs;
 
-    use super::{code, own_code};
+    use super::{Run, code, failure, own_code, state};
     use crate::git;
 
     #[test]
@@ -599,5 +707,43 @@ mod tests {
         let errors = "cargo clippy in .\nerror: a\n --> x\nerror: b\n --> y\ncargo test in .\nerror: a\n --> x\nerror: c\n --> z";
         let said = "cargo clippy in .\nerror: a\n --> x\nerror: b\n --> y\ncargo test in .\nerror: c\n --> z";
         assert_eq!(super::once(errors), said);
+    }
+
+    #[test]
+    fn ci_states_preserve_incomplete_and_failed_runs() {
+        let run = |status: &str, conclusion: &str| Run {
+            id: 42,
+            workflow: "engine".into(),
+            status: status.into(),
+            conclusion: conclusion.into(),
+            seconds: 0,
+        };
+        assert_eq!(state(&[]), "missing");
+        assert_eq!(state(&[run("queued", "")]), "pending");
+        assert_eq!(state(&[run("completed", "success"), run("in_progress", "")]), "pending");
+        assert_eq!(state(&[run("completed", "success"), run("completed", "skipped")]), "passed");
+        for conclusion in ["", "cancelled", "timed_out", "failure", "action_required"] {
+            assert_eq!(state(&[run("in_progress", ""), run("completed", conclusion)]), "failed");
+        }
+    }
+
+    #[test]
+    fn ci_reports_cancelled_jobs_without_logs() {
+        let run = Run {
+            id: 42,
+            workflow: "engine".into(),
+            status: "completed".into(),
+            conclusion: "failure".into(),
+            seconds: 0,
+        };
+        let detail = failure("owner/repo", &run, &|args| match args {
+            ["run", "view", "42", ..] => Ok(r#"[{"id":123,"name":"managed-mac","conclusion":"cancelled"}]"#.into()),
+            ["api", "repos/owner/repo/check-runs/123/annotations", ..] => Ok(r#"["no runner available"]"#.into()),
+            _ => panic!("{args:?}"),
+        });
+        assert_eq!(detail["jobs"][0]["annotations"][0], "no runner available");
+        let missing = failure("owner/repo", &run, &|_| Err("not available".into()));
+        assert_eq!(missing["url"], "https://github.com/owner/repo/actions/runs/42");
+        assert_eq!(missing["conclusion"], "failure");
     }
 }

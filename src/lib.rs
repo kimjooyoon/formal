@@ -253,6 +253,7 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
             Ok(format!("{}\n{reached}", ship::ship(message, &folders)?).trim_end().into())
         }
         ["ci"] => ship::ci(),
+        ["ci", "--once"] => ship::ci_once(),
         ["local"] => ship::local(),
         ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
         ["weaken"] => attack::weaken(&mutants::since(Path::new("."), &published, MISTAKES)?),
