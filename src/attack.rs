@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use crate::map::Map;
-use crate::{Result, Scratch, cargo, digest, near, ship, switch, tracked, write};
+use crate::{Result, Scratch, Verdict, cargo, digest, near, ship, switch, tracked, write};
 
 const ATTACKS: &str = "spec/attacks.txt";
 
@@ -42,10 +42,12 @@ pub fn parse(text: &str) -> Result<Vec<Attack>> {
     for line in text.lines() {
         if let Some((file, name)) = line.strip_prefix("attack ").and_then(|rest| rest.split_once(": ")) {
             attacks.push(Attack { file: file.into(), name: name.into(), ..Attack::default() });
-        } else if let (Some(attack), Some((sign, text))) = (attacks.last_mut(), line.split_once(' ')) {
+        } else if let Some(attack) = attacks.last_mut() {
+            let (sign, text) = line.split_once(' ').unwrap_or((line, ""));
             match sign {
                 "-" => attack.old.push(text.into()),
                 "+" => attack.new.push(text.into()),
+                "" if text.trim().is_empty() => {}
                 _ => return Err(format!("what is this? {line}").into()),
             }
         }
@@ -87,7 +89,31 @@ fn judged(attack: &Attack, (passed, why): &switch::Outcome) -> Option<(bool, Opt
     }
 }
 
+fn stale(attacks: &[Attack]) -> Vec<String> {
+    let written = attacks.iter().filter(|attack| attack.at.is_none());
+    let wrong = written.filter_map(|attack| {
+        let text = fs::read_to_string(&attack.file).map_err(|e| format!("{}: {}: {e}", attack.name, attack.file));
+        text.and_then(|text| attack.apply(&text).map_err(|e| e.to_string())).err()
+    });
+    wrong.collect()
+}
+
+pub fn weaken_as(name: &str, text: &str) -> Result<String> {
+    let attacks = parse(text)?;
+    if attacks.is_empty() {
+        return Err(format!("{name}: no line `attack FILE: NAME`, with `- OLD` and `+ NEW` lines after it").into());
+    }
+    weaken(&attacks)
+}
+
 pub fn weaken(attacks: &[Attack]) -> Result<String> {
+    if attacks.is_empty() {
+        return Ok("ok: no changed code to weaken".into());
+    }
+    let stale = stale(attacks);
+    if !stale.is_empty() {
+        return Err(stale.join("\n").into());
+    }
     let copy = Path::new("target/weaken");
     let put = |file: &str, text: &[u8]| -> Result<()> {
         let path = copy.join(file);
@@ -166,7 +192,7 @@ pub fn weaken(attacks: &[Attack]) -> Result<String> {
     if missed == 0 {
         Ok(format!("ok: {tried} noticed\n{lines}"))
     } else {
-        Err(format!("{missed} of {tried}\n{lines}").into())
+        Err(Box::new(Verdict(format!("{missed} of {tried}\n{lines}"))))
     }
 }
 
@@ -246,5 +272,7 @@ mod tests {
         assert_eq!(attacks[0].apply("x\na\nb\na\nb\n").unwrap(), "x\nc\na\nb\n", "only the first");
         assert_eq!(attacks[1].apply("x\n").unwrap(), "x\n\nend\n");
         assert!(attacks[0].apply("a\n").is_err() && parse("attack f: one\n* a").is_err());
+        let empty = parse("attack f: one\n-\n+ c\n\n").unwrap();
+        assert_eq!((empty[0].old.len(), empty[0].new.len()), (1, 1), "a sign alone is an empty line");
     }
 }

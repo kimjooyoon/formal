@@ -287,7 +287,6 @@ fn push_there(folder: &Path, shipped: &Shipped, is_tested: bool, message: &str) 
 
 fn watched(folder: &Path) -> Result<String> {
     let seconds = watch(folder)?;
-    record::record("ci", folder, Some(seconds as f32));
     Ok(format!("ok: {} {}, CI {seconds} s", package(folder)?, git(folder, &["rev-parse", "--short", "HEAD"])?))
 }
 
@@ -457,7 +456,23 @@ pub fn ci_once() -> Result<String> {
 }
 
 fn watch(folder: &Path) -> Result<u64> {
-    let ci = Ci::new(folder)?;
+    let head = git(folder, &["rev-parse", "HEAD"])?;
+    let passed = folder.join("target/ci");
+    let known = fs::read_to_string(&passed).unwrap_or_default();
+    if let Some(seconds) = known.strip_prefix(&head).and_then(|seconds| seconds.trim().parse().ok()) {
+        return Ok(seconds);
+    }
+    let pushed = ["for-each-ref", "--count=1", "--contains", &head, "refs/remotes/origin"];
+    if git(folder, &pushed)?.is_empty() {
+        return Err(format!("{}: {} isn't pushed", package(folder)?, &head[..7]).into());
+    }
+    let seconds = wait(&Ci::new(folder)?)?;
+    record::record("run", folder, Some(seconds as f32));
+    write(&passed, format!("{head} {seconds}"))?;
+    Ok(seconds)
+}
+
+fn wait(ci: &Ci) -> Result<u64> {
     let mut quiet = 0;
     for _ in 0..300 {
         let runs = ci.runs()?;

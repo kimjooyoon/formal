@@ -3,14 +3,13 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::{Result, rules, setup};
+use crate::{Result, Verdict, rules, setup};
 
 const PLACE: usize = 32;
 const NAME: usize = 16;
 const PLACES: usize = rules::RECORD_BYTES as usize / PLACE;
 const RECENT: f32 = 8.0;
 const ENOUGH: u32 = 8;
-const LONG: f32 = 600.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Record {
@@ -78,7 +77,8 @@ impl Record {
 pub fn timed<T>(name: &str, folder: &Path, work: impl FnOnce() -> Result<T>) -> Result<T> {
     let start = Instant::now();
     let done = work();
-    record(name, folder, done.is_ok().then(|| start.elapsed().as_secs_f32()));
+    let has_worked = done.as_ref().map_or_else(|error| error.is::<Verdict>(), |_| true);
+    record(name, folder, has_worked.then(|| start.elapsed().as_secs_f32()));
     done
 }
 
@@ -139,29 +139,19 @@ pub fn tools(names: impl Iterator<Item = (&'static str, &'static str)>) -> Resul
 }
 
 fn judged(names: impl Iterator<Item = (&'static str, &'static str)>, records: &[Record]) -> Vec<String> {
-    let (mut lines, mut advice, mut last) = (Vec::<String>::new(), Vec::new(), "");
-    for (purpose, name) in names {
+    let mut lines = Vec::new();
+    for (_, name) in names {
         let mut sum = Record::new(name);
         records.iter().filter(|r| r.name().split(' ').next() == Some(name)).for_each(|r| sum.join(r));
-        let (all, failed) = (sum.worked + sum.failed, sum.failed);
-        if purpose != last {
-            lines.push(format!("{purpose}:"));
-            last = purpose;
-        }
-        lines.push(match all {
-            0 => format!("  {name}: no record"),
-            _ => format!("  {name}: {all} times, {failed} failed, {:.2} s each, {:.0} s in all", sum.mean, sum.total()),
-        });
-        if all >= ENOUGH && failed * 4 > all {
-            advice.push((sum.total(), format!("{name} fails {failed} of {all} times: say earlier what is wrong")));
-        }
-        if sum.total() > LONG {
-            advice.push((sum.total(), format!("{name} took {:.0} s in all: make it faster or rarer", sum.total())));
+        let (all, failed, total) = (sum.worked + sum.failed, sum.failed, sum.total());
+        if all > 0 {
+            let often = if all >= ENOUGH && failed * 4 > all { ", TOO OFTEN" } else { "" };
+            let line = format!("{name}: {all} times, {:.2} s each, {total:.0} s, {failed} failed{often}", sum.mean);
+            lines.push((total, line));
         }
     }
-    advice.sort_by(|a, b| b.0.total_cmp(&a.0));
-    lines.extend(advice.into_iter().map(|(_, advice)| format!("improve: {advice}")));
-    lines
+    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    lines.into_iter().map(|(_, line)| line).collect()
 }
 
 pub fn slower() -> Result<Vec<String>> {
@@ -200,15 +190,8 @@ mod tests {
         let records = [record("ship a", 10, 0, 50.0), record("ship b", 10, 1, 30.0), record("check a", 5, 5, 0.1)];
         let names = [("publish", "ship"), ("prove", "check"), ("prove", "gen")];
         let lines = judged(names.into_iter(), &records);
-        let wanted = [
-            "publish:",
-            "  ship: 21 times, 1 failed, 40.00 s each, 800 s in all",
-            "prove:",
-            "  check: 10 times, 5 failed, 0.10 s each, 0 s in all",
-            "  gen: no record",
-            "improve: ship took 800 s in all: make it faster or rarer",
-            "improve: check fails 5 of 10 times: say earlier what is wrong",
-        ];
+        let wanted =
+            ["ship: 21 times, 40.00 s each, 800 s, 1 failed", "check: 10 times, 0.10 s each, 0 s, 5 failed, TOO OFTEN"];
         assert_eq!(lines, wanted);
     }
 

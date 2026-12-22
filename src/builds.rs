@@ -20,7 +20,8 @@ pub fn manage(folder: &Path) -> Result<()> {
     }
     if !known()?.contains(&folder) {
         fs::create_dir_all(setup::cache()?)?;
-        writeln!(File::options().append(true).create(true).open(list()?)?, "{}", folder.display())?;
+        let line = format!("{}\n", folder.display());
+        File::options().append(true).create(true).open(list()?)?.write_all(line.as_bytes())?;
     }
     Ok(())
 }

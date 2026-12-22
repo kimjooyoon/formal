@@ -26,6 +26,18 @@ use std::process::{Command, ExitCode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+// The tool worked, and the answer is no: not a failed call.
+#[derive(Debug)]
+struct Verdict(String);
+
+impl std::fmt::Display for Verdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for Verdict {}
+
 const MISTAKES: usize = 160;
 
 const TOOLS: [(&str, &[(&str, &str)]); 6] = [
@@ -34,40 +46,31 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
         &[
             (
                 "graph [--nav [ID]|--state [ID..]|--edit|--list|ID..|-]",
-                "return root IDs, all IDs or the dependency-first JSON slice for the requested tasks. With - read [--linked] [REPO/]ID... lines and return one answer or error per line. Restart after edits",
+                "root IDs, all IDs or the dependency-first JSON slice; - reads [--linked] [REPO/]ID... lines, one answer or error each; restart after edits",
             ),
-            ("status", "what isn't as usual here; a session starts with it"),
-            (
-                "find WORDS",
-                "what the code, the tests, the specs and the plans of all repositories next to this one say about that",
-            ),
+            ("status", "what isn't as usual here"),
+            ("find WORDS", "matching code, tests, specs and plans in all sibling repositories"),
             (
                 "impact [NAME]",
-                "what uses this, also through others, in all these repositories; without a name, what the unpublished changes reach, which of them no test reaches, and which promises of tests are others now",
+                "direct and indirect users in all sibling repositories; without NAME: what unpublished changes reach, which no test reaches, which test promises changed",
             ),
-            ("show NAME..", "the code, the test or the definition with this name, instead of its whole file"),
+            ("show NAME..", "the definition alone"),
             (
                 "query -",
                 "read find WORDS, show NAME.., impact NAME, tests NAME.. (test locations), checks-each NAME.. (independent plans), checks-map NAME.. (plans and test membership) or checks [NAME..] (commands for names or dirty files) from stdin on one repository snapshot. One JSON answer or error per line. Restart after edits",
             ),
-            ("unused", "what no code in any of these repositories uses"),
-            ("time [SESSION]", "where the time of an agent's session went"),
-            (
-                "tools",
-                "these tools by purpose: how often each is used, fails and how long it takes, and which of them to improve",
-            ),
-            ("help [NAME]", "the tools, or how to call one"),
+            ("unused", "code that no sibling repository uses"),
+            ("time [SESSION]", "where a session's time went"),
+            ("tools", "use, time and failures of each tool, most time first"),
+            ("help [NAME]", "tools, or how to call one"),
         ],
     ),
     (
         "prove",
         &[
-            (
-                "check [--fresh]",
-                "prove the specs, run Z3, compare the generated files; --fresh ignores the last result",
-            ),
-            ("attack", "break copies of the specs as spec/attacks.txt says, and see that check notices"),
-            ("gen", "write the files that the formal sources define"),
+            ("check [--fresh]", "prove specs, run Z3, compare generated files; --fresh ignores the last result"),
+            ("attack", "break spec copies as spec/attacks.txt says; check must notice"),
+            ("gen", "write the generated files"),
         ],
     ),
     (
@@ -79,27 +82,21 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "run locked tests in all managed sibling workspaces plus named siblings, then exact measurements, returning JSON",
             ),
             ("test", "check the Rust code: format, clippy, tests"),
-            (
-                "local",
-                "the same for all repositories with changes, and for those that use them, with each other as they are now",
-            ),
-            (
-                "local CARGO..",
-                "run Cargo, as in `local test`, with the repositories next to this one as they are now, also unpublished",
-            ),
+            ("local", "`test` for all changed repositories and their users, against each other's working trees"),
+            ("local CARGO..", "Cargo against the siblings' working trees, as in `local test`"),
             (
                 "weaken [since COMMIT]",
-                "make small mistakes in the code that changed since it was pushed, or since COMMIT, and show those that no test notices",
+                "make mistakes in code changed since the push, or COMMIT; show those no test notices",
             ),
             (
                 "weaken FILE",
-                "break copies of the code as FILE says, written like spec/attacks.txt, and see that the tests notice; - reads the input",
+                "the same with the mistakes in FILE, or stdin for -: lines `attack FILE: NAME`, `- OLD`, `+ NEW`",
             ),
-            ("trial", "how agents that had never seen the program got on with it, and what they guessed wrong"),
-            ("trial new", "get the next one ready as spec/trial says; prints what to tell a new agent"),
+            ("trial", "calls and wrong guesses of agents new to the program"),
+            ("trial new", "prepare one as spec/trial says; prints the brief"),
             (
                 "measure [NAME [COMMIT]]",
-                "run the measurements here, or those with this name, next to the published version or COMMIT; they are ignored tests that print `measured NAME NUMBER UNIT`, less being better, or `answered QUESTION = ANSWER`, to see which answers are others now",
+                "compare with the published version or COMMIT: ignored tests that print `measured NAME NUMBER UNIT` (less is better) or `answered QUESTION = ANSWER`",
             ),
         ],
     ),
@@ -108,30 +105,27 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
         &[
             (
                 "ship MESSAGE [FOLDER..]",
-                "publish all that is here, and in those repositories; test and move all that use new code of them; says what `impact` does",
+                "test and push this and FOLDERs; test, move and push their users; prints `impact`",
             ),
-            ("ci", "wait for the CI of what was pushed, here and next to this; run it in the background and go on"),
             (
-                "new NAME DESCRIPTION",
-                "make another repository next to this one, with the same setup; publishes nothing",
+                "ci",
+                "wait for the CI of HEAD here and in all siblings, in the background; a passed HEAD answers at once",
             ),
-            ("pack", "make the package that setup downloads"),
+            ("new NAME DESCRIPTION", "make a sibling repository; publishes nothing"),
+            ("pack", "make the package for setup"),
         ],
     ),
     (
         "keep",
         &[
-            ("setup [--build]", "get the provers, once for all repositories; --build makes them from source"),
-            (
-                "clean [FOLDER]",
-                "delete large builds of all repositories that use this tool; FOLDER adds another Cargo project",
-            ),
+            ("setup [--build]", "get the provers; --build from source"),
+            ("clean [FOLDER]", "delete large builds of all known repositories; FOLDER adds one"),
             ("worktree list", "the open worktrees"),
-            ("worktree new NAME", "a branch in its own folder, with the shared provers"),
-            ("worktree remove NAME", "remove a worktree without uncommitted work; keeps an unmerged branch"),
+            ("worktree new NAME", "a branch in its own folder"),
+            ("worktree remove NAME", "needs no uncommitted work; keeps an unmerged branch"),
         ],
     ),
-    ("run by itself", &[("hook", "for Claude Code, which runs it by itself")]),
+    ("run by itself", &[("hook", "Claude Code runs it")]),
 ];
 
 pub fn main() -> ExitCode {
@@ -258,8 +252,11 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
         ["weaken"] => attack::weaken(&mutants::since(Path::new("."), &published, MISTAKES)?),
         ["weaken", "since", commit] => attack::weaken(&mutants::since(Path::new("."), commit, MISTAKES)?),
-        ["weaken", "-"] => attack::weaken(&attack::parse(&std::io::read_to_string(std::io::stdin())?)?),
-        ["weaken", file] => attack::weaken(&attack::parse(&std::fs::read_to_string(here.join(file))?)?),
+        ["weaken", "-"] => attack::weaken_as("-", &std::io::read_to_string(std::io::stdin())?),
+        ["weaken", file] => {
+            let text = std::fs::read_to_string(here.join(file)).map_err(|e| format!("{file}: {e}"))?;
+            attack::weaken_as(file, &text)
+        }
         ["new", name, description] => ship::new(name, description),
         ["setup"] => setup::setup(),
         ["setup", "--build"] => setup::build(),

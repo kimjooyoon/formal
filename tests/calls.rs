@@ -72,6 +72,10 @@ impl Place {
         fs::write(&file, text).unwrap();
         file.display().to_string()
     }
+
+    fn asked(&self) -> usize {
+        fs::read_to_string(self.0.join("asked")).unwrap_or_default().lines().filter(|line| *line == "run").count()
+    }
 }
 
 fn measured(name: &str, work: impl Fn()) {
@@ -81,6 +85,50 @@ fn measured(name: &str, work: impl Fn()) {
 }
 
 const STALE: &str = "attack src/lib.rs: stale\n- a < 3\n+ a < 4\n";
+
+#[test]
+fn weaken_says_at_once_what_it_cant_use() {
+    let place = Place::new("weaken");
+    let said = |text: &str| place.call(&["weaken", &place.attacks(text)]);
+    let (done, stale) = said(&format!("{STALE}attack src/gone.rs: gone\n- a\n+ b\n"));
+    assert!(
+        !done && stale.contains("stale: src/lib.rs doesn't have") && stale.contains("gone: src/gone.rs: "),
+        "{stale}"
+    );
+    let (done, none) = said("atack src/lib.rs: x\n- a < 2\n+ a < 3\n");
+    assert!(!done && none.contains("attacks.txt: no line `attack FILE: NAME`"), "{none}");
+    assert!(place.call(&["weaken", "nowhere"]).1.starts_with("error: nowhere: "));
+    assert_eq!(place.call(&["weaken"]), (true, "ok: no changed code to weaken".into()));
+    assert!(!place.here().join("target/weaken").exists(), "nothing was copied or built");
+}
+
+#[test]
+fn a_mistake_that_no_test_notices_is_no_failed_call() {
+    let place = Place::new("verdict");
+    let (done, said) = place.call(&["weaken", &place.attacks("attack src/lib.rs: most\n- a < 2\n+ a < 3\n")]);
+    assert_eq!((done, said.as_str()), (false, "error: 1 of 1\nmost: NOT noticed"));
+    let tools = place.call(&["tools"]).1;
+    assert!(tools.lines().any(|line| line.starts_with("weaken: 1 times") && line.ends_with(" 0 failed")), "{tools}");
+}
+
+#[test]
+fn ci_waits_once_for_each_pushed_commit() {
+    let place = Place::new("ci");
+    let first = place.call(&["ci"]);
+    assert!(first.0 && first.1.ends_with("CI 7 s"), "{}", first.1);
+    let asked = place.asked();
+    assert_eq!((place.call(&["ci"]), place.asked()), (first, asked), "what passed is known");
+    place.commit();
+    let (done, said) = place.call(&["ci"]);
+    assert!(!done && said.starts_with("error: here: ") && said.ends_with(" isn't pushed"), "{said}");
+    assert_eq!(place.asked(), asked);
+    place.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let gh = fs::read_to_string(place.0.join("gh")).unwrap();
+    fs::write(place.0.join("gh"), gh.replace("success", "failure")).unwrap();
+    assert!(!place.call(&["ci"]).0);
+    fs::write(place.0.join("gh"), gh).unwrap();
+    assert!(place.call(&["ci"]).0 && place.asked() > asked, "a failure isn't kept");
+}
 
 #[test]
 #[ignore = "a measurement"]
