@@ -209,7 +209,7 @@ pub fn edit_arms() -> Result<String> {
     subject::arms("edit", EDIT_ARMS.map(|(name, _)| name), &names)
 }
 
-const EDIT: &str = "Read code by LOOK, run there: requests from stdin, one per line, one JSON answer or error each: KINDS. Open files only to edit them. Leave tests/ as it is: other tests will judge, and all of these too that ask for nothing else than this.";
+const EDIT: &str = "Read code by LOOK, run in the folder where you work: requests from stdin, one per line, one JSON answer or error each: KINDS. Open files only to edit them. Leave tests/ as it is: other tests will judge, and all of these too that ask for nothing else than this.";
 
 pub fn edit(task: &str, arm: &str, name: Option<&str>) -> Result<String> {
     let edits = edits()?;
