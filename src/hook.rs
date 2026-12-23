@@ -57,6 +57,10 @@ fn keep() -> Result<()> {
 }
 
 pub fn renew() -> Result<()> {
-    let Ok(kept) = fs::metadata(cache()?.join("agent")) else { return Ok(()) };
-    if fs::metadata(std::env::current_exe()?)?.modified()? > kept.modified()? { keep() } else { Ok(()) }
+    let (cache, program) = (cache()?, std::env::current_exe()?);
+    let Ok(kept) = fs::metadata(cache.join("agent")) else { return Ok(()) };
+    if program.starts_with(&cache) || fs::metadata(&program)?.modified()? <= kept.modified()? {
+        return Ok(());
+    }
+    keep()
 }
