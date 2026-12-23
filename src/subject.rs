@@ -407,7 +407,9 @@ fn once(place: &Path, args: &[&str]) -> Result<BTreeMap<String, bool>> {
     let start = Instant::now();
     let mut command = crate::cargo(place, &[], args);
     let _scratch = Scratch::new(place, "judge", &mut command)?;
-    let said = command.env_remove("FORMAL_ROOT").output()?;
+    let cache =
+        std::path::absolute(place)?.parent().map_or_else(|| place.join("target/cache"), |run| run.join("cache"));
+    let said = command.env("XDG_CACHE_HOME", cache).env_remove("FORMAL_ROOT").output()?;
     crate::record::record("judge", place, Some(start.elapsed().as_secs_f32()));
     let mut tests = BTreeMap::new();
     for ended in String::from_utf8_lossy(&said.stdout).lines().filter_map(crate::order::ended) {

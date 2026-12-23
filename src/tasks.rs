@@ -81,9 +81,10 @@ fn brief(subject: &Subject, kinds: &[&str], request: &str) -> String {
         .map(|kind| format!("`{kind}`"))
         .collect();
     format!(
-        "Work only in {}, keep files of your own only in {}, and read nothing of any other copy of {}. {}\n{}",
+        "Work only in {}, keep files of your own only in {}, run what you build there only with XDG_CACHE_HOME={}, and read nothing of any other copy of {}. {}\n{}",
         subject.repo().display(),
         subject.file("own").display(),
+        subject.file("cache").display(),
         ship::TOOL,
         request
             .replace("LOOK", &format!("`{}`", subject.look()))
