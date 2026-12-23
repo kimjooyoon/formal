@@ -2,8 +2,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::SystemTime;
+
+use serde_json::Value;
 
 use crate::{Result, digest};
 
@@ -22,24 +24,82 @@ pub fn run(name: &str, args: &[&str]) -> Result<()> {
         return Err(Command::new("cargo").arg(name).args(args).exec().into());
     }
     let words: Vec<&str> = alias.split(' ').collect();
-    let ["run", "--quiet", "--release", "--package", package, "--", ref first @ ..] = words[..] else {
+    let Some(Run { profile, folder, package, first }) = recognised(&words) else {
         return Err(Command::new("cargo").arg(name).args(args).exec().into());
     };
-    let program = root.join("target/release").join(package);
-    let known = program.with_extension("fast");
-    let is_known = |state: &String| fs::read_to_string(&known).is_ok_and(|known| known == *state);
-    if !state(root, &program, SystemTime::now(), false).as_ref().is_some_and(is_known) {
-        let start = SystemTime::now();
-        let mut build = Command::new("cargo");
-        build.args(["build", "--quiet", "--release", "--package", package]).current_dir(root);
-        if !build.status()?.success() {
-            return Err(Command::new("cargo").arg(name).args(args).exec().into());
+    let folder = root.join("target").join(folder);
+    // The name of the program, which need not be the package's, and what it was built from.
+    let known = folder.join(package).with_extension("fast");
+    let is_known = |kept: String| {
+        let (built, kept) = kept.split_once('\n')?;
+        let program = folder.join(built);
+        (state(root, &program, SystemTime::now(), false)? == kept).then_some(program)
+    };
+    let program = match fs::read_to_string(&known).ok().and_then(is_known) {
+        Some(program) => program,
+        None => {
+            let start = SystemTime::now();
+            let mut build = Command::new("cargo");
+            build.args(["build", "--quiet", "--message-format=json-render-diagnostics"]).args(profile);
+            let done = build.args(["--package", package]).current_dir(root).stderr(Stdio::inherit()).output()?;
+            let built = if done.status.success() { executable(&done.stdout, &folder, package) } else { None };
+            let Some((built, program)) = built else {
+                return Err(Command::new("cargo").arg(name).args(args).exec().into());
+            };
+            if let Some(state) = state(root, &program, start, true) {
+                fs::write(&known, format!("{built}\n{state}"))?;
+            }
+            program
         }
-        if let Some(state) = state(root, &program, start, true) {
-            fs::write(&known, state)?;
-        }
-    }
+    };
     Err(Command::new(program).args(first).args(args).exec().into())
+}
+
+// An alias that only builds one package and runs its program.
+struct Run<'a> {
+    profile: &'a [&'a str],
+    // Where in target/ Cargo puts what this profile builds.
+    folder: &'a str,
+    package: &'a str,
+    first: &'a [&'a str],
+}
+
+fn recognised<'a>(words: &'a [&'a str]) -> Option<Run<'a>> {
+    let ["run", "--quiet", ref rest @ ..] = words[..] else { return None };
+    let (length, folder) = match *rest {
+        ["--release", ..] => (1, "release"),
+        ["--profile", name, ..] => (2, profile_folder(name)?),
+        _ => return None,
+    };
+    let (profile, rest) = rest.split_at(length);
+    let ["--package", package, "--", ref first @ ..] = rest[..] else { return None };
+    Some(Run { profile, folder, package, first })
+}
+
+fn profile_folder(name: &str) -> Option<&str> {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    match name {
+        "dev" => Some("debug"),
+        // Built-in names that don't have a folder of their own stay with Cargo.
+        "test" | "bench" | "doc" | "debug" => None,
+        _ => (!name.is_empty() && name.chars().all(is_name)).then_some(name),
+    }
+}
+
+// The program that a build made, as its messages say: the only one, or the one with the package's name.
+fn executable(messages: &[u8], folder: &Path, package: &str) -> Option<(String, PathBuf)> {
+    let lines = messages.split(|byte| *byte == b'\n').filter_map(|line| serde_json::from_slice::<Value>(line).ok());
+    let is_program = |said: &Value| said["reason"] == "compiler-artifact" && said["target"]["kind"][0] == "bin";
+    let built: Vec<PathBuf> =
+        lines.filter(is_program).filter_map(|said| said["executable"].as_str().map(PathBuf::from)).collect();
+    let program = match &built[..] {
+        [only] => only,
+        all => all.iter().find(|program| program.file_name().is_some_and(|name| name == package))?,
+    };
+    let name = program.file_name()?.to_str()?;
+    // Settings may put it elsewhere, and then only Cargo knows where.
+    let here = folder.join(name);
+    (here.canonicalize().ok()? == program.canonicalize().ok()?).then(|| (name.to_string(), here))
 }
 
 fn external_env(source: &str) -> bool {
@@ -95,6 +155,38 @@ fn state(root: &Path, program: &Path, start: SystemTime, publishing: bool) -> Op
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn only_a_run_of_one_package_is_recognised() {
+        let read = |alias: &str| {
+            let words: Vec<&str> = alias.split(' ').collect();
+            let said = |run: Run| format!("{} {} {} {:?}", run.profile.join(" "), run.folder, run.package, run.first);
+            recognised(&words).map(said)
+        };
+        let is = |alias: &str, wanted: &str| assert_eq!(read(alias).as_deref(), Some(wanted), "{alias}");
+        is("run --quiet --release --package p --", "--release release p []");
+        is("run --quiet --profile agent --package tools --", "--profile agent agent tools []");
+        is("run --quiet --profile ship --package w -- plan.needs", "--profile ship ship w [\"plan.needs\"]");
+        is("run --quiet --profile dev --package p --", "--profile dev debug p []");
+        is("run --quiet --profile release --package p --", "--profile release release p []");
+        for alias in [
+            "run --quiet --release --",
+            "run --quiet --package p --",
+            "run --release --package p --",
+            "run --quiet --profile agent --",
+            "run --quiet --profile --package p --",
+            "run --quiet --profile ../x --package p --",
+            "run --quiet --profile test --package p --",
+            "run --quiet --profile bench --package p --",
+            "run --quiet --profile=agent --package p --",
+            "run --quiet --release --profile agent --package p --",
+            "run --quiet --profile agent --package p --features f --",
+            "run --quiet --profile agent --package p",
+            "build --quiet --profile agent --package p --",
+        ] {
+            assert_eq!(read(alias), None, "{alias}");
+        }
+    }
 
     #[test]
     fn every_change_is_seen() -> Result<()> {

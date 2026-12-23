@@ -13,6 +13,90 @@ fn formal(cache: &Path, args: &[&str]) -> String {
     String::from_utf8(done.stdout).unwrap().trim().into()
 }
 
+// A cache of its own with runs as they are after their first try, without the copies that agents work in.
+struct Runs(PathBuf);
+
+impl Drop for Runs {
+    fn drop(&mut self) {
+        _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Runs {
+    fn new(name: &str) -> Runs {
+        let cache = std::env::temp_dir().join(format!("formal trials {name} {}", std::process::id()));
+        _ = fs::remove_dir_all(&cache);
+        Runs(cache)
+    }
+
+    fn folder(&self, run: &str) -> PathBuf {
+        self.0.join("formal/trials").join(run)
+    }
+
+    fn put(&self, run: &str, solved: bool, calls: usize) {
+        let folder = self.folder(run);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("calls"), "").unwrap();
+        fs::write(folder.join("kinds"), "ids").unwrap();
+        let first = json!({"of": "first", "solved": solved, "calls": calls, "bytes": 10 * calls});
+        fs::write(folder.join("tries"), first.to_string()).unwrap();
+    }
+}
+
+#[test]
+fn void_runs_are_left_out_of_both_summaries_and_counted() {
+    for (kind, task, [old, new]) in [("plan", "known", ARMS), ("edit", "siblings", ["names", "ids"])] {
+        let runs = Runs::new(&format!("summary {kind}"));
+        let run = |arm: &str, subject: &str| format!("{kind}/{task}/{arm}/{subject}");
+        runs.put(&run(old, "one"), true, 5);
+        runs.put(&run(new, "one"), true, 2);
+        let clean = formal(&runs.0, &["trial", kind]);
+        assert!(clean.contains(&format!("{task}: 1 and 1 subjects")) && !clean.contains("void"), "{clean}");
+        runs.put(&run(old, "two"), false, 100);
+        runs.put(&run(new, "two"), false, 100);
+        assert_ne!(formal(&runs.0, &["trial", kind]), clean);
+        let voided = [run(old, "two"), run(new, "two")];
+        let said = formal(&runs.0, &["trial", "void", &voided[0], &voided[1]]);
+        assert_eq!(said, format!("{}: void\n{}: void", voided[0], voided[1]));
+        let wanted = clean.replace("\nchoose: ", "\nleft out: 2 void runs\nchoose: ");
+        assert_eq!(formal(&runs.0, &["trial", kind]), wanted);
+        // Nothing is left of a task with only void runs in an arm.
+        formal(&runs.0, &["trial", "void", &run(new, "one")]);
+        let said = formal(&runs.0, &["trial", kind]);
+        assert!(said.contains(&format!("{task}: 1 and 0 subjects")), "{said}");
+        assert!(said.contains(&format!("{old}: 0 of 0 solved at first, 0 calls, 0 bytes")), "{said}");
+        assert!(said.contains("left out: 3 void runs"), "{said}");
+    }
+}
+
+#[test]
+fn voiding_takes_only_runs_that_are_there() {
+    let runs = Runs::new("missing");
+    runs.put("plan/known/separate/one", true, 1);
+    let said = formal(&runs.0, &["trial", "void", "plan/known/separate/one", "plan/known/separate/two"]);
+    assert_eq!(said, "error: no trial plan/known/separate/two");
+    assert!(!runs.folder("plan/known/separate/one").join("void").exists());
+    assert!(!runs.folder("plan/known/separate/two").exists());
+}
+
+#[test]
+fn a_void_run_can_still_be_judged() {
+    let runs = Runs::new("judged");
+    let run = "plan/known/separate/one";
+    runs.put(run, true, 1);
+    let repo = runs.folder(run).join("formal");
+    fs::create_dir_all(&repo).unwrap();
+    let user = ["-c", "user.name=formal", "-c", "user.email=formal@localhost"];
+    let start = [&user[..], &["commit", "-q", "--allow-empty", "-m", "start"]].concat();
+    for args in [&["init", "-q"][..], &start] {
+        assert!(Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+    }
+    formal(&runs.0, &["trial", "void", run]);
+    let said = formal(&runs.0, &["trial", "judge", run]);
+    assert!(said.starts_with(&format!("{run}: failed: no answer, try 2, first try solved, ")), "{said}");
+    assert!(runs.folder(run).join("void").is_file());
+}
+
 // Does what a brief says without a model: asks through what the brief names, and chooses nothing by itself.
 struct Driver {
     repo: PathBuf,

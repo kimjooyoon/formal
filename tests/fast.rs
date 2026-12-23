@@ -26,6 +26,28 @@ impl Fixture {
         fixture
     }
 
+    // A profile of its own, and a program that is named otherwise than its package.
+    fn profiled(name: &str, profile: &str) -> Fixture {
+        let fixture = Fixture::new(name);
+        let manifest = "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[[bin]]\nname=\"other\"\npath=\"src/main.rs\"\n[profile.agent]\ninherits=\"release\"\n";
+        fixture.write("Cargo.toml", manifest);
+        let alias = format!("[alias]\nmarket = \"run --quiet --profile {profile} --package fixture --\"\n");
+        fixture.write(".cargo/config.toml", &alias);
+        fixture
+    }
+
+    // How often a call of the alias starts Cargo, its own start included.
+    fn cargo_calls(&self, exe: &Path) -> usize {
+        let calls = self.0.join("calls");
+        _ = fs::remove_file(&calls);
+        let real = env::var("CARGO").unwrap();
+        self.write("bin/cargo", &format!("#!/bin/sh\necho >> '{}'\nexec '{real}' \"$@\"\n", calls.display()));
+        said(Command::new("chmod").arg("755").arg(self.0.join("bin/cargo")));
+        let path = format!("{}:{}", self.0.join("bin").display(), env::var("PATH").unwrap());
+        said(self.command(exe, "A").env("PATH", path));
+        fs::read_to_string(&calls).map_or(0, |calls| calls.lines().count())
+    }
+
     fn write(&self, file: &str, text: &str) {
         let path = self.0.join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -124,6 +146,25 @@ fn members_and_included_files_are_build_inputs() {
     }
 }
 
+#[test]
+fn aliases_with_a_profile_start_the_built_program_without_cargo() {
+    for (profile, folder) in [("agent", "agent"), ("dev", "debug"), ("release", "release")] {
+        let fixture = Fixture::profiled(&format!("profile {profile}"), profile);
+        let stamp = fixture.0.join("target").join(folder).join("fixture.fast");
+        // The first build writes Cargo.lock, so only what comes after it is kept.
+        fixture.source("0");
+        fixture.check(false, "A");
+        for expr in ["123", "456"] {
+            fixture.source(expr);
+            let got = fixture.check(false, "A");
+            assert!(got.starts_with(expr) && got.trim().ends_with(&format!("target/{folder}/other")), "{got}");
+            assert!(fs::read_to_string(&stamp).unwrap().starts_with("other\n"));
+            assert_eq!(fixture.cargo_calls(Path::new(FORMAL)), 0, "{profile}");
+        }
+        assert!(fixture.check(true, "A").contains("other target"));
+    }
+}
+
 const BEFORE: &str = "bffa049";
 const ROUNDS: usize = 21;
 
@@ -146,9 +187,14 @@ fn before() -> PathBuf {
 #[ignore = "a measurement"]
 fn alias_calls() {
     let before = before();
-    let programs = [("before", before.as_path()), ("now", Path::new(FORMAL)), ("cargo", Path::new("cargo"))];
+    measured(&before, "alias", |name| Fixture::new(&format!("speed {name}")));
+    measured(&before, "alias.profile", |name| Fixture::profiled(&format!("speed profile {name}"), "agent"));
+}
+
+fn measured(before: &Path, kind: &str, fixture: impl Fn(&str) -> Fixture) {
+    let programs = [("before", before), ("now", Path::new(FORMAL)), ("cargo", Path::new("cargo"))];
     // A folder for each: they don't keep what they know in the same way.
-    let fixtures = programs.map(|(name, _)| Fixture::new(&format!("speed {name}")));
+    let fixtures = programs.map(|(name, _)| fixture(name));
     fixtures.iter().for_each(|fixture| fixture.source("123"));
     let mut times = [const { Vec::new() }; 3];
     for round in 0..=ROUNDS {
@@ -162,21 +208,12 @@ fn alias_calls() {
             }
         }
     }
-    let real = env::var("CARGO").unwrap();
-    let shim = &fixtures[0];
-    let calls = shim.0.join("calls");
-    shim.write("bin/cargo", &format!("#!/bin/sh\necho >> '{}'\nexec '{real}' \"$@\"\n", calls.display()));
-    said(Command::new("chmod").arg("755").arg(shim.0.join("bin/cargo")));
-    let path = format!("{}:{}", shim.0.join("bin").display(), env::var("PATH").unwrap());
     for (((name, program), mut times), at) in programs.into_iter().zip(times).zip(&fixtures) {
         times.sort_unstable();
-        println!("measured alias.{name}.median {} us", times[ROUNDS / 2]);
-        println!("measured alias.{name}.p95 {} us", times[(ROUNDS * 95).div_ceil(100) - 1]);
+        println!("measured {kind}.{name}.median {} us", times[ROUNDS / 2]);
+        println!("measured {kind}.{name}.p95 {} us", times[(ROUNDS * 95).div_ceil(100) - 1]);
         if name != "cargo" {
-            _ = fs::remove_file(&calls);
-            said(at.command(program, "A").env("PATH", &path));
-            let count = fs::read_to_string(&calls).map_or(0, |calls| calls.lines().count());
-            println!("measured alias.{name}.cargo {count} calls");
+            println!("measured {kind}.{name}.cargo {} calls", at.cargo_calls(program));
         }
     }
 }

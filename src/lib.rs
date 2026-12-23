@@ -117,6 +117,10 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "each on a new copy with hidden inputs and all tests, or against the present answer; what fails runs once more alone",
             ),
             (
+                "trial void RUN..",
+                "mark runs as not to be counted by `trial plan` and `trial edit`; RUN as for the judge, which still takes them",
+            ),
+            (
                 "measure [NAME [COMMIT]]",
                 "compare with the published version or COMMIT: ignored tests that print `measured NAME NUMBER UNIT` (less is better) or `answered QUESTION = ANSWER`; a line `under mode=alone|shared processes=N sessions=N at_once=N span=WHAT` before them says how, and shared is compared with alone in units like KiB/group, KiB/process, ms/request; raw runs: target/measures.jsonl",
             ),
@@ -264,6 +268,7 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["trial", "edit", task, arm] => tasks::edit(task, arm, None),
         ["trial", "edit", task, arm, subject] => tasks::edit(task, arm, Some(subject)),
         ["trial", "judge", runs @ ..] if !runs.is_empty() => subject::judge(runs),
+        ["trial", "void", runs @ ..] if !runs.is_empty() => subject::void(runs),
         ["measure"] => measure::measure("", &published),
         ["measure", name] => measure::measure(name, &published),
         ["measure", name, commit] => measure::measure(name, commit),

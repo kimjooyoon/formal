@@ -15,6 +15,7 @@ const LOOK: &str = "look";
 const CALLS: &str = "calls";
 const KINDS: &str = "kinds";
 const TRIES: &str = "tries";
+const VOID: &str = "void";
 const NESTED: &str = "FORMAL_TRIAL";
 const SHOWN: usize = 3;
 // Nobody answers there: a subject that ships or fetches reaches nothing.
@@ -177,6 +178,16 @@ pub fn judge(runs: &[&str]) -> Result<String> {
     Ok(runs.iter().map(judged).collect::<Result<Vec<_>>>()?.join("\n"))
 }
 
+// A void run is kept and can be judged, but the arms don't count it. All runs are there, or none is marked.
+pub fn void(runs: &[&str]) -> Result<String> {
+    let subjects = runs.iter().map(|run| Subject::find(run)).collect::<Result<Vec<_>>>()?;
+    let marked = |subject: Subject| {
+        write(&subject.file(VOID), "")?;
+        Ok(format!("{}: void", subject.run))
+    };
+    Ok(subjects.into_iter().map(marked).collect::<Result<Vec<_>>>()?.join("\n"))
+}
+
 // Where patches of copies of this commit are tried, one after another.
 pub fn bench(commit: &str) -> Result<PathBuf> {
     Ok(home()?.join("judge").join(commit).join(ship::TOOL))
@@ -193,11 +204,15 @@ struct Sum {
 // What the first tries of each arm came to, over the tasks that both arms have.
 pub fn arms(kind: &str, arms: [&str; 2], tasks: &[&str]) -> Result<String> {
     let home = home()?;
-    let of = |task: &str, arm: &str| {
+    let mut void = 0;
+    let mut of = |task: &str, arm: &str| {
         let mut sum = Sum::default();
         let runs = fs::read_dir(home.join(kind).join(task).join(arm)).into_iter().flatten().flatten();
-        let first = |run: fs::DirEntry| Subject { run: String::new(), folder: run.path() }.tries().into_iter().next();
-        for one in runs.filter_map(first) {
+        let (voided, runs): (Vec<PathBuf>, Vec<PathBuf>) =
+            runs.map(|run| run.path()).partition(|run| run.join(VOID).is_file());
+        void += voided.len();
+        let first = |folder| Subject { run: String::new(), folder }.tries().into_iter().next();
+        for one in runs.into_iter().filter_map(first) {
             sum = add(sum, Sum { solved: one.solved.into(), subjects: 1, calls: one.calls, bytes: one.bytes });
         }
         sum
@@ -212,6 +227,9 @@ pub fn arms(kind: &str, arms: [&str; 2], tasks: &[&str]) -> Result<String> {
     }
     for (arm, Sum { solved, subjects, calls, bytes }) in arms.iter().zip(sums) {
         lines.push(format!("{arm}: {solved} of {subjects} solved at first, {calls} calls, {bytes} bytes"));
+    }
+    if void > 0 {
+        lines.push(format!("left out: {void} void runs"));
     }
     lines.push(format!("choose: {}", if is_chosen(sums) { arms[1] } else { arms[0] }));
     Ok(lines.join("\n"))

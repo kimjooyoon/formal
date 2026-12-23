@@ -1,7 +1,7 @@
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::time::SystemTime;
+use std::{fs, io};
 
 use serde_json::Value;
 
@@ -58,9 +58,43 @@ fn keep() -> Result<()> {
 
 pub fn renew() -> Result<()> {
     let (cache, program) = (cache()?, std::env::current_exe()?);
-    let Ok(kept) = fs::metadata(cache.join("agent")) else { return Ok(()) };
-    if program.starts_with(&cache) || fs::metadata(&program)?.modified()? <= kept.modified()? {
-        return Ok(());
+    let built = fs::metadata(&program).and_then(|about| about.modified());
+    let kept = fs::metadata(cache.join("agent")).ok().map(|about| about.modified());
+    if replaces(&cache, &program, built, kept)? { keep() } else { Ok(()) }
+}
+
+// A copy that is kept in the cache is no newer build, however new its file is.
+fn replaces(
+    cache: &Path,
+    program: &Path,
+    built: io::Result<SystemTime>,
+    kept: Option<io::Result<SystemTime>>,
+) -> io::Result<bool> {
+    let Some(kept) = kept else { return Ok(false) };
+    Ok(!program.starts_with(cache) && built? > kept?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn only_a_newer_build_outside_the_cache_replaces_the_hook_program() -> Result<()> {
+        let cache = Path::new("/home/.cache/formal");
+        let (inside, outside) = (cache.join("trials/blank/a/1/look"), Path::new("/repo/target/release/formal"));
+        let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let is = |program: &Path, built, kept: Option<u64>| {
+            replaces(cache, program, Ok(at(built)), kept.map(|kept| Ok(at(kept))))
+        };
+        for program in [&*inside, &cache.join("agent")] {
+            for built in [1, 2, 3] {
+                assert!(!is(program, built, Some(2))?, "{}", program.display());
+            }
+        }
+        assert!(is(outside, 3, Some(2))?);
+        assert!(!is(outside, 2, Some(2))? && !is(outside, 1, Some(2))?);
+        assert!(!is(outside, 3, None)? && !is(&inside, 3, None)?);
+        Ok(())
     }
-    keep()
 }
