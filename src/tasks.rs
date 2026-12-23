@@ -81,8 +81,9 @@ fn brief(subject: &Subject, kinds: &[&str], request: &str) -> String {
         .map(|kind| format!("`{kind}`"))
         .collect();
     format!(
-        "Work only in {}, and read nothing of any other copy of {}. {}\n{}",
+        "Work only in {}, keep files of your own only in {}, and read nothing of any other copy of {}. {}\n{}",
         subject.repo().display(),
+        subject.file("own").display(),
         ship::TOOL,
         request
             .replace("LOOK", &format!("`{}`", subject.look()))

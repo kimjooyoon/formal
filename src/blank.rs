@@ -201,8 +201,9 @@ pub fn start(name: &str, subject: Option<&str>) -> Result<String> {
     let (set, case) = case(&sets, name)?;
     let subject = Subject::new(&format!("blank/{name}"), subject, &[], |repo| set.put(case, repo))?;
     Ok(format!(
-        "Work only in {}, and read nothing of any other copy of {}. {}\n{}",
+        "Work only in {}, keep files of your own only in {}, and read nothing of any other copy of {}. {}\n{}",
         subject.repo().display(),
+        subject.file("own").display(),
         ship::TOOL,
         set.request.replace("FILE", &set.file),
         subject.judge()
