@@ -480,7 +480,7 @@ mod tests {
             let mut to = Vec::new();
             let mut command = Command::new("sh");
             command.args(["-c", script]).stdout(Stdio::piped());
-            session(command, &File::create(&calls).unwrap(), kinds, asked.as_bytes(), &mut to).unwrap();
+            let _ = session(command, &File::create(&calls).unwrap(), kinds, asked.as_bytes(), &mut to).unwrap();
             (String::from_utf8(to).unwrap(), fs::read_to_string(&calls).unwrap())
         };
         let echo = r#"while read -r a b; do case $a in bad) echo '{"error":"no"}';; end) exit 3;; *) echo "{\"answer\":\"$b\"}";; esac; done"#;
