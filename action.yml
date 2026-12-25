@@ -54,13 +54,13 @@ runs:
         ours=$({ sed -n 's|.*github.com/kimjooyoon/\([a-z-]*#[0-9a-f]*\)".*|\1|p' Cargo.lock | grep -v '^formal#' || true
           echo "$near" | sed 's/:[0-9a-f]*//g'; } | sum)
         machine=$RUNNER_ARCH-${ImageOS:-$RUNNER_OS}
-        compiler=formal-5-$CACHE-$machine-$(rustc -V | tr ' ()' '---')
+        compiler=formal-6-$CACHE-$machine-$(rustc -V | tr ' ()' '---')
         {
           echo "near=${near# }"
           echo "compiler=$compiler"
           echo "others=$compiler-$others"
           echo "key=$compiler-$others-$ours"
-          echo "tools=formal-5-tools-$machine-$(echo $INSTALL | tr ' ' '+')"
+          echo "tools=formal-6-tools-$machine-$(echo $INSTALL | tr ' ' '+')"
         } >> "$GITHUB_OUTPUT"
     # Only who may write to the repository uses what was kept. A pull request compiles everything itself: GitHub would
     # give it the caches of its own earlier commits and those of the default branch.
