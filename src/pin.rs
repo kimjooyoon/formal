@@ -49,19 +49,26 @@ fn pinned(text: &str, action: &str, commit: &str, sum: &mut dyn FnMut() -> Optio
         };
         done += &format!("{before}{action}{commit}\n");
         let column = " ".repeat(before.len());
-        let is_with = lines.next_if(|line| line.trim() == "with:").is_some();
-        let known = lines.next_if(|line| is_with && line.trim().starts_with("sha256: "));
-        let known = known.and_then(|line| line.trim().strip_prefix("sha256: "));
+        // The rest of the step: what the action is told can stand after other things.
+        let mut step = Vec::new();
+        while let Some(line) = lines.next_if(|line| line.trim().is_empty() || line.starts_with(&column)) {
+            step.push(line.to_string());
+        }
+        let with = step.iter().position(|line| line.trim_end() == format!("{column}with:"));
+        let is_told = |line: &&String| line.starts_with(&format!("{column}  "));
+        let told = with.map_or(0, |at| step[at + 1..].iter().take_while(is_told).count());
+        let sha256 = format!("{column}  sha256: ");
+        let known = with.and_then(|at| (at + 1..=at + told).find(|nth| step[*nth].starts_with(&sha256)));
+        let known = known.map(|nth| step.remove(nth)[sha256.len()..].trim().to_string());
         // What stands there may be the sum of another tool, so it stays only where nobody can say it any more.
-        let sum = sum().or_else(|| known.filter(|_| of == commit).map(str::to_string));
-        // What else the action is told stays.
-        let has_more = is_with && lines.peek().is_some_and(|line| line.starts_with(&format!("{column}  ")));
-        if sum.is_some() || has_more {
-            done += &format!("{column}with:\n");
+        let sum = sum().or_else(|| known.clone().filter(|_| of == commit)).map(|sum| format!("{sha256}{sum}"));
+        match (with, sum) {
+            (Some(at), Some(sum)) => step.insert(at + 1, sum),
+            (None, Some(sum)) => _ = step.splice(..0, [format!("{column}with:"), sum]),
+            (Some(at), None) if told == usize::from(known.is_some()) => _ = step.remove(at),
+            _ => {}
         }
-        if let Some(sum) = sum {
-            done += &format!("{column}  sha256: {sum}\n");
-        }
+        step.iter().for_each(|line| done += &format!("{line}\n"));
     }
     done
 }
@@ -100,6 +107,13 @@ fn only_the_action_is_pinned() {
     assert_eq!(pin(&told("old\n    with:\n"), Some("2")), of(&with));
     assert_eq!(pin(&told("old\n    with:\n      sha256: 1\n"), Some("2")), of(&with));
     assert_eq!(pin(&told("old\n    with:\n      sha256: 1\n"), None), of(&told("new\n    with:\n")));
+    let env = "    env:\n      PART: 1\n";
+    let late = |commit: &str, sum: &str| format!("  - uses: o/formal@{commit}\n{env}    with:\n{sum}{more}");
+    assert_eq!(pin(&late("old", ""), Some("2")), of(&late("new", "      sha256: 2\n")), "one `with`, wherever it is");
+    assert_eq!(pin(&late("old", "      sha256: 1\n"), Some("2")), of(&late("new", "      sha256: 2\n")));
+    assert_eq!(pin(&late("old", "      sha256: 1\n"), None), of(&late("new", "")));
+    let without = |with: &str| format!("  - uses: o/formal@new\n{with}{env}");
+    assert_eq!(pin(&without(""), Some("2")), of(&without("    with:\n      sha256: 2\n")));
     let other = "  # - uses: o/formal@main\n  - uses: o/formal-x@main\n";
     assert_eq!(pin(other, Some("2")), of(other));
 }
