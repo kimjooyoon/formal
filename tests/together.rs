@@ -189,8 +189,9 @@ fn what_changes_during_a_ship_is_not_committed_unchecked() {
 fn what_passed_before_decides_nothing_in_ci() {
     let place = Place::new("stamps");
     let broken = place.0.join("broken");
+    // The path may be longer than a line.
     let code = format!(
-        "#[test]\nfn whole() {{\n    assert!(!std::path::Path::new({:?}).exists());\n}}\n",
+        "#[test]\n#[rustfmt::skip]\nfn whole() {{\n    assert!(!std::path::Path::new({:?}).exists());\n}}\n",
         broken.display().to_string()
     );
     fs::write(place.0.join("low/src/lib.rs"), code).unwrap();
