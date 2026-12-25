@@ -248,7 +248,11 @@ fn a_shipped_workflow_names_the_commit_and_the_sum_of_the_tool() {
     assert_eq!(shipped("three"), with_sum(&second), "built meanwhile");
     built("none");
     write(&place.0.join("up/src/more.txt"), "more\n");
-    assert_eq!(shipped("four"), with_sum(&second), "a known sum isn't asked again");
+    assert_eq!(shipped("four"), with_sum(&second), "a known sum stays when nobody can say it any more");
+
+    built(&second);
+    write(&place.0.join("up/.github/workflows/check.yml"), &with_sum(&second).replace(&sum, &"6".repeat(64)));
+    assert_eq!(shipped("five"), with_sum(&second), "the sum of another tool is put right");
 }
 
 #[test]

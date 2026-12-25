@@ -47,7 +47,8 @@ impl Place {
         program(&place.0.join("source"), &tool("built"));
         program(
             &place.0.join("bin/curl"),
-            &format!("while [ \"$1\" != -o ]; do shift; done\ncp '{root}/release' \"$2\""),
+            // It is no program yet, as what curl writes.
+            &format!("while [ \"$1\" != -o ]; do shift; done\ncat '{root}/release' > \"$2\""),
         );
         let cargo = format!(
             "[ \"$1\" = metadata ] && echo '{{\"packages\":[{{\"name\":\"here\"}},{{\"name\":\"tools\"}}]}}'\n\
@@ -67,6 +68,8 @@ impl Place {
         let (here, said) = (self.0.join("here"), self.0.join("said"));
         _ = fs::remove_dir_all(&here);
         _ = fs::remove_file(&said);
+        // Each run has a machine of its own.
+        _ = fs::remove_file(self.0.join("formal"));
         fs::create_dir_all(here.join("target")).unwrap();
         for name in kept {
             fs::write(here.join("target").join(name), "").unwrap();

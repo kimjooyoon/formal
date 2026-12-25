@@ -52,7 +52,8 @@ fn pinned(text: &str, action: &str, commit: &str, sum: &mut dyn FnMut() -> Optio
         let is_with = lines.next_if(|line| line.trim() == "with:").is_some();
         let known = lines.next_if(|line| is_with && line.trim().starts_with("sha256: "));
         let known = known.and_then(|line| line.trim().strip_prefix("sha256: "));
-        let sum = known.filter(|_| of == commit).map(str::to_string).or_else(&mut *sum);
+        // What stands there may be the sum of another tool, so it stays only where nobody can say it any more.
+        let sum = sum().or_else(|| known.filter(|_| of == commit).map(str::to_string));
         // What else the action is told stays.
         let has_more = is_with && lines.peek().is_some_and(|line| line.starts_with(&format!("{column}  ")));
         if sum.is_some() || has_more {
@@ -90,6 +91,7 @@ fn only_the_action_is_pinned() {
     assert_eq!(pin(&known("old", "1"), Some("2")), of(&known("new", "2")));
     assert_eq!(pin(&known("old", "1"), None), of("  - uses: o/formal@new\n"));
     assert_eq!(pin(&known("new", "1"), None), of(&known("new", "1")));
+    assert_eq!(pin(&known("new", "1"), Some("2")), of(&known("new", "2")), "a sum of another tool is put right");
     let named = |commit: &str| format!("  - name: x\n    uses: o/formal@{commit}\n");
     assert_eq!(pin(&named("main"), None), of(&named("new")));
     let more = "      run: true\n      cache: x\n";

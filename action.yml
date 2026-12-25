@@ -136,6 +136,8 @@ runs:
           if [ -n "$rev" ] && [ -n "$SHA256" ] && curl -fsSL -o "$tool" "$url" && echo "$SHA256  $tool" | shasum -a 256 -c -; then
             chmod +x "$tool"
           else
+            # What was refused is no program, and a copy over it would be none either.
+            rm -f "$tool"
             cargo build --config profile.dev.debug=false --bin formal $([ -d tools ] && echo "-p tools") && cp target/debug/formal "$tool"
           fi
           # What only macOS compiles is checked here too.
