@@ -43,8 +43,6 @@ runs:
             near="$near $name:$(git -C "../$name" rev-parse HEAD)"
           done
         esac
-        # What it was tested with, for those who ask about this commit.
-        echo "::notice title=near::$GITHUB_SHA$near"
         # Compiled dependencies depend on the compiler, the machine, the packages of others, the settings of Cargo and
         # what the jobs do. Our own packages move often, so they are named last.
         sum() { shasum -a 256 | cut -c1-16; }
@@ -58,7 +56,7 @@ runs:
         machine=$RUNNER_ARCH-${ImageOS:-$RUNNER_OS}
         compiler=formal-5-$CACHE-$machine-$(rustc -V | tr ' ()' '---')
         {
-          echo "near=$(echo "$near" | sed 's/:[0-9a-f]*//g')"
+          echo "near=${near# }"
           echo "compiler=$compiler"
           echo "others=$compiler-$others"
           echo "key=$compiler-$others-$ours"
@@ -78,7 +76,7 @@ runs:
         INSTALL: ${{ inputs.install }}
       run: |
         for one in $INSTALL; do
-          [ -x ~/.formal/bin/"${one%@*}" ] || cargo install --locked --debug --root ~/.formal --version "${one#*@}" "${one%@*}"
+          [ -x ~/.formal/bin/"${one%@*}" ] || cargo install --locked --root ~/.formal --version "${one#*@}" "${one%@*}"
         done
         echo ~/.formal/bin >> "$GITHUB_PATH"
     - if: github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/heads/work/')) && inputs.install != '' && steps.programs.outputs.cache-hit != 'true'
@@ -110,15 +108,19 @@ runs:
         # The code is judged anew each time, also by a tool from before it knew that it runs in CI.
         rm -f target/tested target/attacked target/passed
         # Packages that Cargo.lock doesn't name any more are of no use. What stays the same isn't compiled again.
-        packages() { awk 'BEGIN { RS = "" } /\nsource = / && $4 != "\"formal\"" { print $4, $7, $10 }' Cargo.lock | tr -d '"' | sort; }
+        packages() { awk 'BEGIN { RS = "" } /\nsource = / && $4 != "\"formal\"" { print $4, $7, $10 }' Cargo.lock | tr -d '"' | LC_ALL=C sort; }
         forget() { for name; do find target -maxdepth 5 -type d -path "*/build/$name" -prune -exec rm -rf {} +; done; }
         mkdir -p target
         packages > "$RUNNER_TEMP/packages"
         if [ -f target/packages ]; then
-          forget $(comm -23 target/packages "$RUNNER_TEMP/packages" | cut -d' ' -f1 | sort -u)
+          forget $(LC_ALL=C comm -23 target/packages "$RUNNER_TEMP/packages" | cut -d' ' -f1 | sort -u)
         fi
         # From here on the lock names the neighbours by their folders.
         [ -z "$NEAR" ] || cargo metadata --format-version 1 > /dev/null
+        # What is judged here, for those who ask about this commit: by which commands, with which packages of others and
+        # with which neighbours.
+        others=$(packages | awk '!/github.com\/kimjooyoon\//' | shasum -a 256 | cut -c1-64)
+        echo "::notice title=tested::$GITHUB_SHA $([ -n "$RUN" ] && echo commands || echo checks) $others $NEAR"
         if [ -n "$RUN" ]; then
           bash --noprofile --norc -eo pipefail -c "$RUN"
         else
@@ -132,6 +134,10 @@ runs:
           else
             cargo build --config profile.dev.debug=false --bin formal $([ -d tools ] && echo "-p tools") && cp target/debug/formal "$tool"
           fi
+          # What only macOS compiles is checked here too.
+          if [ "$RUNNER_OS" = Linux ] && git grep -q 'target_os = "macos"' -- '*.rs'; then
+            rustup --quiet target add aarch64-apple-darwin
+          fi
           # The Rust code and the specifications have nothing to do with each other.
           "$tool" test & rust=$!
           "$tool" setup
@@ -144,9 +150,10 @@ runs:
         # files are newer in each run, so that Cargo compiles them anyway.
         [ "$IS_KEPT" != true ] || exit 0
         ours=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name')
-        forget $ours formal $NEAR
+        forget $ours formal $(echo "$NEAR" | sed 's/:[0-9a-f]*//g')
+        rm -rf target/attack target/weaken
         kept=$(mktemp -d "$PWD/kept.XXXXXX") && mkdir "$kept/target"
-        find target -maxdepth 3 -name .cargo-lock | while read -r lock; do
+        find target -maxdepth 4 -name .cargo-lock | while read -r lock; do
           [ -d "${lock%/*}/build" ] || continue
           mkdir -p "$kept/${lock%/*}" && mv "${lock%/*}/build" "$kept/${lock%/*}/build"
         done

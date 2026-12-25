@@ -141,28 +141,31 @@ fn what_is_committed_but_not_published_is_tested() {
     assert!(place.call(&["local"]).1.starts_with("here ok"), "nothing is known to be published");
 }
 
-fn has_linux() -> bool {
-    let args = ["--print", "target-libdir", "--target", "x86_64-unknown-linux-gnu"];
-    let said = Command::new("rustc").args(args).output().unwrap();
-    !cfg!(target_os = "linux") && PathBuf::from(String::from_utf8(said.stdout).unwrap().trim()).is_dir()
+const ELSEWHERE: (&str, &str, &str) = if cfg!(target_os = "linux") {
+    ("macos", "aarch64-apple-darwin", r#"target_os = "macos""#)
+} else {
+    ("linux", "x86_64-unknown-linux-gnu", r#"target_os = "linux""#)
+};
+
+fn has_elsewhere() -> bool {
+    let said =
+        Command::new("rustc").args(["--print", "target-libdir", "--target", ELSEWHERE.1]).output().unwrap().stdout;
+    PathBuf::from(String::from_utf8(said).unwrap().trim()).is_dir()
 }
 
-const LINUX_ONLY: &str = "\n#[cfg(all(test, target_os = \"linux\"))]\nfn two() {\n    libc::getpid();\n}\n";
-
 #[test]
-fn what_only_linux_compiles_is_checked() {
-    let place = Place::new("linux");
+fn what_only_the_other_system_compiles_is_checked() {
+    let place = Place::new("elsewhere");
     let (done, said) = place.call(&["test"]);
-    assert!(done && said.contains("linux check ") == has_linux(), "{said}");
-    if cfg!(target_os = "linux") {
-        return;
-    }
+    assert!(done && said.contains(&format!("{} check ", ELSEWHERE.0)) == has_elsewhere(), "{said}");
     let code = fs::read_to_string(place.here().join("src/lib.rs")).unwrap();
-    fs::write(place.here().join("src/lib.rs"), code + LINUX_ONLY).unwrap();
+    let there = format!("\n#[cfg(all(test, {}))]\nfn two() {{\n    libc::getpid();\n}}\n", ELSEWHERE.2);
+    fs::write(place.here().join("src/lib.rs"), code + &there).unwrap();
     let (done, said) = place.call(&["test"]);
-    assert_eq!(done, !has_linux(), "{said}");
+    assert_eq!(done, !has_elsewhere(), "{said}");
     let errors = said.lines().filter(|line| line.starts_with("error")).count();
-    assert!(done || said.starts_with("error: linux: error[E0433]") && errors == 1, "{said}");
+    let first = format!("error: {}: error[E0433]", ELSEWHERE.0);
+    assert!(done || said.starts_with(&first) && errors == 1, "{said}");
 }
 
 #[test]

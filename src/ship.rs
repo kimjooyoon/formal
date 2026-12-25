@@ -19,7 +19,9 @@ pub const TEST: [&str; 3] = ["test", "--config", "profile.dev.debug=false"];
 const CLIPPY: [&str; 8] =
     ["clippy", "--target-dir", "target/clippy", "--release", "--all-targets", "--", "-D", "warnings"];
 
-const LINUX: &str = "x86_64-unknown-linux-gnu";
+// The other system that the code has to work on, and its name.
+const ELSEWHERE: (&str, &str) =
+    if cfg!(target_os = "linux") { ("macos", "aarch64-apple-darwin") } else { ("linux", "x86_64-unknown-linux-gnu") };
 
 pub const TOOL: &str = env!("CARGO_PKG_NAME");
 
@@ -80,11 +82,11 @@ pub fn test(folder: &Path, config: &[String]) -> Result<String> {
         }
         cargo(folder, &[], &["fmt", "--check"])?;
     }
-    // The CI runs on Linux: what only it compiles is checked here too, where clippy already built the rest.
+    // What only the other system compiles is checked here too, where clippy already built the rest.
     let lint = || {
         let clippy = cargo(folder, config, &CLIPPY)?;
-        let linux = linux(folder, config)?;
-        Ok([clippy, linux].into_iter().filter(|said| !said.is_empty()).collect::<Vec<_>>().join(", "))
+        let elsewhere = elsewhere(folder, config)?;
+        Ok([clippy, elsewhere].into_iter().filter(|said| !said.is_empty()).collect::<Vec<_>>().join(", "))
     };
     let work = || {
         let works: [Box<dyn FnOnce() -> Result<String> + Send>; 2] =
@@ -98,31 +100,32 @@ pub fn test(folder: &Path, config: &[String]) -> Result<String> {
     Ok(format!("ok: {}", done.join(", ")))
 }
 
-fn linux(folder: &Path, config: &[String]) -> Result<String> {
+fn elsewhere(folder: &Path, config: &[String]) -> Result<String> {
+    let (system, target) = ELSEWHERE;
     let mut libraries = Command::new("rustc");
-    libraries.current_dir(folder).args(["--print", "target-libdir", "--target", LINUX]);
-    if cfg!(target_os = "linux") || !output(&mut libraries).is_ok_and(|path| Path::new(&path).is_dir()) {
+    libraries.current_dir(folder).args(["--print", "target-libdir", "--target", target]);
+    if !output(&mut libraries).is_ok_and(|path| Path::new(&path).is_dir()) {
         return Ok(String::new());
     }
-    let args = ["check", "--target", LINUX, "--target-dir", "target/clippy", "--release", "--tests"];
+    let args = ["check", "--target", target, "--target-dir", "target/clippy", "--release", "--tests"];
     // The reason stands after all that the build scripts of others say.
-    match record::timed("linux", folder, || run_cargo(folder, config, &args, usize::MAX)) {
-        Ok(said) => Ok(format!("linux {said}")),
-        Err(error) => judged(&error.to_string()),
+    match record::timed(system, folder, || run_cargo(folder, config, &args, usize::MAX)) {
+        Ok(said) => Ok(format!("{system} {said}")),
+        Err(error) => judged(system, &error.to_string()),
     }
 }
 
-// The first error alone. C code needs a compiler for Linux, which says nothing about the Rust code.
-fn judged(said: &str) -> Result<String> {
+// The first error alone. C code needs a compiler for the other system, which says nothing about the Rust code.
+fn judged(system: &str, said: &str) -> Result<String> {
     if let Some(script) = said.lines().find(|line| line.contains("failed to run custom build command for")) {
         let package = script.split('`').nth(1).unwrap_or(script);
-        return Ok(format!("linux not checked: {package} builds C code"));
+        return Ok(format!("{system} not checked: {package} builds C code"));
     }
     let is_error = |line: &&str| line.starts_with("error");
     let mut lines = said.lines().skip_while(|line| !is_error(line));
     let first = lines.next().unwrap_or(said);
     let rest = lines.take_while(|line| !is_error(line) && !line.starts_with("warning"));
-    Err(format!("linux: {}", iter::once(first).chain(rest).collect::<Vec<_>>().join("\n")).into())
+    Err(format!("{system}: {}", iter::once(first).chain(rest).collect::<Vec<_>>().join("\n")).into())
 }
 
 fn once(errors: &str) -> String {
@@ -850,11 +853,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_error_for_linux_is_said() {
+    fn only_the_first_error_for_the_other_system_is_said() {
         let said = "cargo check in .\nwarning: w\nerror[E1]: a\n --> x\nerror: b\n --> y";
-        assert_eq!(super::judged(said).unwrap_err().to_string(), "linux: error[E1]: a\n --> x");
+        assert_eq!(super::judged("linux", said).unwrap_err().to_string(), "linux: error[E1]: a\n --> x");
         let said = "cargo check in .\nwarning: ring@1: error\nerror: failed to run custom build command for `ring v1.0.0`\nCaused by:\n";
-        assert_eq!(super::judged(said).unwrap(), "linux not checked: ring v1.0.0 builds C code");
+        assert_eq!(super::judged("linux", said).unwrap(), "linux not checked: ring v1.0.0 builds C code");
     }
 
     #[test]

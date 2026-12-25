@@ -83,12 +83,16 @@ impl Place {
         let mut bash = Command::new("bash");
         bash.args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &script(of)]).current_dir(self.0.join("here"));
         bash.env("RUNNER_TEMP", &self.0).env("RUNNER_OS", "Linux").env("RUNNER_ARCH", "X64").env("PATH", path);
+        // This test itself may run in the action.
+        for name in ["RUN", "NEAR", "IS_KEPT", "SHA256", "ImageOS"] {
+            bash.env_remove(name);
+        }
         let done = bash.envs(env.iter().copied()).output().unwrap();
         assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
         String::from_utf8(done.stdout).unwrap()
     }
 
-    // What the first step finds out for this event: what it says, and the keys of the caches.
+    // What the first step finds out for this event: the neighbours, and the keys of the caches.
     fn state(&self, event: &str, reference: &str) -> (String, Vec<String>) {
         let answers = self.0.join("answers");
         _ = fs::remove_file(&answers);
@@ -101,9 +105,10 @@ impl Place {
             ("CACHE", "check"),
             ("INSTALL", ""),
         ];
-        let said = self.step(FIRST, &env);
+        self.step(FIRST, &env);
         let answers = fs::read_to_string(answers).unwrap();
-        (said, answers.lines().map(|line| line.split_once('=').unwrap().1.to_string()).collect())
+        let mut answers = answers.lines().map(|line| line.split_once('=').unwrap().1.to_string());
+        (answers.next().unwrap(), answers.collect())
     }
 }
 
@@ -159,7 +164,12 @@ fn only_what_was_compiled_of_others_is_kept() {
         names.join(" ")
     };
     lay();
-    place.step(MAIN, &[("NEAR", " near"), ("RUN", "touch target/tested target/attacked target/passed")]);
+    let said = place.step(
+        MAIN,
+        &[("GITHUB_SHA", COMMIT), ("NEAR", "near:3c"), ("RUN", "touch target/tested target/attacked target/passed")],
+    );
+    let nothing = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    assert!(said.ends_with(&format!("::notice title=tested::{COMMIT} commands {nothing} near:3c\n")), "{said}");
     assert_eq!([list("."), list("debug"), list("debug/build")], ["debug packages", "build", "other"]);
     lay();
     fs::write(target.join("packages"), "other 1.0.0 registry\n").unwrap();
@@ -191,16 +201,16 @@ impl Place {
 #[test]
 fn a_branch_meets_the_branches_of_its_name() {
     let place = Place::neighbours("near");
-    let (said, _) = place.state("push", "refs/heads/work/one");
-    assert_eq!(said, format!("::notice title=near::{COMMIT} lines:3c\n"));
+    let (near, _) = place.state("push", "refs/heads/work/one");
+    assert_eq!(near, "lines:3c");
     let config = fs::read_to_string(place.0.join(".cargo/config.toml")).unwrap();
-    let near = place.0.join("lines").display().to_string();
-    assert_eq!(config, format!("patch.\"https://github.com/kimjooyoon/lines\".lines.path = \"{near}\"\n"));
+    let folder = place.0.join("lines").display().to_string();
+    assert_eq!(config, format!("patch.\"https://github.com/kimjooyoon/lines\".lines.path = \"{folder}\"\n"));
     for (event, reference) in
         [("push", "refs/heads/main"), ("push", "refs/heads/work/two"), ("pull_request", "refs/heads/work/one")]
     {
-        let (said, _) = place.state(event, reference);
-        assert_eq!(said, format!("::notice title=near::{COMMIT}\n"), "{event} {reference}");
+        let (near, _) = place.state(event, reference);
+        assert_eq!(near, "", "{event} {reference}");
         assert!(!place.0.join(".cargo").exists());
     }
 }
@@ -214,7 +224,7 @@ fn a_cache_is_named_by_what_was_compiled() {
         fs::write(&path, text).unwrap();
         let (_, keys) = place.state("push", "refs/heads/main");
         fs::write(&path, before).unwrap();
-        keys[1..4].to_vec()
+        keys[..3].to_vec()
     };
     let known = keys("Cargo.lock", LOCK);
     assert!(known[2].starts_with(&format!("{}-", known[1])) && known[1].starts_with(&format!("{}-", known[0])));
@@ -233,7 +243,7 @@ fn a_cache_is_named_by_what_was_compiled() {
         assert!(others[0] == known[0] && others[1] != known[1], "{file}");
     }
     let (_, near) = place.state("push", "refs/heads/work/one");
-    assert!(near[2] == known[1] && near[3] != known[2], "what is compiled from a neighbour's folder isn't kept");
+    assert!(near[1] == known[1] && near[2] != known[2], "what is compiled from a neighbour's folder isn't kept");
 }
 
 #[test]
