@@ -13,6 +13,7 @@ mod near;
 mod order;
 mod pin;
 mod record;
+mod remote;
 #[rustfmt::skip]
 mod rules;
 mod setup;
@@ -128,6 +129,14 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "test and push this and FOLDERs; test, move and push their users; prints `impact`",
             ),
             (
+                "ship --ci MESSAGE [FOLDER..]",
+                "the same without a test here: the CI has passed exactly these commits, with each other and with the same packages, else refused with the reason",
+            ),
+            (
+                "ci --work",
+                "push the commits of this worktree, and of those with its name in the sibling repositories, as work/NAME; when all runs for exactly them are over, one JSON value: repository, job, conclusion, why. Costs nothing here; wait in the background",
+            ),
+            (
                 "ci",
                 "wait for the CI of HEAD here and in all siblings, in the background; a passed HEAD answers at once",
             ),
@@ -142,7 +151,10 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
             ("clean [FOLDER]", "delete large builds of all known repositories; FOLDER adds one"),
             ("worktree list", "the open worktrees"),
             ("worktree new NAME", "a branch in its own folder"),
-            ("worktree remove NAME", "needs no uncommitted work; keeps an unmerged branch"),
+            (
+                "worktree remove NAME",
+                "needs no uncommitted work; keeps an unmerged branch, deletes work/NAME on origin with its caches",
+            ),
         ],
     ),
     ("run by itself", &[("hook", "Claude Code runs it")]),
@@ -164,7 +176,11 @@ pub fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Err(error) if args.first() == Some(&"verify") => {
+        Err(error) if error.is::<Verdict>() && args == ["ci", "--work"] => {
+            println!("{error}");
+            ExitCode::FAILURE
+        }
+        Err(error) if args.first() == Some(&"verify") || args == ["ci", "--work"] => {
             println!("{}", serde_json::json!({"error":error.to_string()}));
             ExitCode::FAILURE
         }
@@ -254,15 +270,22 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["test"] => ship::test(Path::new("."), &[]),
         ["ship", "--push", message] => ship::push(message),
         ["ship", message, with @ ..] => {
+            let (is_by_ci, message, with) = match (*message, with) {
+                ("--ci", [message, with @ ..]) => (true, message, with),
+                _ => (false, message, with),
+            };
             let mut folders = Vec::new();
             for name in with {
                 folders.push(here.join(name).canonicalize().map_err(|e| format!("{name}: {e}"))?);
             }
-            let reached = map::Map::load().and_then(|map| map.impact(None)).unwrap_or_default();
-            Ok(format!("{}\n{reached}", ship::ship(message, &folders)?).trim_end().into())
+            // The map takes a compiler's work, which a ship by the CI spares this machine.
+            let reached = if is_by_ci { Ok(String::new()) } else { map::Map::load().and_then(|map| map.impact(None)) };
+            let reached = reached.unwrap_or_default();
+            Ok(format!("{}\n{reached}", ship::ship(message, &folders, is_by_ci)?).trim_end().into())
         }
         ["ci"] => ship::ci(),
         ["ci", "--once"] => ship::ci_once(),
+        ["ci", "--work"] => remote::hand(),
         ["local"] => ship::local(),
         ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
         ["weaken"] => attack::weaken(&mutants::since(Path::new("."), &published, MISTAKES)?),

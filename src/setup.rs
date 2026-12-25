@@ -29,7 +29,7 @@ fn download(url: &str, sha256: &str) -> Result<PathBuf> {
     Ok(file)
 }
 
-fn sum(file: &Path) -> Result<String> {
+pub fn sum(file: &Path) -> Result<String> {
     let line = output(Command::new("shasum").args(["-a", "256"]).arg(file))?;
     Ok(line.split_whitespace().next().ok_or("shasum: no answer")?.to_string())
 }

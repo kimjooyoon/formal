@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{Result, git, output, rules, setup, ship};
+use crate::{Result, git, output, remote, rules, setup, ship};
 
 pub fn main_checkout() -> Result<PathBuf> {
     let git = git(Path::new("."), &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
@@ -56,6 +56,12 @@ pub fn remove(name: &str) -> Result<String> {
         return Err(format!("no worktree {name}\nnext: cargo formal worktree list").into());
     }
     output(Command::new("git").arg("-C").arg(&root).args(["worktree", "remove"]).arg(&folder))?;
+    let known = git(&root, &["rev-parse", &branch])?;
     let merged = git(&root, &["branch", "-d", &branch]).is_ok();
-    Ok(if merged { "ok".into() } else { format!("ok, and kept {branch}, which isn't merged") })
+    let mut said = vec![if merged { "ok".into() } else { format!("ok, and kept {branch}, which isn't merged") }];
+    match remote::forget(&root, &branch, &known) {
+        Ok(is_there) => said.extend(is_there.then(|| format!("deleted {branch} on origin"))),
+        Err(error) => said.push(format!("kept {branch} on origin: {error}")),
+    }
+    Ok(said.join("\n"))
 }

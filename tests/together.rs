@@ -287,3 +287,122 @@ fn the_tool_of_the_new_lock_judges_before_anything_is_pushed() {
         assert!(of_up.iter().any(|line| line.ends_with(asked)), "{tools}");
     }
 }
+
+// GitHub, for the branches work/x: a run for the commit that such a branch has, which in its first attempt has met
+// another commit of `low`.
+const GITHUB: &str = r#"#!/bin/sh
+here=$(dirname "$(dirname "$0")")
+for word; do case "$word" in repos/*) path=$word ;; esac; done
+[ -n "$path" ] || exit 1
+name=$(echo "$path" | cut -d/ -f3)
+attempt=$(cat "$here/attempt-$name" 2> /dev/null || echo 1)
+end=$(cat "$here/end-$name" 2> /dev/null || echo success)
+head=$(git -C "$here/origin/$name" rev-parse -q --verify refs/heads/work/x)
+case "$path" in
+*/actions/runs\?*)
+  [ "${path##*head_sha=}" = "$head" ] || { echo '[]'; exit; }
+  echo "[{\"id\":1,\"run_attempt\":$attempt,\"path\":\"check.yml\",\"status\":\"completed\",\"conclusion\":\"$end\",\"html_url\":\"https://x/$name\",\"head_sha\":\"$head\",\"head_branch\":\"work/x\"}]" ;;
+*/rerun) echo $((attempt + 1)) > "$here/attempt-$name" ;;
+*/jobs\?*) echo "[{\"id\":7,\"name\":\"check\",\"conclusion\":\"$end\",\"seconds\":9}]" ;;
+*/annotations)
+  low=$([ "$attempt" = 1 ] && echo 01d || git -C "$here/origin/low" rev-parse refs/heads/work/x)
+  echo "$head checks e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 $([ "$name" = up ] && echo "low:$low")" ;;
+*/logs) printf 'all is well\nerror: it broke\n##[error]Process completed with exit code 1.\nmore\n' ;;
+esac
+"#;
+
+#[test]
+fn what_the_ci_has_judged_is_shipped_without_a_test_here() {
+    let place = Place::new("work");
+    fs::write(place.0.join("bin/gh"), GITHUB).unwrap();
+    let trees = ["low", "up"].map(|name| {
+        write(
+            &place.0.join(name).join(".github/workflows/check.yml"),
+            "on:\n  push:\n    branches: [main, 'work/**']\n",
+        );
+        write(&place.0.join(name).join("spec/antt/src/Lib.antt"), "--@doc AGENTS.md 10\n-- Read this.\n");
+        place.good(name, "formal", &["gen"]);
+        for args in [&["add", "."][..], &["commit", "-q", "-m", "workflow"], &["push", "-q", "origin", "main"]] {
+            place.good(name, "git", args);
+        }
+        place.good(name, "git", &["worktree", "add", "-q", "-b", "work/x", ".worktrees/x"]);
+        format!("{name}/.worktrees/x")
+    });
+    let [low, up] = &trees;
+    let commit = |tree: &str, file: &str, text: &str| {
+        write(&place.0.join(tree).join(file), text);
+        place.good(tree, "git", &["add", "."]);
+        place.good(tree, "git", &["commit", "-q", "-m", "a change"]);
+    };
+    let hand = || {
+        let said = place.command(low, "formal", &["ci", "--work"]).env("FORMAL_POLL_MS", "1").output().unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_slice(&said.stdout).unwrap_or_else(|_| panic!("{}", text(&said)));
+        (said.status.success(), answer)
+    };
+    let of = |name: &str| place.good(&format!("{name}/.worktrees/x"), "git", &["rev-parse", "HEAD"]);
+
+    write(&place.0.join(low).join("src/lib.rs"), "pub fn cost() -> u32 {\n    2\n}\n");
+    let (is_fine, said) = hand();
+    assert!(!is_fine && said["error"].as_str().unwrap().contains("uncommitted: src/lib.rs"), "{said}");
+    commit(low, "src/lib.rs", "pub fn cost() -> u32 {\n    2\n}\n");
+    commit(up, "src/lib.rs", "#[test]\nfn cost() {\n    assert!(low::cost() > 1);\n}\n");
+
+    let (is_fine, said) = hand();
+    assert!(is_fine && said["passed"] == true, "{said}");
+    assert_eq!(said["repos"][0]["commit"], of("low"));
+    assert_eq!(said["repos"][1]["with"], serde_json::json!({"low": of("low")}));
+    assert_eq!(fs::read_to_string(place.0.join("attempt-up")).unwrap().trim(), "2", "it ran again with this `low`");
+    assert!(!place.0.join("attempt-low").exists());
+
+    write(&place.0.join("end-up"), "failure");
+    let (is_fine, said) = hand();
+    assert!(!is_fine && said["repos"][0]["passed"] == true && said["repos"][1]["passed"] == false, "{said}");
+    assert_eq!(said["repos"][1]["jobs"][0]["why"], serde_json::json!(["error: it broke"]));
+
+    let other = place.0.join(up).display().to_string();
+    let ship = || place.call(low, "formal", &["ship", "--ci", "judged", &other]);
+    let refused = |why: &str| {
+        let said = ship();
+        assert!(!said.status.success() && text(&said).contains(why), "{why}: {}", text(&said));
+        for tree in &trees {
+            assert_eq!(place.good(tree, "git", &["status", "--short", "Cargo.lock", "AGENTS.md"]), "");
+        }
+    };
+    refused("https://x/up completed failure");
+    fs::remove_file(place.0.join("end-up")).unwrap();
+    fs::remove_file(place.0.join("attempt-up")).unwrap();
+    refused("ran with {\"low\":\"01d\"}");
+    write(&place.0.join("attempt-up"), "2");
+    write(&place.0.join(up).join("more.txt"), "more");
+    refused("not as committed: more.txt");
+    commit(up, "more.txt", "more");
+    refused("0 of 1 workflows have a run");
+    commit(up, "AGENTS.md", "By hand.\n");
+    place.good(up, "git", &["push", "-q", "-f", "origin", "work/x"]);
+    refused("not as committed: AGENTS.md");
+    place.good(up, "git", &["reset", "-q", "--hard", "HEAD~1"]);
+    commit(up, ".github/workflows/check.yml", "on:\n  push:\n    branches: ['work/**']\n");
+    place.good(up, "git", &["push", "-q", "-f", "origin", "work/x"]);
+    refused("its workflows aren't those of origin/main");
+    place.good(up, "git", &["reset", "-q", "--hard", "HEAD~1"]);
+    place.good(up, "git", &["push", "-q", "-f", "origin", "work/x"]);
+
+    let said = ship();
+    assert!(said.status.success(), "{}", text(&said));
+    for (name, tree) in ["low", "up"].into_iter().zip(&trees) {
+        let made = Command::new("find").arg(place.0.join(tree).join("target")).output().unwrap();
+        assert!(!place.0.join(tree).join("target/debug").exists(), "{name} was tested here: {}", text(&made));
+        assert_eq!(place.good(name, "git", &["ls-remote", "origin", "main"]).split('\t').next().unwrap(), of(name));
+    }
+    assert!(place.good(up, "git", &["show", "HEAD:Cargo.lock"]).contains(&of("low")));
+
+    let branch = |name: &str| place.good(name, "git", &["ls-remote", "origin", "refs/heads/work/x"]);
+    assert!(!branch("low").is_empty());
+    assert!(place.good("low", "formal", &["worktree", "remove", "x"]).ends_with("deleted work/x on origin"));
+    assert_eq!(branch("low"), "");
+    let there = place.good("up", "git", &["commit-tree", "-m", "of others", "HEAD^{tree}"]);
+    place.good("up", "git", &["push", "-q", "-f", "origin", &format!("{there}:refs/heads/work/x")]);
+    let said = place.good("up", "formal", &["worktree", "remove", "x"]);
+    assert!(said.contains("kept work/x on origin") && !branch("up").is_empty(), "{said}");
+}

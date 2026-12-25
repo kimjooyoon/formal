@@ -119,7 +119,7 @@ runs:
         [ -z "$NEAR" ] || cargo metadata --format-version 1 > /dev/null
         # What is judged here, for those who ask about this commit: by which commands, with which packages of others and
         # with which neighbours.
-        others=$(packages | awk '!/github.com\/kimjooyoon\//' | shasum -a 256 | cut -c1-64)
+        others=$(packages | awk '!/ git\+/' | shasum -a 256 | cut -c1-64)
         echo "::notice title=tested::$GITHUB_SHA $([ -n "$RUN" ] && echo commands || echo checks) $others $NEAR"
         if [ -n "$RUN" ]; then
           bash --noprofile --norc -eo pipefail -c "$RUN"

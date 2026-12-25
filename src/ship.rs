@@ -12,8 +12,8 @@ use std::{
 
 use crate::steady::{Versions, conflict, steady};
 use crate::{
-    Result, Scratch, attack, builds, check, digest, docs, git, is_kept, near, output, pin, record, rules, tracked,
-    worktree, write,
+    Result, Scratch, attack, builds, check, digest, docs, git, is_kept, near, output, pin, record, remote, rules,
+    tracked, worktree, write,
 };
 
 pub const TEST: [&str; 3] = ["test", "--config", "profile.dev.debug=false"];
@@ -171,7 +171,7 @@ fn versions(folder: &Path, is_left_out: &dyn Fn(&str) -> bool) -> Result<Version
     })
 }
 
-pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
+pub fn ship(message: &str, with: &[PathBuf], is_by_ci: bool) -> Result<String> {
     if message.trim().is_empty() {
         return Err("say what changed: cargo formal ship MESSAGE".into());
     }
@@ -190,7 +190,7 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
         changed.insert(folder.clone(), paths);
     }
     let (written, mut shipped) = (Mutex::default(), BTreeMap::new());
-    let done = ship_all(message, &given, &waves, &written, &mut shipped);
+    let done = ship_all(message, &given, is_by_ci, &waves, &written, &mut shipped);
     let done = done.map_err(|error| {
         put_back(&changed, &written.lock().expect("no panic"), &shipped);
         let done: Vec<&String> = shipped.keys().collect();
@@ -205,6 +205,7 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
 fn ship_all(
     message: &str,
     given: &[PathBuf],
+    is_by_ci: bool,
     waves: &[Vec<PathBuf>],
     written: &Mutex<Written>,
     shipped: &mut Shipped,
@@ -214,8 +215,10 @@ fn ship_all(
     side_by_side(all.iter().map(|folder| || ready(folder, &tool, written)).collect())?;
     let codes = || all.iter().map(|folder| own_code(folder)).collect::<Result<Vec<_>>>();
     let tested = codes()?;
+    // What the CI has judged isn't tested here again.
+    let judged = if is_by_ci { Some(remote::judged(&all)?) } else { None };
     let mut works: Vec<Box<dyn FnOnce() -> Result<()> + Send>> = Vec::new();
-    for folder in &all {
+    for folder in all.iter().filter(|_| judged.is_none()) {
         if !given.contains(folder) {
             works.push(Box::new(|| watch(folder).map(drop)));
         }
@@ -225,10 +228,14 @@ fn ship_all(
     }
     side_by_side(works)?;
     for wave in waves {
-        let is_tested = all.len() > 1 && codes()? == tested;
+        let is_same = codes()? == tested;
+        if judged.is_some() && !is_same {
+            return Err("the code has changed since the CI judged it".into());
+        }
+        let is_tested = is_same && (all.len() > 1 || judged.is_some());
         let push = |folder: &PathBuf| {
-            let (folder, shipped, tool) = (folder.clone(), &*shipped, &tool);
-            move || push_there(&folder, shipped, tool, is_tested, message)
+            let (folder, shipped, tool, judged) = (folder.clone(), &*shipped, &tool, judged.as_ref());
+            move || push_there(&folder, shipped, tool, judged, is_tested, message)
         };
         side_by_side(wave.iter().map(push).collect())?;
         for folder in wave {
@@ -238,7 +245,7 @@ fn ship_all(
     Ok(())
 }
 
-fn uncommitted(folder: &Path) -> Result<Vec<String>> {
+pub fn uncommitted(folder: &Path) -> Result<Vec<String>> {
     let said = git(folder, &["status", "--porcelain", "--no-renames", "--untracked-files=all", "-z"])?;
     Ok(said.split('\0').filter_map(|line| line.get(3..)).map(str::to_string).collect())
 }
@@ -450,9 +457,9 @@ fn is_code(file: &str) -> bool {
     !["spec/", "tools/", ".github/"].iter().any(|other| file.starts_with(other)) && !file.ends_with(".md")
 }
 
-type Uses = BTreeMap<PathBuf, BTreeSet<PathBuf>>;
+pub type Uses = BTreeMap<PathBuf, BTreeSet<PathBuf>>;
 
-fn waves(mut left: Uses) -> Result<Vec<Vec<PathBuf>>> {
+pub fn waves(mut left: Uses) -> Result<Vec<Vec<PathBuf>>> {
     let mut waves = Vec::new();
     while !left.is_empty() {
         let is_free = |used: &BTreeSet<PathBuf>| !used.iter().any(|other| left.contains_key(other));
@@ -466,12 +473,22 @@ fn waves(mut left: Uses) -> Result<Vec<Vec<PathBuf>>> {
     Ok(waves)
 }
 
-fn push_there(folder: &Path, shipped: &Shipped, tool: &Tool, is_tested: bool, message: &str) -> Result<String> {
+fn push_there(
+    folder: &Path,
+    shipped: &Shipped,
+    tool: &Tool,
+    judged: Option<&remote::Judged>,
+    is_tested: bool,
+    message: &str,
+) -> Result<String> {
     with_origin(folder, &["pull", "-q", "--ff-only", "origin", rules::BASE_BRANCH])?;
     let commit = |(name, (_, commit)): (&String, &(PathBuf, String))| (name.clone(), commit.clone());
     let mut moved = tool.moved();
     moved.extend(shipped.iter().map(commit));
     update(folder, &moved, shipped)?;
+    if let Some(judged) = judged {
+        judged.holds(folder)?;
+    }
     if is_tested {
         write(&folder.join("target/tested"), digest(code(folder)?))?;
     }
@@ -581,13 +598,13 @@ fn state(runs: &[Run]) -> &'static str {
 }
 
 pub struct Ci {
-    repo: String,
+    pub repo: String,
     pub head: String,
     token: Option<String>,
 }
 
 impl Ci {
-    fn new(folder: &Path) -> Result<Self> {
+    pub fn new(folder: &Path) -> Result<Self> {
         let url = address(folder)?;
         let repo = github_name(&url).ok_or("CI requires a GitHub origin")?;
         Ok(Self::at(repo, git(folder, &["rev-parse", "HEAD"])?))

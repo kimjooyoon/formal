@@ -26,6 +26,15 @@ pub fn pin(folder: &Path) -> Result<()> {
     Ok(())
 }
 
+// The workflow without what a new pin changes.
+pub fn unpinned(text: &str) -> String {
+    let is_pin = |line: &&str| {
+        let line = line.trim().trim_start_matches("- ");
+        line.starts_with("uses: kimjooyoon/formal@") || line.starts_with("sha256: ")
+    };
+    text.lines().filter(|line| !is_pin(line)).map(|line| format!("{line}\n")).collect()
+}
+
 fn pinned(text: &str, action: &str, commit: &str, sum: &mut dyn FnMut() -> Option<String>) -> String {
     let mut lines = text.lines().peekable();
     let mut done = String::new();
