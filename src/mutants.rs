@@ -64,9 +64,44 @@ fn added(hunk: &str) -> Option<(usize, usize)> {
     Some((from.parse().ok()?, count.parse().ok()?))
 }
 
+// The lines that only tests compile: an item under `#[test]` or `#[cfg(test)]`, wherever it stands.
+fn of_tests(lines: &[&str]) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    let mut at = 0;
+    while at < lines.len() {
+        let attribute = lines[at].trim_start();
+        let indent = &lines[at][..lines[at].len() - attribute.len()];
+        if !["#[test]", "#[cfg(test)]"].contains(&attribute) && !attribute.starts_with("#[cfg(all(test,") {
+            at += 1;
+            continue;
+        }
+        let is_before = |line: &&&str| ["#[", "//"].iter().any(|mark| line.trim_start().starts_with(mark));
+        let start = at + lines[at..].iter().take_while(is_before).count();
+        let item = lines.get(start).map_or("", |line| line.trim_end());
+        let is_module = item.starts_with("mod ") || item.starts_with("pub") && item.contains(" mod ");
+        let end = if is_module && item.ends_with('{') {
+            // Test modules stand last, and their texts may look like the end of one.
+            lines.len()
+        } else if item.ends_with([';', ',', '}']) {
+            start
+        } else {
+            let is_end = |line: &&str| {
+                let closed = line.strip_prefix(indent).is_some_and(|line| line.starts_with(['}', ']', ')']));
+                closed && line.ends_with(['}', ';'])
+            };
+            lines.iter().skip(start).position(is_end).map_or(lines.len(), |more| start + more)
+        };
+        found.extend(at..=end);
+        at = end + 1;
+    }
+    found
+}
+
 fn mistakes(file: &str, text: &str, lines: &BTreeSet<usize>) -> Vec<Attack> {
     let mut found = Vec::new();
-    let code = text.lines().enumerate().take_while(|(_, line)| *line != "#[cfg(test)]");
+    let all: Vec<&str> = text.lines().collect();
+    let tests = of_tests(&all);
+    let code = all.iter().enumerate().filter(|(at, _)| !tests.contains(at));
     for (at, line) in code.filter(|(at, _)| lines.contains(&(at + 1))) {
         let start = line.trim_start();
         if ["//", "#[", "use ", "pub use ", "mod ", "const ", "pub const "].iter().any(|other| start.starts_with(other))
@@ -126,6 +161,17 @@ mod tests {
         assert_eq!(names(9), wanted.map(|name| format!("src/{name}")));
         assert_eq!(names(2), [0, 2].map(|at| format!("src/{}", wanted[at])));
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn no_mistake_is_made_in_what_only_tests_compile() {
+        let text = "#[test]\n// Why.\nfn one() {\n    a == 1;\n}\nb == 2;\n#[cfg(test)]\nuse a::{\n    b,\n};\nc == 3;\n\
+            impl A {\n    #[cfg(test)]\n    fn two(\n        &self,\n    ) -> bool {\n        d == 4\n    }\n    e == 5;\n}\n\
+            #[cfg(all(test, unix))]\nfn three() {}\nf == 6;\n#[cfg(test)]\nmod tests {\n    const CODE: &str = \"\n}\n\";\n    g == 7;\n}\n";
+        let found = mistakes("a.rs", text, &(1..=40).collect());
+        let mut at: Vec<usize> = found.iter().filter_map(|attack| Some(attack.at.as_ref()?.0 + 1)).collect();
+        at.dedup();
+        assert_eq!(at, [6, 11, 19, 23]);
     }
 
     #[test]

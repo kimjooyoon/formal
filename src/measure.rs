@@ -421,6 +421,10 @@ mod tests {
         );
         assert_eq!(comparison(duplicate, "").unwrap(), json!({"metrics":twice(2, 0),"missing":gone("time", 2)}));
         assert_eq!(comparison("", duplicate).unwrap(), json!({"metrics":twice(0, 2)}));
+        let beside = format!("measured a 1 ms\n{duplicate}");
+        let said = comparison(&beside, &beside).unwrap();
+        let first = &said["metrics"][0]["name"];
+        assert_eq!((first, &said["metrics"][1]), (&json!("a"), &twice(2, 2)[0]), "in the place of its own row");
         let swapped = comparison("measured a 4 ms\nmeasured b 4 ms", "measured b 3 ms\nmeasured a 5 ms").unwrap();
         assert_eq!(rows(&swapped), ["b 3.0 same 4.0", "a 5.0 same 4.0"]);
         assert!(comparison("", "").unwrap_err().is("nothing_measured"));

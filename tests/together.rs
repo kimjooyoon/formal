@@ -153,7 +153,11 @@ fn agents_test_and_ship_side_by_side() {
     for output in &said {
         assert!(output.status.success(), "{}", said.iter().map(text).collect::<Vec<_>>().join("\n--\n"));
     }
+    for local in &said[..2] {
+        assert_eq!(fault(local)["ok"], true, "{}", text(local));
+    }
     assert_eq!(seen, 0);
+    assert_eq!(fault(&place.call("up", "formal", &["local", "check"]))["ok"], true);
     let low = place.good("low", "git", &["rev-parse", "HEAD"]);
     for name in ["low", "up"] {
         assert_eq!(place.good(name, "git", &["status", "--short"]), "");
@@ -208,7 +212,8 @@ fn what_passed_before_decides_nothing_in_ci() {
     fs::write(place.0.join("low/src/lib.rs"), code).unwrap();
     let tools = ["test", "attack", "check"];
     for tool in tools {
-        place.good("low", "formal", &[tool]);
+        let said = place.good("low", "formal", &[tool]);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&said).unwrap()["ok"], true, "{tool}: {said}");
     }
     fs::write(&broken, "").unwrap();
     for tool in tools {
@@ -322,22 +327,34 @@ case "$path" in
 */actions/caches/*) echo "$name ${path##*/}" >> "$here/forgotten" ;;
 */actions/runs\?*)
   [ -e "$here/none" ] && { echo '[]'; exit; }
+  [ "$name" = up ] && [ -e "$here/meanwhile" ] && { echo '// meanwhile' >> "$(cat "$here/meanwhile")"; rm "$here/meanwhile"; }
   [ "${path##*head_sha=}" = "$head" ] || { echo '[]'; exit; }
-  row 1 $attempt check.yml "$(cat "$here/status" 2> /dev/null || echo completed)" "$end" "$head" > "$here/rows-$name"
+  status=$(cat "$here/status" 2> /dev/null || echo completed)
+  if [ -e "$here/slow" ]; then
+    echo >> "$here/asked-$name"
+    [ "$(wc -l < "$here/asked-$name")" -gt 15 ] || status=in_progress
+    # Cancelled by a later push, and its successor isn't there yet.
+    [ "$name $(wc -l < "$here/asked-$name" | tr -d ' ')" != "up 1" ] || { status=completed; end=cancelled; }
+    # A run that is asked to run again stands there as before for a while.
+    [ ! -e "$here/rerun-$name" ] || { echo >> "$here/rerun-$name"; [ "$(wc -l < "$here/rerun-$name")" -le 4 ] || { attempt=2; echo 2 > "$here/attempt-$name"; }; }
+  fi
+  row 1 $attempt check.yml "$status" "$end" "$head" > "$here/rows-$name"
   [ "$lean" != "$head" ] || row 2 1 lean.yml completed "$end_lean" "$lean" >> "$here/rows-$name"
   echo "[$(paste -s -d , "$here/rows-$name")]" ;;
 */workflows/lean.yml/runs\?*) [ -n "$lean" ] && echo "[$(row 2 1 lean.yml completed "$end_lean" "$lean")]" || echo '[]' ;;
 */compare/*)
   pin=${path##*/}
   grep -qx "${pin%...main}" "$here/published" 2> /dev/null && echo ahead || echo diverged ;;
-*/rerun) echo $((attempt + 1)) > "$here/attempt-$name" ;;
+*/rerun)
+  echo "$name $(cat "$here/asked-$name" 2> /dev/null | wc -l | tr -d ' ')" >> "$here/reruns"
+  if [ -e "$here/slow" ]; then echo >> "$here/rerun-$name"; else echo $((attempt + 1)) > "$here/attempt-$name"; fi ;;
 */runs/2/jobs\?*) echo "[{\"id\":8,\"name\":\"proofs\",\"conclusion\":\"$end_lean\",\"seconds\":9}]" ;;
 */check-runs/8/*) echo null ;;
 */jobs\?*) echo "[{\"id\":7,\"name\":\"check\",\"conclusion\":\"$end\",\"seconds\":9}]" ;;
 */annotations)
   low=$(git -C "$here/origin/low" rev-parse -q --verify refs/heads/work/x)
   [ -z "$low" ] || { [ "$attempt" != 1 ] && [ ! -e "$here/other" ]; } || low=01d
-  echo "$head checks e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 $([ "$name" = up ] && echo "${low:+low:$low}")" ;;
+  echo "$head checks $(cat "$here/packages" 2> /dev/null || echo e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) $([ "$name" = up ] && echo "${low:+low:$low}")" ;;
 */logs)
   case "$*" in *--allow-escape-sequences*) ;; *) echo "the response contains terminal escape sequences" >&2; exit 1 ;; esac
   printf 'all is well\nerror: it broke\n##[error]Process completed with exit code 1.\nmore\n' ;;
@@ -385,6 +402,21 @@ impl Place {
     }
 }
 
+// Twelve polls are enough to see that a run is missing, not that it is over. A cancelled run may still get a successor,
+// and a run that is asked to run again is not over at once.
+#[test]
+fn a_run_is_waited_for_as_long_as_it_takes() {
+    let place = Place::new("slow");
+    let [low, up] = &place.branches(&[("check.yml", CHECK)]);
+    place.commit(low, "more.txt", "more");
+    place.commit(up, "more.txt", "more");
+    write(&place.0.join("slow"), "");
+    let said = place.command(up, "formal", &["ci", "--work"]).env("FORMAL_POLL_MS", "100").output().unwrap();
+    assert!(said.status.success(), "{}", text(&said));
+    let reruns = fs::read_to_string(place.0.join("reruns")).unwrap();
+    assert_eq!(reruns, "up 16\n", "once, when the run has ended at last: {}", text(&said));
+}
+
 #[test]
 fn only_a_published_action_is_a_judge() {
     let place = Place::new("hollow");
@@ -404,6 +436,7 @@ fn only_a_published_action_is_a_judge() {
     }
     assert!(place.hand(up, &[]).0);
     place.good(up, "formal", &["ship", "--ci", "judged"]);
+    assert!(!place.0.join(up).join("target/debug").exists(), "one repository that the CI has judged isn't tested here");
 }
 
 #[test]
@@ -425,6 +458,9 @@ fn a_workflow_for_some_files_counts_where_they_change() {
     let (is_fine, said) = place.hand(up, &[]);
     let lean = ".github/workflows/lean.yml";
     let one = &said["repos"][0];
+    let with =
+        |repo: usize, job: usize, said: &serde_json::Value| said["repos"][repo]["jobs"][job].get("with").cloned();
+    assert_eq!(with(0, 0, &said), None, "{said}");
     assert!(!is_fine && one["error"] == "no_run" && one["workflow"] == lean, "{said}");
     assert_eq!(refused(&[], "no_run")["workflow"], lean);
 
@@ -433,6 +469,7 @@ fn a_workflow_for_some_files_counts_where_they_change() {
     place.commit(up, "more.txt", "and more");
     let (is_fine, said) = place.hand(up, &[]);
     assert!(is_fine && said["repos"][0]["jobs"][1]["job"] == "proofs", "its files are those of the run: {said}");
+    assert_eq!(with(0, 1, &said), None, "there are no neighbours to say: {said}");
     write(&place.0.join("end-lean"), "failure");
     assert!(!place.hand(up, &[]).0);
     assert_eq!(refused(&[], "run_not_passed")["conclusion"], "failure");
@@ -440,7 +477,7 @@ fn a_workflow_for_some_files_counts_where_they_change() {
 
     place.commit(low, "more.txt", "more");
     let (is_fine, said) = place.hand(up, &[]);
-    assert!(is_fine && said["repos"][1]["jobs"][1]["with"].is_null(), "{said}");
+    assert!(is_fine && with(1, 1, &said) == Some(serde_json::Value::Null), "a job that doesn't say it: {said}");
     let other = place.0.join(low).display().to_string();
     assert_eq!(refused(&[&other], "unknown_neighbours")["job"], "proofs");
     place.good(low, "git", &["push", "-q", "origin", "--delete", "work/x"]);
@@ -558,6 +595,14 @@ fn what_the_ci_has_judged_is_shipped_without_a_test_here() {
     refused("other_workflows");
     place.good(up, "git", &["reset", "-q", "--hard", "HEAD~1"]);
     place.good(up, "git", &["push", "-q", "-f", "origin", "work/x"]);
+
+    let code = place.0.join(up).join("src/lib.rs");
+    write(&place.0.join("meanwhile"), &code.display().to_string());
+    refused("changed_since_ci");
+    place.good(up, "git", &["checkout", "-q", "src/lib.rs"]);
+    write(&place.0.join("packages"), &"0".repeat(64));
+    refused("other_packages");
+    fs::remove_file(place.0.join("packages")).unwrap();
 
     let said = ship();
     assert!(said.status.success(), "{}", text(&said));

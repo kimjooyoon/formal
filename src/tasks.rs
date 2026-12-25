@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::fault::fault;
-use crate::subject::{self, Subject, Verdict, answers, apply, bench, commit, copy, counted, extract, run};
+use crate::subject::{self, Subject, Verdict, answers, apply, bench, commit, copy, counted, extract, run, tell_flaky};
 use crate::{Result, ship};
 
 pub const ANSWER: &str = "answer.json";
@@ -126,15 +126,22 @@ pub fn judge_plan(task: &str, subject: &Subject) -> Result<Verdict> {
 // Why an answer is wrong, if so.
 fn wrong(task: &Plan, repo: &Path, patch: &str, text: &str) -> Result<Option<Value>> {
     let Ok(got) = serde_json::from_str::<Value>(text) else { return Ok(Some(json!({"wrong":"no_answer"}))) };
-    let changed: Vec<&str> = patch.lines().filter_map(|line| line.strip_prefix("+++ b/")).collect();
-    match &task.edit {
-        Some([file, line]) if changed != [file] || !patch.lines().any(|new| new.strip_prefix('+') == Some(line)) => {
-            return Ok(Some(json!({"wrong":"no_such_edit","file":file})));
-        }
-        None if !changed.is_empty() => return Ok(Some(json!({"wrong":"changes","files":changed}))),
-        _ => {}
+    if let Some(why) = misedited(task.edit.as_ref(), patch) {
+        return Ok(Some(why));
     }
     Ok(compared(&truth(task, repo)?, &got))
+}
+
+// A subject changes what its task says, and nothing where it says nothing.
+fn misedited(edit: Option<&[String; 2]>, patch: &str) -> Option<Value> {
+    let changed: Vec<&str> = patch.lines().filter_map(|line| line.strip_prefix("+++ b/")).collect();
+    match edit {
+        Some([file, line]) if changed != [file] || !patch.lines().any(|new| new.strip_prefix('+') == Some(line)) => {
+            Some(json!({"wrong":"no_such_edit","file":file}))
+        }
+        None if !changed.is_empty() => Some(json!({"wrong":"changes","files":changed})),
+        _ => None,
+    }
 }
 
 fn truth(task: &Plan, repo: &Path) -> Result<Value> {
@@ -235,12 +242,12 @@ pub fn judge_edit(task: &str, subject: &Subject) -> Result<Verdict> {
 fn edited(task: &Edit, patch: String, place: &Path) -> Result<Verdict> {
     before(task, place)?;
     if let Some(why) = apply(place, &patch)? {
-        return Ok(Verdict { is_solved: false, said: why, of: patch });
+        return Ok(Verdict::rejected(why, patch));
     }
     fs::remove_dir_all(place.join("tests"))?;
     extract(task.tests.as_ref().unwrap_or(&task.commit), &["tests"], place)?;
     let Some(ran) = run(place, &["test", "--no-fail-fast"], &[])? else {
-        return Ok(Verdict { is_solved: false, said: json!({"rejected":"not_compiled"}), of: patch });
+        return Ok(Verdict::rejected(json!({"rejected":"not_compiled"}), patch));
     };
     let hidden = |name: &String| task.hidden.contains(name);
     let missing = task.hidden.iter().filter(|name| !ran.tests.contains_key(*name)).count();
@@ -249,9 +256,7 @@ fn edited(task: &Edit, patch: String, place: &Path) -> Result<Verdict> {
         "others": counted(ran.tests.iter().filter(|(name, _)| !hidden(name))),
         "hidden_not_run": missing,
     });
-    if !ran.flaky.is_empty() {
-        said["flaky"] = json!(ran.flaky);
-    }
+    tell_flaky(&mut said, ran.flaky);
     Ok(Verdict { is_solved: missing == 0 && ran.tests.values().all(|passed| *passed), said, of: patch })
 }
 
@@ -289,6 +294,18 @@ mod tests {
         assert_eq!(compared(&choice, &plans).unwrap(), json!({"wrong":"chose","fit":2}));
         assert_eq!(compared(&choice, &json!({"choice": ["a"]})).unwrap(), json!({"wrong":"choice"}));
         assert_eq!(compared(&unknown, &plans).unwrap(), json!({"wrong":"went_on"}));
+    }
+
+    #[test]
+    fn a_subject_changes_what_its_task_says() {
+        let edit = ["a.rs".to_string(), "x".to_string()];
+        let why = |edit, patch| misedited(edit, patch).map(|why| why["wrong"].clone());
+        let made = "+++ b/a.rs\n+x\n";
+        assert_eq!((why(None, ""), why(Some(&edit), made)), (None, None));
+        assert_eq!(why(None, made), Some("changes".into()));
+        for other in ["", "+++ b/b.rs\n+x\n", "+++ b/a.rs\n+y\n"] {
+            assert_eq!(why(Some(&edit), other), Some("no_such_edit".into()), "{other}");
+        }
     }
 
     #[test]

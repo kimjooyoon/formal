@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::fault::fault;
-use crate::subject::{Subject, Verdict, apply, bench, commit, copy, counted, run};
+use crate::subject::{Subject, Verdict, apply, bench, commit, copy, counted, run, tell_flaky};
 use crate::{Result, git, ship, write};
 
 const HIDDEN: [(&str, &str); 2] =
@@ -84,22 +84,27 @@ impl Set {
     }
 
     fn verdict(&self, case: &Case, patch: &str, place: &Path, is_whole: bool) -> Result<Verdict> {
-        let verdict = |is_solved, said: Value| Ok(Verdict { is_solved, said, of: patch.into() });
         self.put(case, place)?;
+        self.graded(case, patch, place, is_whole)
+    }
+
+    // In the copy that the subject got.
+    fn graded(&self, case: &Case, patch: &str, place: &Path, is_whole: bool) -> Result<Verdict> {
+        let rejected = |why: Value| Ok(Verdict::rejected(why, patch));
         let file = place.join(&self.file);
         let blanked = fs::read_to_string(&file)?;
         if let Some(why) = apply(place, patch)? {
-            return verdict(false, why);
+            return rejected(why);
         }
         let changed = git(place, &["status", "--porcelain", "--untracked-files=all"])?;
         let mut others = changed.lines().filter_map(|line| line.trim_start().split_once(' '));
         if let Some((_, other)) = others.find(|(_, file)| file.trim() != self.file) {
-            return verdict(false, json!({"rejected":"changes_others","file":other.trim()}));
+            return rejected(json!({"rejected":"changes_others","file":other.trim()}));
         }
         let text = fs::read_to_string(&file)?;
         // The tests stand in the same file.
         if !blank(&text, &case.blank).is_ok_and(|text| text == blanked) {
-            return verdict(false, json!({"rejected":"changes_more"}));
+            return rejected(json!({"rejected":"changes_more"}));
         }
         for other in self.changed(case)?.keys() {
             write(&place.join(other), self.original(other)?)?;
@@ -108,7 +113,7 @@ impl Set {
         let hidden = HIDDEN.iter().find(|(name, _)| *name == self.hidden).ok_or(fault!("no_hidden_tests"))?.1;
         write(&file, text.clone() + hidden)?;
         let Some(hidden) = run(place, &["test", "--lib"], &["hidden::"])? else {
-            return verdict(false, json!({"rejected":"not_compiled"}));
+            return rejected(json!({"rejected":"not_compiled"}));
         };
         let is_open = |name: &str| name.contains("hidden::unspecified_");
         let known = hidden.tests.iter().filter(|(name, _)| !is_open(name));
@@ -124,10 +129,8 @@ impl Set {
         }
         let open = hidden.tests.iter().filter(|(name, _)| is_open(name));
         said["unspecified"] = counted(open);
-        if !unsteady.is_empty() {
-            said["flaky"] = json!(unsteady);
-        }
-        verdict(is_solved, said)
+        tell_flaky(&mut said, unsteady);
+        Ok(Verdict { is_solved, said, of: patch.into() })
     }
 }
 
@@ -234,6 +237,44 @@ mod tests {
         assert!(blank(TEXT, &["fn none(".into()]).is_err());
         assert!(blank(&TEXT.repeat(2), &["fn two(".into()]).is_err());
         assert_eq!(filled(&blanked, TEXT, &one).unwrap(), TEXT);
+    }
+
+    #[test]
+    fn a_patch_that_does_more_than_fill_the_bodies_solves_nothing() {
+        let folder = crate::tests::folder("graded");
+        let body = "fn one() {\n    todo!()\n}\n";
+        let put = |file: &str, text: &str| fs::write(folder.join(file), text).unwrap();
+        git(&folder, &["init", "-q"]).unwrap();
+        for (file, text) in [(".gitignore", "target/\n"), ("a.rs", body), ("b.rs", "b\n")] {
+            put(file, text);
+        }
+        commit(&folder).unwrap();
+        let set = Set {
+            commit: String::new(),
+            file: "a.rs".into(),
+            hidden: String::new(),
+            request: String::new(),
+            restating: BTreeMap::new(),
+            cases: Vec::new(),
+            mistakes: Vec::new(),
+        };
+        let case = Case { name: "one".into(), blank: vec!["fn one(".into()], withheld: false };
+        let changed = |file: &str, text: &str| {
+            put(file, text);
+            let patch = diff(&folder, &[]).unwrap();
+            git(&folder, &["checkout", "-q", "."]).unwrap();
+            patch
+        };
+        for (patch, why) in [
+            ("no patch\n".into(), "patch"),
+            (changed("b.rs", "c\n"), "changes_others"),
+            (changed("a.rs", &format!("{body}#[test]\nfn two() {{}}\n")), "changes_more"),
+        ] {
+            let Verdict { is_solved, said, .. } = set.graded(&case, &patch, &folder, true).unwrap();
+            assert!(!is_solved && said["rejected"] == why, "{why}: {said}");
+            git(&folder, &["checkout", "-q", "."]).unwrap();
+        }
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

@@ -35,6 +35,13 @@ pub struct Verdict {
     pub of: String,
 }
 
+impl Verdict {
+    // Of a patch that there is nothing to judge in.
+    pub fn rejected(said: Value, patch: impl Into<String>) -> Verdict {
+        Verdict { is_solved: false, said, of: patch.into() }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Try {
     of: String,
@@ -466,6 +473,13 @@ pub fn counted<'a>(tests: impl Iterator<Item = (&'a String, &'a bool)> + Clone) 
     said
 }
 
+// A verdict that rests on a repeated test says which.
+pub fn tell_flaky(said: &mut Value, flaky: Vec<String>) {
+    if !flaky.is_empty() {
+        said["flaky"] = json!(flaky);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +490,16 @@ mod tests {
             git(repo, &["init", "-q"])?;
             commit(repo)
         })
+    }
+
+    #[test]
+    fn a_verdict_names_the_tests_that_had_to_be_repeated() {
+        let said = |flaky: &[&str]| {
+            let mut said = json!({});
+            tell_flaky(&mut said, flaky.iter().map(|test| test.to_string()).collect());
+            said
+        };
+        assert_eq!((said(&[]), said(&["a"])), (json!({}), json!({"flaky":["a"]})));
     }
 
     #[test]

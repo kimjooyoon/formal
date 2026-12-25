@@ -103,6 +103,10 @@ mod tests {
     fn what_takes_long_goes_to_the_background() {
         let refused = |input: Value| too_long(&input).is_some();
         assert!(refused(serde_json::json!({"command": "cargo formal ship x"})));
+        assert_eq!(
+            too_long(&serde_json::json!({"command": "gh run watch"})).unwrap().said["set"]["run_in_background"],
+            true
+        );
         assert!(refused(serde_json::json!({"command": "cargo test", "timeout": 400_000})));
         assert!(!refused(serde_json::json!({"command": "cargo formal ship x", "run_in_background": true})));
         assert!(!refused(serde_json::json!({"command": "cargo formal check"})));

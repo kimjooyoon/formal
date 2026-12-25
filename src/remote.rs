@@ -168,14 +168,18 @@ fn workflows(folder: &Path, commit: &str) -> Result<BTreeMap<String, String>> {
 fn starts(text: &str) -> Option<Vec<String>> {
     let column = |line: &str| line.len() - line.trim_start().len();
     let is_said = |line: &&str| !line.trim().is_empty() && !line.trim().starts_with('#');
-    let mut lines = text.lines().filter(is_said).skip_while(|line| line.trim() != "push:");
+    let is_push = |line: &str| line.split('#').next().unwrap_or_default().trim() == "push:";
+    let mut lines = text.lines().filter(is_said).skip_while(|line| !is_push(line));
     let Some(push) = lines.next() else {
+        let listed = text.lines().filter(is_said).skip_while(|line| *line != "on:").skip(1);
+        let is_listed = listed.take_while(|line| line.starts_with([' ', '-'])).any(|line| line.trim() == "- push");
         let is_short = text.lines().any(|line| line.starts_with("on:") && line.contains("push"));
-        return is_short.then(Vec::new);
+        return (is_short || is_listed).then(Vec::new);
     };
     let block: Vec<&str> = lines.take_while(|line| column(line) > column(push)).map(str::trim).collect();
     let has = |key: &str| block.iter().any(|line| line.starts_with(key));
-    let pattern = format!("'{}**'", rules::BRANCH_PREFIX);
+    // With whatever quotes, or none.
+    let pattern = format!("{}**", rules::BRANCH_PREFIX);
     if !block.iter().any(|line| line.contains(&pattern)) && (has("branches:") || has("tags:")) {
         return None;
     }
@@ -673,6 +677,15 @@ mod tests {
         }
         assert_eq!((of(""), of("\n    branches: [main]"), of("\n    tags: ['v*']")), (always.clone(), None, None));
         assert_eq!((starts("on: [push]\n"), starts("on: pull_request\n")), (always, None));
+        let other = "on:\n  push:\n  pull_request:\n    branches: [main]\n    paths:\n      - a\n";
+        assert_eq!(starts(other), Some(Vec::new()), "what stands under the next event isn't said of a push");
+        for read in [
+            "on:\n  push: # all\n",
+            "on:\n- pull_request\n- push\n",
+            &format!("on:\n  push:{}\n", branches.replace('\'', "\"")),
+        ] {
+            assert_eq!(starts(read), Some(Vec::new()), "{read}");
+        }
     }
 
     #[test]
@@ -697,7 +710,9 @@ mod tests {
             is_published(&hollow, None, &on_main(true)).unwrap()
                 && !is_published(&head, None, &on_main(false)).unwrap()
         );
-        assert!(!is_published("main", None, &on_main(true)).unwrap(), "a branch can move");
+        for branch in ["main", "cafe"] {
+            assert!(!is_published(branch, None, &on_main(true)).unwrap(), "{branch} can move");
+        }
         fs::remove_dir_all(folder).unwrap();
     }
 

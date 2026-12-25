@@ -283,7 +283,10 @@ pub fn weaken(attacks: &[Attack]) -> Result<Value> {
     if attacks.is_empty() {
         return Ok(json!({"ok":true,"tried":0}));
     }
-    let results = tried(attacks, false)?.0;
+    report(attacks, tried(attacks, false)?.0)
+}
+
+fn report(attacks: &[Attack], results: Vec<switch::Outcome>) -> Result<Value> {
     let (mut tried, mut missed, mut untested, mut by) = (0, Vec::new(), json!({}), json!({}));
     for (attack, result) in attacks.iter().zip(results) {
         let said = judged(attack, &result);
@@ -382,6 +385,23 @@ mod tests {
             assert_eq!(judged(&made, &result) == Some(Said::Missed), noticed.is_empty(), "{noticed}");
             assert_eq!(asked.take(), [1, 0][..runs]);
         }
+    }
+
+    #[test]
+    fn all_is_well_only_if_each_attack_was_tried_and_noticed() {
+        let attack = |name: &str, at| Attack { name: name.into(), at, ..Attack::default() };
+        let all = [attack("written", None), attack("made", Some((0, String::new()))), attack("other", None)];
+        let said = |passed: [bool; 3], why: [&str; 3]| {
+            let results = passed.into_iter().zip(why.map(str::to_string)).collect();
+            report(&all, results).map_or_else(|fault| (false, fault.said), |said| (true, said))
+        };
+        let noticed = json!({"written":"a","other":"c"});
+        assert_eq!(said([false; 3], ["a", "b", "c"]), (true, json!({"ok":true,"tried":3,"noticed_by":noticed})));
+        let missed = json!({"error":"not_noticed","tried":3,"missed":["made"],"noticed_by":noticed});
+        assert_eq!(said([false, true, false], ["a", "", "c"]), (false, missed));
+        let untested = json!({"error":"not_noticed","tried":3,"missed":[],"noticed_by":{"other":"c"},
+            "untested":{"written":"error[E1]: x"}});
+        assert_eq!(said([false; 3], ["error[E1]: x", "b", "c"]), (false, untested));
     }
 
     #[test]

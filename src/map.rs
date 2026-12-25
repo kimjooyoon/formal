@@ -2497,6 +2497,7 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         assert_eq!(map.called("로그::entry").unwrap(), [11]);
         assert!(map.called("Log<U>::entry").is_err());
         assert_eq!(map.show(&["one::Log::entry"]).unwrap(), map.show(&["Log<T>::entry"]).unwrap());
+        assert_eq!(map.impact(Some("Log::entry")).unwrap()["of"].as_array().unwrap().len(), 3, "all that were meant");
         assert_eq!(
             map.impact(Some("two::Log::entry")).unwrap(),
             map.impact(Some("two::Log<Vec<a::B>>::entry")).unwrap()

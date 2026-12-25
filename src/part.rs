@@ -48,7 +48,14 @@ fn targets(folder: &Path) -> Result<Vec<Target>> {
         let (kind, name) =
             (target["kind"][0].as_str().unwrap_or_default(), target["name"].as_str().unwrap_or_default());
         let code = Path::new(target["src_path"].as_str().unwrap_or_default());
-        if target["test"] != true || kind == "custom-build" {
+        if kind == "custom-build" {
+            continue;
+        }
+        // Also a library whose tests are switched off has its documents tested.
+        if target["doctest"] == true {
+            targets.push(Target { bytes: 0, args: vec!["--doc".into()] });
+        }
+        if target["test"] != true {
             continue;
         }
         let args = match kind {
@@ -59,9 +66,6 @@ fn targets(folder: &Path) -> Result<Vec<Target>> {
         let is_whole = code.file_stem().is_some_and(|stem| stem == "main" || stem == "lib");
         let bytes = if is_whole { size(code.parent().ok_or(fault!("no_folder"))?) } else { size(code) };
         targets.push(Target { bytes: bytes + LINKED, args });
-        if target["doctest"] == true {
-            targets.push(Target { bytes: 0, args: vec!["--doc".into()] });
-        }
     }
     Ok(targets)
 }
@@ -141,5 +145,47 @@ mod tests {
         for wanted in ["--lib", "--bin formal", "--doc", "--test action", "--test query"] {
             assert_eq!(args.iter().filter(|args| *args == wanted).count(), 1, "{wanted}: {args:?}");
         }
+    }
+
+    // Without `[lib] test`, a library is still tested by its documents. Examples and benches are only built.
+    #[test]
+    fn the_parts_test_what_cargo_tests() {
+        let folder = crate::tests::folder("parts");
+        let manifest = "[package]\nname = \"parted\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[lib]\ntest = false\n";
+        let test = "#[test]\nfn one() {}\n";
+        for (file, text) in [
+            ("Cargo.toml", manifest),
+            ("build.rs", "fn main() {}\n"),
+            ("src/lib.rs", "/// ```\n/// assert!(true);\n/// ```\npub fn documented() {}\n"),
+            ("src/main.rs", "fn main() {}\n"),
+            ("tests/a.rs", test),
+            ("tests/b/main.rs", "mod more;\n"),
+            ("tests/b/more.rs", test),
+            ("examples/e.rs", "fn main() {}\n"),
+            ("benches/c.rs", "fn main() {}\n"),
+        ] {
+            crate::write(&folder.join(file), text).unwrap();
+        }
+        let found = targets(&folder).unwrap();
+        let bytes = |args: &str| found.iter().find(|target| target.args.join(" ") == args).unwrap().bytes - LINKED;
+        assert_eq!(bytes("--test a"), test.len() as u64, "a file alone");
+        assert_eq!(bytes("--test b"), ("mod more;\n".len() + test.len()) as u64, "with the modules in its folder");
+
+        let ran = |part: &str| test_of(&folder, part)["ran"].as_array().unwrap().clone();
+        let all = ran("0/1");
+        let targets: Vec<&Value> = all.iter().map(|one| &one["targets"]).collect();
+        assert_eq!(targets, [&json!(["--bin parted", "--test a", "--test b"]), &json!(["--doc"])]);
+        assert!(all[0]["compiled"].as_array().unwrap().contains(&json!("parted")), "{all:?}");
+        assert!(ran("7/8").is_empty(), "nothing is left for this part, so Cargo isn't asked for all");
+        crate::write(&folder.join("src/main.rs"), "fn  main() {}\n").unwrap();
+        for lint in [ship::lint_alone(&folder), ship::test(&folder, &[])] {
+            let said = lint.unwrap_err().said;
+            assert_eq!(said["argv"], json!(["fmt", "--check"]), "{said}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    fn test_of(folder: &Path, part: &str) -> Value {
+        test(folder, Part::read(part).unwrap()).unwrap()
     }
 }
