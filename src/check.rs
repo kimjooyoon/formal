@@ -4,14 +4,14 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::steady::{Versions, steady};
-use crate::{Result, digest, docs, files, setup, ship, write};
+use crate::{Result, digest, docs, files, is_kept, setup, ship, write};
 
 const PASSED: &str = "target/passed";
 const TRIES: usize = 3;
 
 pub fn check(fresh: bool) -> Result<String> {
     setup::installed()?;
-    if !fresh && fs::read_to_string(PASSED).is_ok_and(|passed| versions().is_ok_and(|now| digest(now) == passed)) {
+    if !fresh && is_kept(Path::new(PASSED), || Ok(digest(versions()?))) {
         return Ok("ok".into());
     }
     let work = || {

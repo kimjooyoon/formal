@@ -19,6 +19,8 @@ jobs:
           cargo build --release
           name=formal-$GITHUB_SHA-$RUNNER_OS-$RUNNER_ARCH
           mv target/release/formal "$name"
+          # `cargo formal ship` reads the sum from this log, not from the release.
+          sha256sum "$name"
           gh release view tools > /dev/null 2>&1 ||
             gh release create tools --title tools --notes "The built tool, for each commit on main."
           gh release upload tools "$name"

@@ -11,7 +11,8 @@ use std::{
 
 use crate::steady::{Versions, conflict, steady};
 use crate::{
-    Result, Scratch, attack, builds, check, digest, docs, git, near, output, record, rules, tracked, worktree, write,
+    Result, Scratch, attack, builds, check, digest, docs, git, is_kept, near, output, pin, record, rules, tracked,
+    worktree, write,
 };
 
 pub const TEST: [&str; 3] = ["test", "--config", "profile.dev.debug=false"];
@@ -74,7 +75,7 @@ pub fn test(folder: &Path, config: &[String]) -> Result<String> {
     let is_alone = !near::is_patched(config);
     let tested = folder.join("target/tested");
     if is_alone {
-        if fs::read_to_string(&tested).is_ok_and(|tested| code(folder).is_ok_and(|now| digest(now) == tested)) {
+        if is_kept(&tested, || Ok(digest(code(folder)?))) {
             return Ok("ok".into());
         }
         cargo(folder, &[], &["fmt", "--check"])?;
@@ -199,11 +200,16 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
         let push = |folder: &PathBuf| {
             let (folder, shipped) = (folder.clone(), &shipped);
             move || {
-                let is_clean = git(&folder, &["status", "--short", "Cargo.lock"])?.is_empty();
+                let mut clean = Vec::new();
+                for moved in ["Cargo.lock", pin::WORKFLOWS] {
+                    if git(&folder, &["status", "--short", moved])?.is_empty() {
+                        clean.push(moved);
+                    }
+                }
                 push_there(&folder, shipped, is_tested, message).inspect_err(|_| {
                     // Nobody else can ship where a failed one leaves a changed file.
-                    if is_clean {
-                        _ = git(&folder, &["checkout", "-q", "HEAD", "--", "Cargo.lock"]);
+                    for moved in clean {
+                        _ = git(&folder, &["checkout", "-q", "HEAD", "--", moved]);
                     }
                 })
             }
@@ -379,6 +385,7 @@ fn push_there(folder: &Path, shipped: &Shipped, is_tested: bool, message: &str) 
         moved.extend(newest.split_whitespace().next().map(|commit| (TOOL.to_string(), commit.to_string())));
     }
     update(folder, &moved, shipped)?;
+    pin::pin(folder)?;
     if is_tested {
         write(&folder.join("target/tested"), digest(code(folder)?))?;
     }
@@ -462,7 +469,7 @@ pub fn in_turns<T: Send>(count: usize, at_once: usize, work: &(dyn Fn(usize) -> 
     Ok(done.into_values().collect())
 }
 
-fn github_name(url: &str) -> Option<&str> {
+pub fn github_name(url: &str) -> Option<&str> {
     let name = url.strip_prefix("https://github.com/").or_else(|| url.strip_prefix("git@github.com:"))?;
     let (owner, repo) = name.split_once('/')?;
     let valid = |part: &str| !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
@@ -496,9 +503,9 @@ fn state(runs: &[Run]) -> &'static str {
     }
 }
 
-struct Ci {
+pub struct Ci {
     repo: String,
-    head: String,
+    pub head: String,
     token: Option<String>,
 }
 
@@ -506,12 +513,16 @@ impl Ci {
     fn new(folder: &Path) -> Result<Self> {
         let url = address(folder)?;
         let repo = github_name(&url).ok_or("CI requires a GitHub origin")?;
-        let owner = repo.split('/').next().unwrap_or_default();
-        let token = output(Command::new("gh").args(["auth", "token", "-u", owner])).ok();
-        Ok(Self { repo: repo.into(), head: git(folder, &["rev-parse", "HEAD"])?, token })
+        Ok(Self::at(repo, git(folder, &["rev-parse", "HEAD"])?))
     }
 
-    fn gh(&self, args: &[&str]) -> Result<String> {
+    pub fn at(repo: &str, head: String) -> Self {
+        let owner = repo.split('/').next().unwrap_or_default();
+        let token = output(Command::new("gh").args(["auth", "token", "-u", owner])).ok();
+        Self { repo: repo.into(), head, token }
+    }
+
+    pub fn gh(&self, args: &[&str]) -> Result<String> {
         let mut command = Command::new("gh");
         if let Some(token) = &self.token {
             command.env("GH_TOKEN", token);
@@ -715,6 +726,7 @@ pub fn new(name: &str, description: &str) -> Result<String> {
     git(&folder, &["remote", "add", "origin", &format!("{owner}/{name}")])?;
     let formal = ["formal", "gen"];
     output(Command::new("cargo").current_dir(&folder).env_remove("FORMAL_ROOT").args(formal))?;
+    pin::pin(&folder)?;
     Ok(format!("{}\nnext: make {owner}/{name} on GitHub, then cargo formal ship MESSAGE", folder.display()))
 }
 
