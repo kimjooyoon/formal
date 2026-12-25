@@ -6,7 +6,7 @@ use std::{env, fs};
 
 use serde_json::{Value, json};
 
-use crate::ship::{Ci, Uses, package, side_by_side, sources, uncommitted, waves, with_origin};
+use crate::ship::{Ci, TOOL, Uses, package, side_by_side, sources, uncommitted, waves, with_origin};
 use crate::{Result, Verdict, git, pin, rules, setup, worktree, write};
 
 const POLL: Duration = Duration::from_secs(15);
@@ -26,13 +26,24 @@ type Near = BTreeMap<String, String>;
 struct Asked {
     ci: Ci,
     branch: Option<String>,
-    workflows: usize,
+    workflows: Workflows,
     near: Near,
+}
+
+// The workflows that start for a branch, each with the commits whose run speaks for the one that is asked about. Without
+// a filter that is only this one. With one, also earlier ones with the same content of its files; it isn't here if the
+// branch has changed none of them.
+type Workflows = BTreeMap<String, Started>;
+
+struct Started {
+    is_filtered: bool,
+    holding: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Run {
     id: u64,
+    head: String,
     attempt: u64,
     workflow: String,
     status: String,
@@ -56,14 +67,21 @@ pub fn hand(is_weakened: bool) -> Result<String> {
         }
         with_origin(folder, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
     }
-    let is_handed = |folder: &PathBuf| -> Result<bool> {
+    let is_handed = |folder: &PathBuf, seen: &str| -> Result<bool> {
         let own = git(folder, &["rev-list", "-1", &format!("origin/{}..HEAD", rules::BASE_BRANCH)])?;
         // What an earlier call has left there would be tested with the others.
-        Ok(*folder == here || !own.is_empty() || !published(folder, &branch)?.is_empty())
+        Ok(*folder == here || !own.is_empty() || !seen.is_empty())
     };
-    let mut handed = BTreeMap::new();
+    let (mut handed, mut there) = (BTreeMap::new(), BTreeMap::new());
     for folder in folders {
-        if is_handed(&folder)? {
+        let seen = published(&folder, &branch)?;
+        if is_handed(&folder, &seen)? {
+            // They were made elsewhere, and a push over them would lose them.
+            if !seen.is_empty() && git(&folder, &["cat-file", "-e", &format!("{seen}^{{commit}}")]).is_err() {
+                let next = format!("next: git fetch origin {branch}, and take over what is new there");
+                return Err(format!("{}: {}\n{next}", folder.display(), unknown(&branch, &seen)).into());
+            }
+            there.insert(package(&folder)?, seen);
             handed.insert(package(&folder)?, folder);
         }
     }
@@ -74,13 +92,14 @@ pub fn hand(is_weakened: bool) -> Result<String> {
     }
     // Whoever is used is there before the CI of its users looks for it.
     for name in order(&handed)? {
-        let there = format!("{}:refs/heads/{branch}", heads[&name]);
-        with_origin(&handed[&name], &["push", "-q", "--force", "origin", &there])?;
+        let lease = format!("--force-with-lease=refs/heads/{branch}:{}", there[&name]);
+        let new = format!("{}:refs/heads/{branch}", heads[&name]);
+        with_origin(&handed[&name], &["push", "-q", &lease, "origin", &new])?;
     }
     let asked = |(name, folder): (&String, &PathBuf)| -> Result<(String, Asked)> {
         let near = expected(folder, &heads)?;
-        let workflows = started(folder)?;
-        if workflows == 0 {
+        let workflows = started(folder, &heads[name])?;
+        if workflows.is_empty() {
             return Err(format!("{name}: no workflow of {} starts for {branch}", heads[name]).into());
         }
         let mut ci = Ci::new(folder)?;
@@ -115,6 +134,10 @@ fn published(folder: &Path, branch: &str) -> Result<String> {
     Ok(said.split_whitespace().next().unwrap_or_default().to_string())
 }
 
+fn unknown(branch: &str, seen: &str) -> String {
+    format!("origin has {branch} at {}, which isn't here", &seen[..seen.len().min(7)])
+}
+
 fn heads(folders: &BTreeMap<String, PathBuf>) -> Result<Near> {
     folders.iter().map(|(name, folder)| Ok((name.clone(), git(folder, &["rev-parse", "HEAD"])?))).collect()
 }
@@ -138,19 +161,81 @@ fn workflows(folder: &Path, commit: &str) -> Result<BTreeMap<String, String>> {
     names.lines().map(|name| Ok((name.to_string(), git(folder, &["show", &format!("{commit}:{name}")])?))).collect()
 }
 
-fn started(folder: &Path) -> Result<usize> {
+// Whether a push to a work branch starts a workflow, and the files it asks for, if not for any.
+fn starts(text: &str) -> Option<Vec<String>> {
+    let column = |line: &str| line.len() - line.trim_start().len();
+    let is_said = |line: &&str| !line.trim().is_empty() && !line.trim().starts_with('#');
+    let mut lines = text.lines().filter(is_said).skip_while(|line| line.trim() != "push:");
+    let Some(push) = lines.next() else {
+        let is_short = text.lines().any(|line| line.starts_with("on:") && line.contains("push"));
+        return is_short.then(Vec::new);
+    };
+    let block: Vec<&str> = lines.take_while(|line| column(line) > column(push)).map(str::trim).collect();
+    let has = |key: &str| block.iter().any(|line| line.starts_with(key));
     let pattern = format!("'{}**'", rules::BRANCH_PREFIX);
-    Ok(workflows(folder, "HEAD")?.values().filter(|text| text.contains(&pattern)).count())
+    if !block.iter().any(|line| line.contains(&pattern)) && (has("branches:") || has("tags:")) {
+        return None;
+    }
+    let paths =
+        block.iter().skip_while(|line| !line.starts_with("paths:")).skip(1).map_while(|line| line.strip_prefix("- "));
+    let paths: Vec<String> = paths.map(|path| path.trim().trim_matches(['\'', '"']).to_string()).collect();
+    // What Git reads otherwise than GitHub counts as no filter: then a run is asked for each time.
+    let is_same = paths.iter().all(|path| !path.contains(['!', '?', '+', '[', '#']));
+    Some(if is_same { paths } else { Vec::new() })
+}
+
+fn started(folder: &Path, commit: &str) -> Result<Workflows> {
+    let mut started = Workflows::new();
+    let base = format!("origin/{}", rules::BASE_BRANCH);
+    for (name, text) in workflows(folder, commit)? {
+        let Some(paths) = starts(&text) else { continue };
+        let mut holding = BTreeSet::from([commit.to_string()]);
+        if !paths.is_empty() {
+            let paths: Vec<String> = paths.iter().map(|path| format!(":(glob){path}")).collect();
+            let is_same = |from: &str| -> Result<bool> {
+                let mut args = vec!["diff", "--name-only", from, commit, "--"];
+                args.extend(paths.iter().map(String::as_str));
+                Ok(git(folder, &args)?.is_empty())
+            };
+            if is_same(&git(folder, &["merge-base", &base, commit])?)? {
+                continue;
+            }
+            for earlier in git(folder, &["rev-list", &format!("{base}..{commit}")])?.lines() {
+                if is_same(earlier)? {
+                    holding.insert(earlier.to_string());
+                }
+            }
+        }
+        started.insert(name, Started { is_filtered: !paths.is_empty(), holding });
+    }
+    Ok(started)
 }
 
 impl Asked {
-    // The newest run of each workflow for exactly this commit.
+    // The newest run of each workflow for exactly this commit, or for an earlier one that speaks for it.
     fn runs(&self) -> Result<Vec<Run>> {
         let Ci { repo, head, .. } = &self.ci;
         let path = format!("repos/{repo}/actions/runs?event=push&per_page=100&head_sha={head}");
         const ROW: &str = "[.workflow_runs[]|{id,run_attempt,path,status,conclusion,html_url,head_sha,head_branch}]";
-        let rows: Vec<Value> = serde_json::from_str(&self.ci.gh(&["api", &path, "--jq", ROW])?)?;
-        Ok(newest(&rows, head, self.branch.as_deref()))
+        let ask =
+            |path: &str| -> Result<Vec<Value>> { Ok(serde_json::from_str(&self.ci.gh(&["api", path, "--jq", ROW])?)?) };
+        let branch = self.branch.as_deref();
+        let mut runs = newest(&ask(&path)?, &BTreeSet::from([head.clone()]), branch);
+        for (name, Started { holding, .. }) in self.workflows.iter().filter(|(_, started)| started.is_filtered) {
+            if !runs.iter().any(|run| run.workflow == *name) {
+                let file = name.rsplit('/').next().unwrap_or(name);
+                let path = format!("repos/{repo}/actions/workflows/{file}/runs?event=push&per_page=100");
+                runs.extend(newest(&ask(&path)?, holding, branch));
+            }
+        }
+        Ok(runs)
+    }
+
+    fn missing(&self, runs: &[Run]) -> Option<String> {
+        let is_missing = |(name, _): &(&String, &Started)| !runs.iter().any(|run| run.workflow == **name);
+        let (name, started) = self.workflows.iter().find(is_missing)?;
+        let next = "\nnext: delete the branch on origin and hand it over again: a push starts it only for files that it changes";
+        Some(format!("no run of {name} has started{}", if started.is_filtered { next } else { "" }))
     }
 
     fn jobs(&self, run: &Run) -> Result<Vec<Value>> {
@@ -163,7 +248,7 @@ impl Asked {
             let id = job["id"].as_u64().ok_or("a job without a number")?;
             const SAID: &str = "[.[]|select(.title==\"tested\")|.message][0]";
             let said = self.ci.gh(&["api", &format!("repos/{repo}/check-runs/{id}/annotations"), "--jq", SAID])?;
-            job["tested"] = tested(&said, &self.ci.head).unwrap_or_default();
+            job["tested"] = tested(&said, &run.head).unwrap_or_default();
             if !is_good(&job["conclusion"]) {
                 let path = format!("repos/{repo}/actions/jobs/{id}/logs");
                 // A newer gh refuses a log with colors without this, an older one doesn't know it.
@@ -187,14 +272,18 @@ impl Asked {
     }
 }
 
-fn newest(rows: &[Value], head: &str, branch: Option<&str>) -> Vec<Run> {
+fn newest(rows: &[Value], heads: &BTreeSet<String>, branch: Option<&str>) -> Vec<Run> {
     let mut newest = BTreeMap::<String, Run>::new();
-    let is_asked = |row: &&Value| row["head_sha"] == head && branch.is_none_or(|branch| row["head_branch"] == branch);
+    let is_asked = |row: &&Value| {
+        row["head_sha"].as_str().is_some_and(|head| heads.contains(head))
+            && branch.is_none_or(|branch| row["head_branch"] == branch)
+    };
     for row in rows.iter().filter(is_asked) {
         let text = |name: &str| row[name].as_str().unwrap_or_default().to_string();
         let number = |name: &str| row[name].as_u64().unwrap_or_default();
         let run = Run {
             id: number("id"),
+            head: text("head_sha"),
             attempt: number("run_attempt"),
             workflow: text("path"),
             status: text("status"),
@@ -232,7 +321,8 @@ fn followed(name: &str, asked: &Asked) -> Result<Value> {
             |run: &Run| run.status == "completed" && waits_for.get(&run.id).is_none_or(|before| run.attempt > *before);
         // A run that a later push has cancelled may stand there until its successor does.
         let is_settled = !runs.iter().any(|run| run.conclusion == "cancelled") || is_past(SOON);
-        if runs.len() >= asked.workflows && runs.iter().all(is_over) && is_settled {
+        let missing = asked.missing(&runs);
+        if missing.is_none() && runs.iter().all(is_over) && is_settled {
             let mut judged = Vec::new();
             for run in &runs {
                 judged.push((run, asked.jobs(run)?));
@@ -250,8 +340,8 @@ fn followed(name: &str, asked: &Asked) -> Result<Value> {
                 waits_for.insert(run.id, run.attempt);
             }
             again += 1;
-        } else if is_past(LONGEST) || runs.is_empty() && is_past(SOON * 3) {
-            let why = if runs.is_empty() { "no run has started" } else { "not over" };
+        } else if is_past(LONGEST) || missing.is_some() && is_past(SOON * 3) {
+            let why = missing.unwrap_or_else(|| "not over".into());
             let runs: Vec<Value> = runs.iter().map(|run| json!({"url":run.url,"status":run.status})).collect();
             return Ok(json!({"repo":name,"commit":asked.ci.head,"passed":false,"error":why,"runs":runs}));
         }
@@ -268,7 +358,9 @@ fn answer(name: &str, asked: &Asked, judged: &[(&Run, Vec<Value>)], is_with_thes
                 said["url"] = format!("{}/job/{}", run.url, job["id"]).into();
                 said["why"] = job["why"].clone();
             }
-            if !asked.is_with_its_neighbours(job) {
+            // Null for a job that doesn't say it: such a one takes them from the lock.
+            let is_silent = job["tested"].is_null() && !asked.near.is_empty() && job["conclusion"] != "skipped";
+            if is_silent || !asked.is_with_its_neighbours(job) {
                 said["with"] = job["tested"]["with"].clone();
             }
             jobs.push(said);
@@ -358,6 +450,27 @@ fn is_moved(path: &str) -> bool {
 // What the CI has said about the commits that are about to be published.
 pub struct Judged(BTreeMap<PathBuf, String>);
 
+const ACTION: &str = "kimjooyoon/formal";
+
+// The action decides what is tested, so only one that others can see on main, or see there after this ship, is a judge.
+fn is_published(pin: &str, shipped: Option<&PathBuf>, is_on_main: &dyn Fn() -> Result<bool>) -> Result<bool> {
+    if pin.len() != 40 || !pin.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    let is_shipped = |folder: &PathBuf| {
+        let is_before = git(folder, &["merge-base", "--is-ancestor", pin, "HEAD"]).is_ok();
+        is_before
+            && git(folder, &["diff", "--name-only", pin, "HEAD", "--", "action.yml"]).is_ok_and(|it| it.is_empty())
+    };
+    Ok(shipped.is_some_and(is_shipped) || is_on_main()?)
+}
+
+fn is_on_main(pin: &str) -> Result<bool> {
+    let path = format!("repos/{ACTION}/compare/{pin}...{}", rules::BASE_BRANCH);
+    let said = Ci::at(ACTION, pin.into()).gh(&["api", &path, "--jq", ".status"])?;
+    Ok(["ahead", "identical"].contains(&said.trim()))
+}
+
 // The verdict of the CI holds for a commit if nothing it depends on is another one now.
 pub fn judged(all: &[PathBuf]) -> Result<Judged> {
     let mut folders = BTreeMap::new();
@@ -381,11 +494,21 @@ pub fn judged(all: &[PathBuf]) -> Result<Judged> {
         if unpinned("HEAD")? != unpinned(&base)? {
             return Err(refused(format!("its workflows aren't those of {base}; ship without --ci")).into());
         }
+        if !git(folder, &["diff", "--name-only", &base, "HEAD", "--", "action.yml"])?.is_empty() {
+            return Err(refused(format!("its action isn't that of {base}; ship without --ci")).into());
+        }
+        for pin in workflows(folder, "HEAD")?.values().flat_map(|text| pin::pins(text)) {
+            if !is_published(&pin, folders.get(TOOL), &|| is_on_main(&pin))? {
+                let why =
+                    format!("its workflows run formal@{pin}, which isn't on main of {ACTION} nor shipped with this");
+                return Err(refused(why).into());
+            }
+        }
         let near = expected(folder, &heads)?;
-        let asked = Asked { ci: Ci::new(folder)?, branch: None, workflows: started(folder)?.max(1), near };
+        let asked = Asked { ci: Ci::new(folder)?, branch: None, workflows: started(folder, &heads[name])?, near };
         let runs = asked.runs()?;
-        if runs.len() < asked.workflows {
-            return Err(refused(format!("{} of {} workflows have a run", runs.len(), asked.workflows)).into());
+        if let Some(missing) = asked.missing(&runs) {
+            return Err(refused(missing).into());
         }
         let mut packages = BTreeSet::new();
         for run in &runs {
@@ -396,7 +519,15 @@ pub fn judged(all: &[PathBuf]) -> Result<Judged> {
                 if job["conclusion"] == "skipped" {
                     continue;
                 }
-                if job["tested"].is_null() || !asked.is_with_its_neighbours(&job) {
+                if job["tested"].is_null() && !asked.near.is_empty() {
+                    let near = asked.near.keys().cloned().collect::<Vec<_>>().join(" ");
+                    let why = format!(
+                        "{} doesn't say which commits of {near} it ran with",
+                        job["name"].as_str().unwrap_or("a job")
+                    );
+                    return Err(refused(why).into());
+                }
+                if !asked.is_with_its_neighbours(&job) {
                     let with = &job["tested"]["with"];
                     return Err(refused(format!("{} ran with {with}, not {}", job["name"], json!(asked.near))).into());
                 }
@@ -406,6 +537,7 @@ pub fn judged(all: &[PathBuf]) -> Result<Judged> {
         let mut packages = packages.into_iter();
         match (packages.next(), packages.next()) {
             (Some(one), None) => Ok((folder.clone(), one)),
+            (None, _) => Err(refused("no job says what it has tested".into()).into()),
             _ => Err(refused("its jobs saw different packages of others".into()).into()),
         }
     };
@@ -434,7 +566,7 @@ pub fn forget(root: &Path, branch: &str, known: &str) -> Result<bool> {
         return Ok(false);
     }
     if there != known && git(root, &["merge-base", "--is-ancestor", &there, known]).is_err() {
-        return Err(format!("origin has {branch} at {}, which isn't here", &there[..there.len().min(7)]).into());
+        return Err(unknown(branch, &there).into());
     }
     with_origin(root, &["push", "-q", "origin", "--delete", branch])?;
     if let Ok(ci) = Ci::new(root) {
@@ -461,7 +593,9 @@ mod tests {
             row(5, "a.yml", "new", "work/x"),
             row(4, "b.yml", "new", "work/x"),
         ];
-        let ids = |branch| newest(&rows, "new", branch).iter().map(|run| run.id).collect::<Vec<_>>();
+        let ids = |branch| {
+            newest(&rows, &BTreeSet::from(["new".to_string()]), branch).iter().map(|run| run.id).collect::<Vec<_>>()
+        };
         assert_eq!(ids(Some("work/x")), [5, 4]);
         assert_eq!(ids(None), [8, 4]);
     }
@@ -508,6 +642,52 @@ mod tests {
     fn only_the_lock_and_the_workflows_move_with_a_ship() {
         assert!(is_moved("Cargo.lock") && is_moved(".github/workflows/check.yml"));
         assert!(!is_moved("AGENTS.md") && !is_moved("src/lib.rs") && !is_moved("fuzz/Cargo.lock"));
+    }
+
+    #[test]
+    fn a_filter_counts_only_for_a_push() {
+        let of = |push: &str| starts(&format!("on:\n  push:{push}\n  pull_request:\n    paths: ['b']\njobs:\n"));
+        let branches = "\n    branches: [main, 'work/**']";
+        let always = Some(Vec::new());
+        assert_eq!(of(branches), always, "the filter of another event");
+        assert_eq!(of(&format!("{branches}\n    # paths:\n    #  - a")), always);
+        assert_eq!(
+            of(&format!("{branches}\n    paths: &a\n      - 'a/**'\n      - b\n    tags: [c]")).unwrap(),
+            ["a/**", "b"]
+        );
+        for unread in
+            ["paths: ['a']", "paths-ignore:\n      - a", "paths:\n      - a\n      - '!a/b'", "paths:\n      - 'a?'"]
+        {
+            assert_eq!(of(&format!("{branches}\n    {unread}")), always, "{unread}");
+        }
+        assert_eq!((of(""), of("\n    branches: [main]"), of("\n    tags: ['v*']")), (always.clone(), None, None));
+        assert_eq!((starts("on: [push]\n"), starts("on: pull_request\n")), (always, None));
+    }
+
+    #[test]
+    fn an_action_judges_once_it_is_published() {
+        let folder = crate::tests::folder("judge");
+        git(&folder, &["init", "-q"]).unwrap();
+        let commit = |action: &str| {
+            fs::write(folder.join("action.yml"), action).unwrap();
+            git(&folder, &["add", "."]).unwrap();
+            let who = ["-c", "user.name=a", "-c", "user.email=a@localhost"];
+            git(&folder, &[&who[..], &["commit", "-q", "--allow-empty", "-m", "a"]].concat()).unwrap();
+            git(&folder, &["rev-parse", "HEAD"]).unwrap()
+        };
+        let [hollow, before, head, later] = ["none", "all", "all", "all"].map(commit);
+        git(&folder, &["reset", "-q", "--hard", &head]).unwrap();
+        let on_main = |is_there: bool| move || Ok(is_there);
+        let shipped = |pin: &str| is_published(pin, Some(&folder), &on_main(false)).unwrap();
+        assert!(shipped(&head) && shipped(&before));
+        assert!(!shipped(&hollow), "another action than the one that is shipped");
+        assert!(!shipped(&later) && !shipped(&"a".repeat(40)));
+        assert!(
+            is_published(&hollow, None, &on_main(true)).unwrap()
+                && !is_published(&head, None, &on_main(false)).unwrap()
+        );
+        assert!(!is_published("main", None, &on_main(true)).unwrap(), "a branch can move");
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -29,6 +30,12 @@ pub fn pin(folder: &Path) -> Result<()> {
 // The workflow without what a new pin changes. The sum of anything else stays.
 pub fn unpinned(text: &str) -> String {
     pinned(text, "uses: kimjooyoon/formal@", "", &mut || None)
+}
+
+// What the workflow names behind the @ of the action.
+pub fn pins(text: &str) -> BTreeSet<String> {
+    let of = |line: &str| Some(line.split_once("uses: kimjooyoon/formal@")?.1.trim().to_string());
+    text.lines().filter_map(of).collect()
 }
 
 fn pinned(text: &str, action: &str, commit: &str, sum: &mut dyn FnMut() -> Option<String>) -> String {

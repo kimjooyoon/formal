@@ -288,8 +288,9 @@ fn the_tool_of_the_new_lock_judges_before_anything_is_pushed() {
     }
 }
 
-// GitHub, for the branches work/x: a run for the commit that such a branch has, which in its first attempt has met
-// another commit of `low`.
+// GitHub, for the branches work/x: a run of check.yml for the commit that such a branch has, which in its first attempt
+// has met another commit of `low`, and one of lean.yml for the commit in lean-NAME, which says nothing about neighbours.
+// On main of formal are the commits in `published`.
 const GITHUB: &str = r#"#!/bin/sh
 here=$(dirname "$(dirname "$0")")
 for word; do case "$word" in repos/*) path=$word ;; esac; done
@@ -297,58 +298,180 @@ for word; do case "$word" in repos/*) path=$word ;; esac; done
 name=$(echo "$path" | cut -d/ -f3)
 attempt=$(cat "$here/attempt-$name" 2> /dev/null || echo 1)
 end=$(cat "$here/end-$name" 2> /dev/null || echo success)
+end_lean=$(cat "$here/end-lean" 2> /dev/null || echo success)
+lean=$(cat "$here/lean-$name" 2> /dev/null)
 head=$(git -C "$here/origin/$name" rev-parse -q --verify refs/heads/work/x)
+row() {
+  echo "{\"id\":$1,\"run_attempt\":$2,\"path\":\".github/workflows/$3\",\"status\":\"$4\",\"conclusion\":\"$5\",\"html_url\":\"https://x/$name\",\"head_sha\":\"$6\",\"head_branch\":\"work/x\"}"
+}
 case "$path" in
 */actions/caches\?*) echo 5 ;;
 */actions/caches/*) echo "$name ${path##*/}" >> "$here/forgotten" ;;
 */actions/runs\?*)
   [ -e "$here/none" ] && { echo '[]'; exit; }
   [ "${path##*head_sha=}" = "$head" ] || { echo '[]'; exit; }
-  echo "[{\"id\":1,\"run_attempt\":$attempt,\"path\":\"check.yml\",\"status\":\"$(cat "$here/status" 2> /dev/null || echo completed)\",\"conclusion\":\"$end\",\"html_url\":\"https://x/$name\",\"head_sha\":\"$head\",\"head_branch\":\"work/x\"}]" ;;
+  row 1 $attempt check.yml "$(cat "$here/status" 2> /dev/null || echo completed)" "$end" "$head" > "$here/rows-$name"
+  [ "$lean" != "$head" ] || row 2 1 lean.yml completed "$end_lean" "$lean" >> "$here/rows-$name"
+  echo "[$(paste -s -d , "$here/rows-$name")]" ;;
+*/workflows/lean.yml/runs\?*) [ -n "$lean" ] && echo "[$(row 2 1 lean.yml completed "$end_lean" "$lean")]" || echo '[]' ;;
+*/compare/*)
+  pin=${path##*/}
+  grep -qx "${pin%...main}" "$here/published" 2> /dev/null && echo ahead || echo diverged ;;
 */rerun) echo $((attempt + 1)) > "$here/attempt-$name" ;;
+*/runs/2/jobs\?*) echo "[{\"id\":8,\"name\":\"proofs\",\"conclusion\":\"$end_lean\",\"seconds\":9}]" ;;
+*/check-runs/8/*) echo null ;;
 */jobs\?*) echo "[{\"id\":7,\"name\":\"check\",\"conclusion\":\"$end\",\"seconds\":9}]" ;;
 */annotations)
-  low=$([ "$attempt" = 1 ] || [ -e "$here/other" ] && echo 01d || git -C "$here/origin/low" rev-parse refs/heads/work/x)
-  echo "$head checks e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 $([ "$name" = up ] && echo "low:$low")" ;;
+  low=$(git -C "$here/origin/low" rev-parse -q --verify refs/heads/work/x)
+  [ -z "$low" ] || { [ "$attempt" != 1 ] && [ ! -e "$here/other" ]; } || low=01d
+  echo "$head checks e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 $([ "$name" = up ] && echo "${low:+low:$low}")" ;;
 */logs)
   case "$*" in *--allow-escape-sequences*) ;; *) echo "the response contains terminal escape sequences" >&2; exit 1 ;; esac
   printf 'all is well\nerror: it broke\n##[error]Process completed with exit code 1.\nmore\n' ;;
 esac
 "#;
 
+const CHECK: &str = "on:\n  push:\n    branches: [main, 'work/**']\n";
+
+impl Place {
+    // Both get these workflows on main and then a worktree work/x.
+    fn branches(&self, workflows: &[(&str, &str)]) -> [String; 2] {
+        fs::write(self.0.join("bin/gh"), GITHUB).unwrap();
+        ["low", "up"].map(|name| {
+            for (file, text) in workflows {
+                write(&self.0.join(name).join(".github/workflows").join(file), text);
+            }
+            write(&self.0.join(name).join("spec/antt/src/Lib.antt"), "--@doc AGENTS.md 10\n-- Read this.\n");
+            self.good(name, "formal", &["gen"]);
+            self.commit(name, "", "");
+            self.good(name, "git", &["push", "-q", "origin", "main"]);
+            self.good(name, "git", &["worktree", "add", "-q", "-b", "work/x", ".worktrees/x"]);
+            format!("{name}/.worktrees/x")
+        })
+    }
+
+    fn commit(&self, tree: &str, file: &str, text: &str) -> String {
+        if !file.is_empty() {
+            write(&self.0.join(tree).join(file), text);
+        }
+        self.good(tree, "git", &["add", "."]);
+        self.good(tree, "git", &["commit", "-q", "-m", "a change"]);
+        self.good(tree, "git", &["rev-parse", "HEAD"])
+    }
+
+    fn hand(&self, tree: &str, more: &[&str]) -> (bool, serde_json::Value) {
+        let mut call = self.command(tree, "formal", &[&["ci", "--work"], more].concat());
+        let said = call.env("FORMAL_POLL_MS", "1").output().unwrap();
+        let answer = serde_json::from_slice(&said.stdout).unwrap_or_else(|_| panic!("{}", text(&said)));
+        (said.status.success(), answer)
+    }
+
+    fn on_origin(&self, name: &str) -> String {
+        let said = self.good(name, "git", &["ls-remote", "origin", "refs/heads/work/x"]);
+        said.split('\t').next().unwrap().to_string()
+    }
+}
+
+#[test]
+fn only_a_published_action_is_a_judge() {
+    let place = Place::new("hollow");
+    let check = |pin: &str| format!("{CHECK}jobs:\n  check:\n    steps:\n      - uses: kimjooyoon/formal@{pin}\n");
+    let [known, hollow] = ["a", "b"].map(|digit| digit.repeat(40));
+    write(&place.0.join("published"), &format!("{known}\n"));
+    let [_, up] = &place.branches(&[("check.yml", &check(&known))]);
+    place.commit(up, "more.txt", "more");
+    for pin in [hollow.as_str(), "main"] {
+        place.commit(up, ".github/workflows/check.yml", &check(pin));
+        assert!(place.hand(up, &[]).0);
+        let said = place.call(up, "formal", &["ship", "--ci", "judged"]);
+        let why = format!("its workflows run formal@{pin}, which isn't on main of kimjooyoon/formal");
+        assert!(!said.status.success() && text(&said).contains(&why), "{}", text(&said));
+        place.good(up, "git", &["reset", "-q", "--hard", "HEAD~1"]);
+    }
+    assert!(place.hand(up, &[]).0);
+    place.good(up, "formal", &["ship", "--ci", "judged"]);
+}
+
+#[test]
+fn a_workflow_for_some_files_counts_where_they_change() {
+    let place = Place::new("some");
+    let lean = "on:\n  push:\n    branches: [main, 'work/**']\n    paths: &paths\n      - 'lean/**'\n  pull_request:\n    paths: *paths\n";
+    let [low, up] = &place.branches(&[("check.yml", CHECK), ("lean.yml", lean)]);
+    let ship = |with: &[&str]| place.call(up, "formal", &[&["ship", "--ci", "judged"], with].concat());
+    let refused = |with: &[&str], why: &str| {
+        let said = ship(with);
+        assert!(!said.status.success() && text(&said).contains(why), "{why}: {}", text(&said));
+    };
+    place.commit(up, "more.txt", "more");
+    let (is_fine, said) = place.hand(up, &[]);
+    assert!(is_fine, "none of its files has changed: {said}");
+
+    let proven = place.commit(up, "lean/a", "a proof");
+    let (is_fine, said) = place.hand(up, &[]);
+    let error = said["repos"][0]["error"].as_str().unwrap_or_default();
+    assert!(!is_fine && error.contains("no run of .github/workflows/lean.yml"), "{said}");
+    refused(&[], "no run of .github/workflows/lean.yml");
+
+    write(&place.0.join("lean-up"), &proven);
+    assert!(place.hand(up, &[]).0);
+    place.commit(up, "more.txt", "and more");
+    let (is_fine, said) = place.hand(up, &[]);
+    assert!(is_fine && said["repos"][0]["jobs"][1]["job"] == "proofs", "its files are those of the run: {said}");
+    write(&place.0.join("end-lean"), "failure");
+    assert!(!place.hand(up, &[]).0);
+    refused(&[], "completed failure");
+    fs::remove_file(place.0.join("end-lean")).unwrap();
+
+    place.commit(low, "more.txt", "more");
+    let (is_fine, said) = place.hand(up, &[]);
+    assert!(is_fine && said["repos"][1]["jobs"][1]["with"].is_null(), "{said}");
+    let other = place.0.join(low).display().to_string();
+    refused(&[&other], "proofs doesn't say which commits of low it ran with");
+    place.good(low, "git", &["push", "-q", "origin", "--delete", "work/x"]);
+    place.good(low, "git", &["reset", "-q", "--hard", "origin/main"]);
+    assert!(place.hand(up, &[]).0);
+    let said = ship(&[]);
+    assert!(said.status.success(), "{}", text(&said));
+}
+
+#[test]
+fn commits_of_others_on_a_branch_are_not_overwritten() {
+    let place = Place::new("others");
+    let [low, _] = &place.branches(&[("check.yml", CHECK)]);
+    let first = place.commit(low, "more.txt", "more");
+    assert!(place.hand(low, &[]).0 && place.on_origin("low") == first);
+
+    place.good(".", "git", &["clone", "-q", "-b", "work/x", &format!("{OWNER}/low"), "elsewhere"]);
+    let theirs = place.commit("elsewhere", "theirs.txt", "theirs");
+    place.good("elsewhere", "git", &["push", "-q", "origin", "work/x"]);
+    place.commit(low, "more.txt", "and more");
+    let (is_fine, said) = place.hand(low, &[]);
+    assert_eq!(place.on_origin("low"), theirs, "{said}");
+    let error = said["error"].as_str().unwrap();
+    assert!(!is_fine && error.contains(&format!("work/x at {}, which isn't here", &theirs[..7])), "{error}");
+
+    // They push once more between the look and the push.
+    let later = place.commit("elsewhere", "theirs.txt", "later");
+    place.good(low, "git", &["fetch", "-q", "origin", "work/x"]);
+    place.good("elsewhere", "git", &["push", "-q", "origin", "HEAD:refs/heads/held"]);
+    let slip = format!(
+        "#!/bin/sh\nPATH=${{PATH#*:}}\ncase \" $* \" in *\" push \"*) git -C '{}' update-ref refs/heads/work/x {later} ;; esac\nexec git \"$@\"\n",
+        place.0.join("origin/low").display()
+    );
+    write(&place.0.join("bin/git"), &slip);
+    fs::set_permissions(place.0.join("bin/git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let (is_fine, said) = place.hand(low, &[]);
+    fs::remove_file(place.0.join("bin/git")).unwrap();
+    assert!(!is_fine && place.on_origin("low") == later, "{said}");
+}
+
 #[test]
 fn what_the_ci_has_judged_is_shipped_without_a_test_here() {
     let place = Place::new("work");
-    fs::write(place.0.join("bin/gh"), GITHUB).unwrap();
-    let trees = ["low", "up"].map(|name| {
-        write(
-            &place.0.join(name).join(".github/workflows/check.yml"),
-            "on:\n  push:\n    branches: [main, 'work/**']\n",
-        );
-        write(&place.0.join(name).join("spec/antt/src/Lib.antt"), "--@doc AGENTS.md 10\n-- Read this.\n");
-        place.good(name, "formal", &["gen"]);
-        for args in [&["add", "."][..], &["commit", "-q", "-m", "workflow"], &["push", "-q", "origin", "main"]] {
-            place.good(name, "git", args);
-        }
-        place.good(name, "git", &["worktree", "add", "-q", "-b", "work/x", ".worktrees/x"]);
-        format!("{name}/.worktrees/x")
-    });
+    let trees = place.branches(&[("check.yml", CHECK)]);
     let [low, up] = &trees;
-    let commit = |tree: &str, file: &str, text: &str| {
-        write(&place.0.join(tree).join(file), text);
-        place.good(tree, "git", &["add", "."]);
-        place.good(tree, "git", &["commit", "-q", "-m", "a change"]);
-    };
-    let hand_with = |more: &[&str]| {
-        let said = place
-            .command(low, "formal", &[&["ci", "--work"], more].concat())
-            .env("FORMAL_POLL_MS", "1")
-            .output()
-            .unwrap();
-        let answer: serde_json::Value =
-            serde_json::from_slice(&said.stdout).unwrap_or_else(|_| panic!("{}", text(&said)));
-        (said.status.success(), answer)
-    };
+    let commit = |tree: &str, file: &str, text: &str| _ = place.commit(tree, file, text);
+    let hand_with = |more: &[&str]| place.hand(low, more);
     let hand = || hand_with(&[]);
     let of = |name: &str| place.good(&format!("{name}/.worktrees/x"), "git", &["rev-parse", "HEAD"]);
 
@@ -372,7 +495,7 @@ fn what_the_ci_has_judged_is_shipped_without_a_test_here() {
 
     fs::remove_file(place.0.join("end-up")).unwrap();
     for (file, text, why) in [
-        ("none", "", "no run has started"),
+        ("none", "", "no run of .github/workflows/check.yml has started"),
         ("status", "in_progress", "not over"),
         ("other", "", "judged with other commits of its neighbours, or cancelled"),
     ] {
@@ -409,7 +532,7 @@ fn what_the_ci_has_judged_is_shipped_without_a_test_here() {
     write(&place.0.join(up).join("more.txt"), "more");
     refused("not as committed: more.txt");
     commit(up, "more.txt", "more");
-    refused("0 of 1 workflows have a run");
+    refused("no run of .github/workflows/check.yml");
     commit(up, "AGENTS.md", "By hand.\n");
     place.good(up, "git", &["push", "-q", "-f", "origin", "work/x"]);
     refused("not as committed: AGENTS.md");
