@@ -7,6 +7,9 @@ use serde_json::Value;
 
 use crate::{Result, output, ship};
 
+// To link and start a target takes as long as to compile that much code: 4 s for each of wtn's 25 smaller ones.
+const LINKED: u64 = 150 << 10;
+
 // One of several machines that do a work together: the first of three is 0/3, as GitHub counts the jobs of a matrix.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Part {
@@ -53,7 +56,7 @@ fn targets(folder: &Path) -> Result<Vec<Target>> {
         // A folder of its own holds the modules of a target.
         let is_whole = code.file_stem().is_some_and(|stem| stem == "main" || stem == "lib");
         let bytes = if is_whole { size(code.parent().ok_or("no folder")?) } else { size(code) };
-        targets.push(Target { bytes, args });
+        targets.push(Target { bytes: bytes + LINKED, args });
         if target["doctest"] == true {
             targets.push(Target { bytes: 0, args: vec!["--doc".into()] });
         }
