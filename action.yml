@@ -1,67 +1,163 @@
 name: formal
-description: Checks and attacks the specifications of a repository that uses the formal tool, and tests its Rust code
+description: >-
+  Checks and attacks the specifications of a repository that uses the formal tool, and tests its Rust code. It is the
+  last step of a job, since only what others wrote stays in target/.
 inputs:
   sha256:
     description: The SHA-256 of the built tool for the commit in Cargo.lock. Without it the tool is built from its source. `cargo formal ship` writes it.
     default: ""
+  run:
+    description: Commands to run instead of the tests, attacks and checks, with the same cache and the same neighbours.
+    default: ""
+  install:
+    description: Programs from crates.io that the commands need, as NAME@VERSION.
+    default: ""
+  cache:
+    description: Jobs with the same name here compile the same dependencies, and share what is kept of them.
+    default: ${{ github.job }}
 runs:
   using: composite
   steps:
-    - id: rust
+    - id: state
       shell: bash
+      env:
+        CACHE: ${{ inputs.cache }}
+        INSTALL: ${{ inputs.install }}
       run: |
-        echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
         # The disk of a new machine is slow, and the compiler would wait for its own files. They are read while the cache
         # is on its way: 6.5 s instead of 11.8 s to compile and test wtn, in the mean of 8 runs each.
         root=$(rustc --print sysroot)
         used=$(ls "$root"/bin/* "$root"/lib/*.so* "$root"/lib/rustlib/*/lib/*.rlib "$root"/lib/rustlib/*/bin/rust-lld 2> /dev/null || true)
         echo "$used" | nohup xargs -n 1 -P 8 cat > /dev/null 2>&1 &
-    # What was compiled. If only the code changed, all else is taken from here. A pull request compiles everything itself:
-    # GitHub gives it the caches of its own earlier commits before those of the default branch, which has only its own.
-    - if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        # A branch work/NAME is tested with the branches work/NAME of the repositories it uses, as `cargo formal local`
+        # does it with the folders beside this one.
+        near=
+        case "$GITHUB_EVENT_NAME $GITHUB_REF" in "push refs/heads/work/"*)
+          for name in $(sed -n 's|.*github.com/kimjooyoon/\([a-z-]*\)#.*|\1|p' Cargo.lock | sort -u); do
+            url=https://github.com/kimjooyoon/$name
+            found=$(git ls-remote "$url" "$GITHUB_REF")
+            [ -n "$found" ] || continue
+            git clone -q --depth 1 --branch "${GITHUB_REF#refs/heads/}" "$url" "../$name"
+            mkdir -p ../.cargo
+            echo "patch.\"$url\".$name.path = \"$(cd "../$name" && pwd)\"" >> ../.cargo/config.toml
+            near="$near $name:$(git -C "../$name" rev-parse HEAD)"
+          done
+        esac
+        # What it was tested with, for those who ask about this commit.
+        echo "::notice title=near::$GITHUB_SHA$near"
+        # Compiled dependencies depend on the compiler, the machine, the packages of others, the settings of Cargo and
+        # what the jobs do. Our own packages move often, so they are named last.
+        sum() { shasum -a 256 | cut -c1-16; }
+        others=$({
+          awk 'BEGIN { RS = ""; ORS = "\n\n" } !/github.com\/kimjooyoon\//' Cargo.lock
+          git ls-files '*Cargo.toml' .cargo rust-toolchain.toml | xargs cat
+          cat .github/workflows/*.yml | grep -vE 'uses: kimjooyoon/formal@|^ *sha256: '
+        } | sum)
+        ours=$({ sed -n 's|.*github.com/kimjooyoon/\([a-z-]*#[0-9a-f]*\)".*|\1|p' Cargo.lock | grep -v '^formal#' || true
+          echo "$near" | sed 's/:[0-9a-f]*//g'; } | sum)
+        machine=$RUNNER_ARCH-${ImageOS:-$RUNNER_OS}
+        compiler=formal-5-$CACHE-$machine-$(rustc -V | tr ' ()' '---')
+        {
+          echo "near=$(echo "$near" | sed 's/:[0-9a-f]*//g')"
+          echo "compiler=$compiler"
+          echo "others=$compiler-$others"
+          echo "key=$compiler-$others-$ours"
+          echo "tools=formal-5-tools-$machine-$(echo $INSTALL | tr ' ' '+')"
+        } >> "$GITHUB_OUTPUT"
+    # Only who may write to the repository uses what was kept. A pull request compiles everything itself: GitHub would
+    # give it the caches of its own earlier commits and those of the default branch.
+    - id: programs
+      if: github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/heads/work/')) && inputs.install != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/.formal
+        key: ${{ steps.state.outputs.tools }}
+    - if: inputs.install != ''
+      shell: bash
+      env:
+        INSTALL: ${{ inputs.install }}
+      run: |
+        for one in $INSTALL; do
+          [ -x ~/.formal/bin/"${one%@*}" ] || cargo install --locked --debug --root ~/.formal --version "${one#*@}" "${one%@*}"
+        done
+        echo ~/.formal/bin >> "$GITHUB_PATH"
+    - if: github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/heads/work/')) && inputs.install != '' && steps.programs.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/.formal
+        key: ${{ steps.state.outputs.tools }}
+    - id: compiled
+      if: github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/heads/work/'))
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
         path: |
           target
           ~/.cargo/registry/index
           ~/.cargo/registry/cache
           ~/.cargo/git/db
-        key: formal-4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('**/*.rs', '**/*.toml', '*.needs', 'examples/**') }}
+        key: ${{ steps.state.outputs.key }}
         restore-keys: |
-          formal-4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-
-          formal-4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
+          ${{ steps.state.outputs.others }}-
+          ${{ steps.state.outputs.compiler }}-
     - shell: bash
       env:
         CARGO_INCREMENTAL: 0
         SHA256: ${{ inputs.sha256 }}
+        RUN: ${{ inputs.run }}
+        NEAR: ${{ steps.state.outputs.near }}
+        IS_KEPT: ${{ steps.compiled.outputs.cache-hit }}
       run: |
         # The code is judged anew each time, also by a tool from before it knew that it runs in CI.
         rm -f target/tested target/attacked target/passed
-        # Our own packages at other commits are of no use. What stays the same isn't compiled again.
-        sed -n 's|.*github.com/kimjooyoon/\([a-z]*#[0-9a-f]*\)".*|\1|p' Cargo.lock > "$RUNNER_TEMP/ours"
-        if [ -d target/debug ]; then
-          old=$(grep -vxFf target/ours "$RUNNER_TEMP/ours" 2> /dev/null || [ -f target/ours ] || cat "$RUNNER_TEMP/ours")
-          old=$(echo "$old" | sed -n 's|\(.*\)#.*|-p \1|p')
-          if [ -n "$old" ]; then
-            cargo clean $old
-            cargo clean --release --target-dir target/clippy $old
-          fi
+        # Packages that Cargo.lock doesn't name any more are of no use. What stays the same isn't compiled again.
+        packages() { awk 'BEGIN { RS = "" } /\nsource = / && $4 != "\"formal\"" { print $4, $7, $10 }' Cargo.lock | tr -d '"' | sort; }
+        forget() { for name; do find target -maxdepth 5 -type d -path "*/build/$name" -prune -exec rm -rf {} +; done; }
+        mkdir -p target
+        packages > "$RUNNER_TEMP/packages"
+        if [ -f target/packages ]; then
+          forget $(comm -23 target/packages "$RUNNER_TEMP/packages" | cut -d' ' -f1 | sort -u)
         fi
-        mkdir -p target && cp "$RUNNER_TEMP/ours" target/ours
-        # The tool itself, built by its repository for the commit in Cargo.lock, if it is the one that the caller knows by
-        # its sum; else built here. Whoever can change the release can't change the sum.
-        rev=$(sed -n 's|.*github.com/kimjooyoon/formal#\([0-9a-f]*\)"$|\1|p' Cargo.lock | head -1)
-        tool=$RUNNER_TEMP/formal
-        url=https://github.com/kimjooyoon/formal/releases/download/tools/formal-$rev-$RUNNER_OS-$RUNNER_ARCH
-        if [ -n "$rev" ] && [ -n "$SHA256" ] && curl -fsSL -o "$tool" "$url" && echo "$SHA256  $tool" | shasum -a 256 -c -; then
-          chmod +x "$tool"
+        # From here on the lock names the neighbours by their folders.
+        [ -z "$NEAR" ] || cargo metadata --format-version 1 > /dev/null
+        if [ -n "$RUN" ]; then
+          bash --noprofile --norc -eo pipefail -c "$RUN"
         else
-          cargo build --config profile.dev.debug=false --bin formal $([ -d tools ] && echo "-p tools") && cp target/debug/formal "$tool"
+          # The tool itself, built by its repository for the commit in Cargo.lock, if it is the one that the caller knows
+          # by its sum; else built here. Whoever can change the release can't change the sum.
+          rev=$(sed -n 's|.*github.com/kimjooyoon/formal#\([0-9a-f]*\)"$|\1|p' Cargo.lock | head -1)
+          tool=$RUNNER_TEMP/formal
+          url=https://github.com/kimjooyoon/formal/releases/download/tools/formal-$rev-$RUNNER_OS-$RUNNER_ARCH
+          if [ -n "$rev" ] && [ -n "$SHA256" ] && curl -fsSL -o "$tool" "$url" && echo "$SHA256  $tool" | shasum -a 256 -c -; then
+            chmod +x "$tool"
+          else
+            cargo build --config profile.dev.debug=false --bin formal $([ -d tools ] && echo "-p tools") && cp target/debug/formal "$tool"
+          fi
+          # The Rust code and the specifications have nothing to do with each other.
+          "$tool" test & rust=$!
+          "$tool" setup
+          "$tool" attack & attack=$!
+          "$tool" check --fresh
+          wait $attack
+          wait $rust
         fi
-        # The Rust code and the specifications have nothing to do with each other.
-        "$tool" test & rust=$!
-        "$tool" setup
-        "$tool" attack & attack=$!
-        "$tool" check --fresh
-        wait $attack
-        wait $rust
+        # Kept is what was compiled of others: no verdicts, no programs, nothing of this repository or its neighbours, whose
+        # files are newer in each run, so that Cargo compiles them anyway.
+        [ "$IS_KEPT" != true ] || exit 0
+        ours=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name')
+        forget $ours formal $NEAR
+        kept=$(mktemp -d "$PWD/kept.XXXXXX") && mkdir "$kept/target"
+        find target -maxdepth 3 -name .cargo-lock | while read -r lock; do
+          [ -d "${lock%/*}/build" ] || continue
+          mkdir -p "$kept/${lock%/*}" && mv "${lock%/*}/build" "$kept/${lock%/*}/build"
+        done
+        rm -rf target && mv "$kept/target" target && rmdir "$kept"
+        cp "$RUNNER_TEMP/packages" target/packages
+    - if: github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/heads/work/')) && steps.compiled.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: |
+          target
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: ${{ steps.state.outputs.key }}

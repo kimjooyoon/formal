@@ -20,11 +20,19 @@ fn program(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-// The last step of the action, as GitHub gives it to the shell.
-fn script() -> String {
-    let (_, script) = ACTION.rsplit_once("      run: |\n").unwrap();
+fn steps() -> Vec<&'static str> {
+    ACTION.split("\n    - ").skip(1).collect()
+}
+
+// A step of the action, as GitHub gives it to the shell.
+fn script(of: &str) -> String {
+    let step = steps().into_iter().find(|step| step.contains(of) && step.contains("      run: |\n")).unwrap();
+    let (_, script) = step.split_once("      run: |\n").unwrap();
     script.lines().map(|line| line.strip_prefix("        ").unwrap_or(line)).collect::<Vec<_>>().join("\n")
 }
+
+const FIRST: &str = "id: state";
+const MAIN: &str = "SHA256: ";
 
 impl Place {
     // The release and Cargo are played: each gives a tool that writes down who made it and what it finds in target/.
@@ -41,8 +49,10 @@ impl Place {
             &place.0.join("bin/curl"),
             &format!("while [ \"$1\" != -o ]; do shift; done\ncp '{root}/release' \"$2\""),
         );
-        let cargo =
-            format!("[ \"$1\" = build ] || exit 0\nmkdir -p target/debug\ncp '{root}/source' target/debug/formal");
+        let cargo = format!(
+            "[ \"$1\" = metadata ] && echo '{{\"packages\":[{{\"name\":\"here\"}},{{\"name\":\"tools\"}}]}}'\n\
+             [ \"$1\" = build ] || exit 0\nmkdir -p target/debug\ncp '{root}/source' target/debug/formal"
+        );
         program(&place.0.join("bin/cargo"), &cargo);
         place
     }
@@ -64,13 +74,36 @@ impl Place {
         let lock =
             format!("[[package]]\nname = \"formal\"\nsource = \"git+https://github.com/kimjooyoon/formal#{COMMIT}\"\n");
         fs::write(here.join("Cargo.lock"), lock).unwrap();
+        self.step(MAIN, &[("SHA256", sum)]);
+        fs::read_to_string(said).unwrap().lines().map(str::to_string).collect()
+    }
+
+    fn step(&self, of: &str, env: &[(&str, &str)]) -> String {
         let path = format!("{}:{}", self.0.join("bin").display(), env::var("PATH").unwrap());
         let mut bash = Command::new("bash");
-        bash.args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &script()]).current_dir(here).env("PATH", path);
-        bash.env("RUNNER_TEMP", &self.0).env("RUNNER_OS", "Linux").env("RUNNER_ARCH", "X64").env("SHA256", sum);
-        let done = bash.output().unwrap();
+        bash.args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &script(of)]).current_dir(self.0.join("here"));
+        bash.env("RUNNER_TEMP", &self.0).env("RUNNER_OS", "Linux").env("RUNNER_ARCH", "X64").env("PATH", path);
+        let done = bash.envs(env.iter().copied()).output().unwrap();
         assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
-        fs::read_to_string(said).unwrap().lines().map(str::to_string).collect()
+        String::from_utf8(done.stdout).unwrap()
+    }
+
+    // What the first step finds out for this event: what it says, and the keys of the caches.
+    fn state(&self, event: &str, reference: &str) -> (String, Vec<String>) {
+        let answers = self.0.join("answers");
+        _ = fs::remove_file(&answers);
+        _ = fs::remove_dir_all(self.0.join(".cargo"));
+        let env = [
+            ("GITHUB_EVENT_NAME", event),
+            ("GITHUB_REF", reference),
+            ("GITHUB_SHA", COMMIT),
+            ("GITHUB_OUTPUT", answers.to_str().unwrap()),
+            ("CACHE", "check"),
+            ("INSTALL", ""),
+        ];
+        let said = self.step(FIRST, &env);
+        let answers = fs::read_to_string(answers).unwrap();
+        (said, answers.lines().map(|line| line.split_once('=').unwrap().1.to_string()).collect())
     }
 }
 
@@ -106,10 +139,136 @@ fn no_kept_verdict_reaches_the_tool() {
 }
 
 #[test]
-fn only_a_push_to_the_default_branch_has_a_cache() {
-    let steps: Vec<&str> = ACTION.split("\n    - ").skip(1).collect();
-    let cached: Vec<&&str> = steps.iter().filter(|step| step.contains("actions/cache")).collect();
-    let only = "if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)\n";
-    assert_eq!(cached.len(), 1);
-    assert!(cached[0].starts_with(only), "{}", cached[0]);
+fn only_what_was_compiled_of_others_is_kept() {
+    let place = Place::new("compiled");
+    place.run("", &["packages"]);
+    let target = place.0.join("here/target");
+    let lay = || {
+        for name in ["debug/build/near", "debug/build/other", "debug/build/here", "debug/build/formal", "attack/1/src"]
+        {
+            fs::create_dir_all(target.join(name)).unwrap();
+        }
+        for name in ["debug/.cargo-lock", "debug/here", "weaken-order"] {
+            fs::write(target.join(name), "").unwrap();
+        }
+    };
+    let list = |folder: &str| {
+        let entries = fs::read_dir(target.join(folder)).unwrap().map(|entry| entry.unwrap().file_name());
+        let mut names: Vec<String> = entries.map(|name| name.into_string().unwrap()).collect();
+        names.sort();
+        names.join(" ")
+    };
+    lay();
+    place.step(MAIN, &[("NEAR", " near"), ("RUN", "touch target/tested target/attacked target/passed")]);
+    assert_eq!([list("."), list("debug"), list("debug/build")], ["debug packages", "build", "other"]);
+    lay();
+    fs::write(target.join("packages"), "other 1.0.0 registry\n").unwrap();
+    place.step(MAIN, &[("IS_KEPT", "true"), ("RUN", "touch target/$(ls target/debug/build | tr ' \n' '--')")]);
+    assert!(list(".").contains(" formal-here-near- "), "what the lock doesn't name goes first: {}", list("."));
+}
+
+const LOCK: &str = "version = 4\n\n[[package]]\nname = \"far\"\nversion = \"1.0.0\"\nsource = \"registry\"\n\n\
+    [[package]]\nname = \"formal\"\nversion = \"0.1.0\"\nsource = \"git+https://github.com/kimjooyoon/formal#1a\"\n\n\
+    [[package]]\nname = \"lines\"\nversion = \"0.1.0\"\nsource = \"git+https://github.com/kimjooyoon/lines#2b\"\n";
+
+impl Place {
+    // A repository that uses `lines`, which has the branch work/one; `formal` doesn't.
+    fn neighbours(name: &str) -> Place {
+        let place = Place::new(name);
+        let git = "echo \"$@\" >> \"$RUNNER_TEMP/git\"\ncase \"$*\" in\n\
+            \"ls-remote https://github.com/kimjooyoon/lines refs/heads/work/one\") echo 3c ;;\n\
+            clone*) for to; do :; done; mkdir -p \"$to\" ;;\n*rev-parse*) echo 3c ;;\nls-files*) echo Cargo.toml ;;\nesac";
+        program(&place.0.join("bin/git"), git);
+        let here = place.0.join("here");
+        fs::create_dir_all(here.join(".github/workflows")).unwrap();
+        fs::write(here.join(".github/workflows/check.yml"), "jobs:\n").unwrap();
+        fs::write(here.join("Cargo.toml"), "").unwrap();
+        fs::write(here.join("Cargo.lock"), LOCK).unwrap();
+        place
+    }
+}
+
+#[test]
+fn a_branch_meets_the_branches_of_its_name() {
+    let place = Place::neighbours("near");
+    let (said, _) = place.state("push", "refs/heads/work/one");
+    assert_eq!(said, format!("::notice title=near::{COMMIT} lines:3c\n"));
+    let config = fs::read_to_string(place.0.join(".cargo/config.toml")).unwrap();
+    let near = place.0.join("lines").display().to_string();
+    assert_eq!(config, format!("patch.\"https://github.com/kimjooyoon/lines\".lines.path = \"{near}\"\n"));
+    for (event, reference) in
+        [("push", "refs/heads/main"), ("push", "refs/heads/work/two"), ("pull_request", "refs/heads/work/one")]
+    {
+        let (said, _) = place.state(event, reference);
+        assert_eq!(said, format!("::notice title=near::{COMMIT}\n"), "{event} {reference}");
+        assert!(!place.0.join(".cargo").exists());
+    }
+}
+
+#[test]
+fn a_cache_is_named_by_what_was_compiled() {
+    let place = Place::neighbours("names");
+    let keys = |file: &str, text: &str| {
+        let path = place.0.join("here").join(file);
+        let before = fs::read(&path).unwrap_or_default();
+        fs::write(&path, text).unwrap();
+        let (_, keys) = place.state("push", "refs/heads/main");
+        fs::write(&path, before).unwrap();
+        keys[1..4].to_vec()
+    };
+    let known = keys("Cargo.lock", LOCK);
+    assert!(known[2].starts_with(&format!("{}-", known[1])) && known[1].starts_with(&format!("{}-", known[0])));
+    assert_eq!(keys("lib.rs", "new"), known, "the code");
+    assert_eq!(keys("Cargo.lock", &LOCK.replace("#1a", "#1b")), known, "the tool");
+    let pinned = "jobs:\n      - uses: kimjooyoon/formal@1a\n          sha256: 5\n";
+    assert_eq!(keys(".github/workflows/check.yml", pinned), known, "the pin of the tool");
+    let ours = keys("Cargo.lock", &LOCK.replace("#2b", "#2c"));
+    assert!(ours[..2] == known[..2] && ours[2] != known[2], "a package of ours");
+    for (file, text) in [
+        ("Cargo.lock", LOCK.replace("1.0.0", "1.0.1")),
+        ("Cargo.toml", "[profile.dev]\n".into()),
+        (".github/workflows/check.yml", "jobs: other\n".into()),
+    ] {
+        let others = keys(file, &text);
+        assert!(others[0] == known[0] && others[1] != known[1], "{file}");
+    }
+    let (_, near) = place.state("push", "refs/heads/work/one");
+    assert!(near[2] == known[1] && near[3] != known[2], "what is compiled from a neighbour's folder isn't kept");
+}
+
+#[test]
+fn only_a_push_to_the_default_or_a_work_branch_has_a_cache() {
+    let cached: Vec<&str> = steps().into_iter().filter(|step| step.contains("actions/cache")).collect();
+    let only = "if: github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/heads/work/'))";
+    assert_eq!(cached.len(), 4);
+    for step in cached {
+        let condition = step.lines().map(str::trim).find(|line| line.starts_with("if: ")).unwrap();
+        let rest = condition.strip_prefix(only).unwrap_or_else(|| panic!("{condition}"));
+        assert!(rest.is_empty() || rest.starts_with(" && ") && !rest.contains("||"), "{rest}");
+        let (_, commit) = step.split_once("actions/cache/").unwrap().1.split_once('@').unwrap();
+        let commit = commit.lines().next().unwrap();
+        assert!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()), "{commit}");
+    }
+}
+
+#[test]
+fn no_text_from_elsewhere_gets_into_a_script() {
+    let workflows = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    let mut texts = vec![ACTION.to_string()];
+    texts.extend(fs::read_dir(workflows).unwrap().map(|file| fs::read_to_string(file.unwrap().path()).unwrap()));
+    for text in texts {
+        assert!(!text.contains("pull_request_target") && !text.contains("self-hosted"));
+        let mut script = None;
+        for line in text.lines() {
+            let column = line.len() - line.trim_start().len();
+            if script.is_some_and(|start| !line.is_empty() && column <= start) {
+                script = None;
+            }
+            let is_run = line.trim_start().trim_start_matches("- ").starts_with("run: ");
+            assert!(!(is_run || script.is_some()) || !line.contains("${{"), "{line}");
+            if is_run {
+                script = Some(column);
+            }
+        }
+    }
 }

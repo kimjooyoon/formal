@@ -765,8 +765,6 @@ mod tests {
         for text in [include_str!("../.github/workflows/tool.yml"), include_str!("../.github/workflows/provers.yml")] {
             assert_eq!(checkout(text), rev);
         }
-        let cache = include_str!("../action.yml").split_once("uses: actions/cache@").unwrap().1.lines().next().unwrap();
-        assert!(cache.len() == 40 && cache.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     #[test]

@@ -36,16 +36,18 @@ fn pinned(text: &str, action: &str, commit: &str, sum: &mut dyn FnMut() -> Optio
             continue;
         };
         done += &format!("{before}{action}{commit}\n");
-        let mut rest = lines.clone();
-        let is_with = rest.next().is_some_and(|line| line.trim() == "with:");
-        let known = rest.next().and_then(|line| line.trim().strip_prefix("sha256: ")).filter(|_| is_with);
-        if known.is_some() {
-            lines = rest;
-        }
+        let column = " ".repeat(before.len());
+        let is_with = lines.next_if(|line| line.trim() == "with:").is_some();
+        let known = lines.next_if(|line| is_with && line.trim().starts_with("sha256: "));
+        let known = known.and_then(|line| line.trim().strip_prefix("sha256: "));
         let sum = known.filter(|_| of == commit).map(str::to_string).or_else(&mut *sum);
+        // What else the action is told stays.
+        let has_more = is_with && lines.peek().is_some_and(|line| line.starts_with(&format!("{column}  ")));
+        if sum.is_some() || has_more {
+            done += &format!("{column}with:\n");
+        }
         if let Some(sum) = sum {
-            let column = " ".repeat(before.len());
-            done += &format!("{column}with:\n{column}  sha256: {sum}\n");
+            done += &format!("{column}  sha256: {sum}\n");
         }
     }
     done
@@ -78,6 +80,12 @@ fn only_the_action_is_pinned() {
     assert_eq!(pin(&known("new", "1"), None), of(&known("new", "1")));
     let named = |commit: &str| format!("  - name: x\n    uses: o/formal@{commit}\n");
     assert_eq!(pin(&named("main"), None), of(&named("new")));
+    let more = "      run: true\n      cache: x\n";
+    let told = |with: &str| format!("  - uses: o/formal@{with}{more}");
+    let with = told("new\n    with:\n      sha256: 2\n");
+    assert_eq!(pin(&told("old\n    with:\n"), Some("2")), of(&with));
+    assert_eq!(pin(&told("old\n    with:\n      sha256: 1\n"), Some("2")), of(&with));
+    assert_eq!(pin(&told("old\n    with:\n      sha256: 1\n"), None), of(&told("new\n    with:\n")));
     let other = "  # - uses: o/formal@main\n  - uses: o/formal-x@main\n";
     assert_eq!(pin(other, Some("2")), of(other));
 }
