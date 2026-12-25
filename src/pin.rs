@@ -26,13 +26,9 @@ pub fn pin(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-// The workflow without what a new pin changes.
+// The workflow without what a new pin changes. The sum of anything else stays.
 pub fn unpinned(text: &str) -> String {
-    let is_pin = |line: &&str| {
-        let line = line.trim().trim_start_matches("- ");
-        line.starts_with("uses: kimjooyoon/formal@") || line.starts_with("sha256: ")
-    };
-    text.lines().filter(|line| !is_pin(line)).map(|line| format!("{line}\n")).collect()
+    pinned(text, "uses: kimjooyoon/formal@", "", &mut || None)
 }
 
 fn pinned(text: &str, action: &str, commit: &str, sum: &mut dyn FnMut() -> Option<String>) -> String {
@@ -97,4 +93,17 @@ fn only_the_action_is_pinned() {
     assert_eq!(pin(&told("old\n    with:\n      sha256: 1\n"), None), of(&told("new\n    with:\n")));
     let other = "  # - uses: o/formal@main\n  - uses: o/formal-x@main\n";
     assert_eq!(pin(other, Some("2")), of(other));
+}
+
+#[test]
+fn only_a_pin_is_left_out() {
+    let of = |commit: &str, sum: &str, other: &str, more: &str| {
+        format!(
+            "  - uses: kimjooyoon/formal@{commit}\n    with:\n      sha256: {sum}\n{more}  - uses: a/b@c\n    with:\n      sha256: {other}\n"
+        )
+    };
+    let more = "      run: true\n";
+    assert_eq!(unpinned(&of("old", "1", "1", more)), unpinned(&of("new", "2", "1", more)));
+    assert_ne!(unpinned(&of("old", "1", "1", more)), unpinned(&of("old", "1", "2", more)));
+    assert_ne!(unpinned(&of("old", "1", "1", more)), unpinned(&of("old", "1", "1", "")));
 }

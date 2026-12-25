@@ -136,7 +136,7 @@ mod tests {
         let args: Vec<String> =
             targets(Path::new(".")).unwrap().into_iter().map(|target| target.args.join(" ")).collect();
         for wanted in ["--lib", "--bin formal", "--doc", "--test action", "--test query"] {
-            assert!(args.iter().any(|args| args == wanted), "{wanted}: {args:?}");
+            assert_eq!(args.iter().filter(|args| *args == wanted).count(), 1, "{wanted}: {args:?}");
         }
     }
 }

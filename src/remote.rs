@@ -10,9 +10,10 @@ use crate::ship::{Ci, Uses, package, side_by_side, sources, uncommitted, waves, 
 use crate::{Result, Verdict, git, pin, rules, setup, worktree, write};
 
 const POLL: Duration = Duration::from_secs(15);
-// A run that a push has started is there by then.
-const SOON: Duration = Duration::from_secs(60);
-const LONGEST: Duration = Duration::from_secs(45 * 60);
+// In polls. A run that a push has started is there by then,
+const SOON: u32 = 4;
+// and over by then.
+const LONGEST: u32 = 45 * 4;
 const AGAIN: usize = 2;
 const WEAKEN: &str = "[weaken]";
 const LINES: usize = 40;
@@ -222,13 +223,15 @@ fn tested(said: &str, head: &str) -> Option<Value> {
 
 fn followed(name: &str, asked: &Asked) -> Result<Value> {
     let start = Instant::now();
+    let poll = env::var("FORMAL_POLL_MS").ok().and_then(|ms| ms.parse().ok()).map_or(POLL, Duration::from_millis);
+    let is_past = |polls: u32| start.elapsed() > poll * polls;
     let (mut again, mut waits_for) = (0, BTreeMap::<u64, u64>::new());
     loop {
         let runs = asked.runs()?;
         let is_over =
             |run: &Run| run.status == "completed" && waits_for.get(&run.id).is_none_or(|before| run.attempt > *before);
         // A run that a later push has cancelled may stand there until its successor does.
-        let is_settled = !runs.iter().any(|run| run.conclusion == "cancelled") || start.elapsed() > SOON;
+        let is_settled = !runs.iter().any(|run| run.conclusion == "cancelled") || is_past(SOON);
         if runs.len() >= asked.workflows && runs.iter().all(is_over) && is_settled {
             let mut judged = Vec::new();
             for run in &runs {
@@ -247,12 +250,12 @@ fn followed(name: &str, asked: &Asked) -> Result<Value> {
                 waits_for.insert(run.id, run.attempt);
             }
             again += 1;
-        } else if start.elapsed() > LONGEST || runs.is_empty() && start.elapsed() > SOON * 3 {
+        } else if is_past(LONGEST) || runs.is_empty() && is_past(SOON * 3) {
             let why = if runs.is_empty() { "no run has started" } else { "not over" };
             let runs: Vec<Value> = runs.iter().map(|run| json!({"url":run.url,"status":run.status})).collect();
             return Ok(json!({"repo":name,"commit":asked.ci.head,"passed":false,"error":why,"runs":runs}));
         }
-        sleep(env::var("FORMAL_POLL_MS").ok().and_then(|ms| ms.parse().ok()).map_or(POLL, Duration::from_millis));
+        sleep(poll);
     }
 }
 
@@ -347,6 +350,11 @@ fn packages(lock: &str) -> Result<String> {
     sum
 }
 
+// The lock and the pins move with a ship, the rest has to be what was judged.
+fn is_moved(path: &str) -> bool {
+    path == "Cargo.lock" || path.starts_with(pin::WORKFLOWS)
+}
+
 // What the CI has said about the commits that are about to be published.
 pub struct Judged(BTreeMap<PathBuf, String>);
 
@@ -361,9 +369,7 @@ pub fn judged(all: &[PathBuf]) -> Result<Judged> {
         let refused = |why: String| {
             format!("{name}: the CI doesn't speak for {}: {why}\nnext: cargo formal ci --work", &heads[name][..7])
         };
-        // The lock and the pins move with this ship, the rest has to be what was judged.
-        let moves = |path: &String| path == "Cargo.lock" || path.starts_with(pin::WORKFLOWS);
-        let changed: Vec<String> = uncommitted(folder)?.into_iter().filter(|path| !moves(path)).collect();
+        let changed: Vec<String> = uncommitted(folder)?.into_iter().filter(|path| !is_moved(path)).collect();
         if !changed.is_empty() {
             return Err(refused(format!("not as committed: {}", changed.join(" "))).into());
         }
@@ -482,6 +488,8 @@ mod tests {
             "test wrong ... FAILED",
             "\u{1b}[1mthread 'wrong' panicked at a.rs:1:1:\u{1b}[0m",
             "left: 1",
+            " ",
+            "test other ... ok",
             "##[error]Process completed with exit code 1.",
             "Post job cleanup.",
         ]));
@@ -489,8 +497,17 @@ mod tests {
         let many: Vec<String> = (0..500).map(|n| format!("error {n} {}", "한".repeat(200))).collect();
         let said = why(&log(&many.iter().map(String::as_str).collect::<Vec<_>>()));
         assert!(said.len() <= LINES && said.iter().map(String::len).sum::<usize>() <= BYTES, "{}", said.len());
+        let many: Vec<String> = (0..100).map(|n| format!("error {n}")).collect();
+        let said = why(&log(&many.iter().map(String::as_str).collect::<Vec<_>>()));
+        assert_eq!((said.len(), said[0].as_str(), said[LINES - 1].as_str()), (LINES, "error 0", "error 99"));
         assert_eq!(why(&log(&["a", "b"])), ["a", "b"], "without a reason the end is told");
         assert!(why("").is_empty());
+    }
+
+    #[test]
+    fn only_the_lock_and_the_workflows_move_with_a_ship() {
+        assert!(is_moved("Cargo.lock") && is_moved(".github/workflows/check.yml"));
+        assert!(!is_moved("AGENTS.md") && !is_moved("src/lib.rs") && !is_moved("fuzz/Cargo.lock"));
     }
 
     #[test]

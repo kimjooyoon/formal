@@ -299,13 +299,16 @@ attempt=$(cat "$here/attempt-$name" 2> /dev/null || echo 1)
 end=$(cat "$here/end-$name" 2> /dev/null || echo success)
 head=$(git -C "$here/origin/$name" rev-parse -q --verify refs/heads/work/x)
 case "$path" in
+*/actions/caches\?*) echo 5 ;;
+*/actions/caches/*) echo "$name ${path##*/}" >> "$here/forgotten" ;;
 */actions/runs\?*)
+  [ -e "$here/none" ] && { echo '[]'; exit; }
   [ "${path##*head_sha=}" = "$head" ] || { echo '[]'; exit; }
-  echo "[{\"id\":1,\"run_attempt\":$attempt,\"path\":\"check.yml\",\"status\":\"completed\",\"conclusion\":\"$end\",\"html_url\":\"https://x/$name\",\"head_sha\":\"$head\",\"head_branch\":\"work/x\"}]" ;;
+  echo "[{\"id\":1,\"run_attempt\":$attempt,\"path\":\"check.yml\",\"status\":\"$(cat "$here/status" 2> /dev/null || echo completed)\",\"conclusion\":\"$end\",\"html_url\":\"https://x/$name\",\"head_sha\":\"$head\",\"head_branch\":\"work/x\"}]" ;;
 */rerun) echo $((attempt + 1)) > "$here/attempt-$name" ;;
 */jobs\?*) echo "[{\"id\":7,\"name\":\"check\",\"conclusion\":\"$end\",\"seconds\":9}]" ;;
 */annotations)
-  low=$([ "$attempt" = 1 ] && echo 01d || git -C "$here/origin/low" rev-parse refs/heads/work/x)
+  low=$([ "$attempt" = 1 ] || [ -e "$here/other" ] && echo 01d || git -C "$here/origin/low" rev-parse refs/heads/work/x)
   echo "$head checks e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 $([ "$name" = up ] && echo "low:$low")" ;;
 */logs)
   case "$*" in *--allow-escape-sequences*) ;; *) echo "the response contains terminal escape sequences" >&2; exit 1 ;; esac
@@ -336,12 +339,17 @@ fn what_the_ci_has_judged_is_shipped_without_a_test_here() {
         place.good(tree, "git", &["add", "."]);
         place.good(tree, "git", &["commit", "-q", "-m", "a change"]);
     };
-    let hand = || {
-        let said = place.command(low, "formal", &["ci", "--work"]).env("FORMAL_POLL_MS", "1").output().unwrap();
+    let hand_with = |more: &[&str]| {
+        let said = place
+            .command(low, "formal", &[&["ci", "--work"], more].concat())
+            .env("FORMAL_POLL_MS", "1")
+            .output()
+            .unwrap();
         let answer: serde_json::Value =
             serde_json::from_slice(&said.stdout).unwrap_or_else(|_| panic!("{}", text(&said)));
         (said.status.success(), answer)
     };
+    let hand = || hand_with(&[]);
     let of = |name: &str| place.good(&format!("{name}/.worktrees/x"), "git", &["rev-parse", "HEAD"]);
 
     write(&place.0.join(low).join("src/lib.rs"), "pub fn cost() -> u32 {\n    2\n}\n");
@@ -362,6 +370,28 @@ fn what_the_ci_has_judged_is_shipped_without_a_test_here() {
     assert!(!is_fine && said["repos"][0]["passed"] == true && said["repos"][1]["passed"] == false, "{said}");
     assert_eq!(said["repos"][1]["jobs"][0]["why"], serde_json::json!(["error: it broke"]));
 
+    fs::remove_file(place.0.join("end-up")).unwrap();
+    for (file, text, why) in [
+        ("none", "", "no run has started"),
+        ("status", "in_progress", "not over"),
+        ("other", "", "judged with other commits of its neighbours, or cancelled"),
+    ] {
+        write(&place.0.join(file), text);
+        let (is_fine, said) = hand();
+        fs::remove_file(place.0.join(file)).unwrap();
+        assert!(!is_fine && said["repos"][1]["passed"] == false && said["repos"][1]["error"] == why, "{why}: {said}");
+    }
+    write(&place.0.join("attempt-up"), "2");
+
+    let (is_fine, said) = hand_with(&["--weaken"]);
+    let mark = said["repos"][0]["commit"].as_str().unwrap();
+    assert!(is_fine && said["repos"][1]["with"]["low"] == mark, "{said}");
+    let shown = place.good(low, "git", &["log", "-1", "--format=%P %s", mark]);
+    assert_eq!(shown, format!("{} [weaken]", of("low")));
+    assert_eq!(place.good(low, "git", &["diff", "HEAD", mark]), "");
+    assert!(hand().0);
+
+    write(&place.0.join("end-up"), "failure");
     let other = place.0.join(up).display().to_string();
     let ship = || place.call(low, "formal", &["ship", "--ci", "judged", &other]);
     let refused = |why: &str| {
@@ -400,11 +430,12 @@ fn what_the_ci_has_judged_is_shipped_without_a_test_here() {
     assert!(place.good(up, "git", &["show", "HEAD:Cargo.lock"]).contains(&of("low")));
 
     let branch = |name: &str| place.good(name, "git", &["ls-remote", "origin", "refs/heads/work/x"]);
-    assert!(!branch("low").is_empty());
-    assert!(place.good("low", "formal", &["worktree", "remove", "x"]).ends_with("deleted work/x on origin"));
-    assert_eq!(branch("low"), "");
-    let there = place.good("up", "git", &["commit-tree", "-m", "of others", "HEAD^{tree}"]);
-    place.good("up", "git", &["push", "-q", "-f", "origin", &format!("{there}:refs/heads/work/x")]);
-    let said = place.good("up", "formal", &["worktree", "remove", "x"]);
-    assert!(said.contains("kept work/x on origin") && !branch("up").is_empty(), "{said}");
+    assert!(!branch("up").is_empty() && !branch("up").starts_with(&of("up")), "the ship has moved the lock");
+    assert!(place.good("up", "formal", &["worktree", "remove", "x"]).ends_with("deleted work/x on origin"));
+    assert_eq!(branch("up"), "");
+    let there = place.good("low", "git", &["commit-tree", "-m", "of others", "HEAD^{tree}"]);
+    place.good("low", "git", &["push", "-q", "-f", "origin", &format!("{there}:refs/heads/work/x")]);
+    let said = place.good("low", "formal", &["worktree", "remove", "x"]);
+    assert!(said.contains("kept work/x on origin") && !branch("low").is_empty(), "{said}");
+    assert_eq!(fs::read_to_string(place.0.join("forgotten")).unwrap(), "up 5\n", "only the caches of a deleted branch");
 }
