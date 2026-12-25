@@ -183,9 +183,12 @@ fn starts(text: &str) -> Option<Vec<String>> {
     if !block.iter().any(|line| line.contains(&pattern)) && (has("branches:") || has("tags:")) {
         return None;
     }
+    let mut paths = block.iter().skip_while(|line| !line.starts_with("paths:"));
+    let inline = paths.next().and_then(|line| Some(line.split_once('[')?.1.split_once(']')?.0));
     let paths =
-        block.iter().skip_while(|line| !line.starts_with("paths:")).skip(1).map_while(|line| line.strip_prefix("- "));
-    let paths: Vec<String> = paths.map(|path| path.trim().trim_matches(['\'', '"']).to_string()).collect();
+        inline.into_iter().flat_map(|list| list.split(',')).chain(paths.map_while(|line| line.strip_prefix("- ")));
+    let paths = paths.map(|path| path.trim().trim_matches(['\'', '"']).to_string());
+    let paths: Vec<String> = paths.filter(|path| !path.is_empty()).collect();
     // What Git reads otherwise than GitHub counts as no filter: then a run is asked for each time.
     let is_same = paths.iter().all(|path| !path.contains(['!', '?', '+', '[', '#']));
     Some(if is_same { paths } else { Vec::new() })
@@ -670,15 +673,23 @@ mod tests {
             of(&format!("{branches}\n    paths: &a\n      - 'a/**'\n      - b\n    tags: [c]")).unwrap(),
             ["a/**", "b"]
         );
-        for unread in
-            ["paths: ['a']", "paths-ignore:\n      - a", "paths:\n      - a\n      - '!a/b'", "paths:\n      - 'a?'"]
-        {
+        for unread in [
+            "paths: ['a',\n      'b']",
+            "paths: ['a', 'b[0-9]']",
+            "paths: *b",
+            "paths-ignore:\n      - a",
+            "paths:\n      - a\n      - '!a/b'",
+            "paths:\n      - 'a?'",
+        ] {
             assert_eq!(of(&format!("{branches}\n    {unread}")), always, "{unread}");
         }
         assert_eq!((of(""), of("\n    branches: [main]"), of("\n    tags: ['v*']")), (always.clone(), None, None));
         assert_eq!((starts("on: [push]\n"), starts("on: pull_request\n")), (always, None));
         let other = "on:\n  push:\n  pull_request:\n    branches: [main]\n    paths:\n      - a\n";
         assert_eq!(starts(other), Some(Vec::new()), "what stands under the next event isn't said of a push");
+        let one_line = "on:\n  push:\n    paths: &paths [a.yml, 'b/**', \"c\"]\n  pull_request:\n    paths: *paths\n";
+        assert_eq!(starts(one_line), Some(["a.yml", "b/**", "c"].map(String::from).to_vec()));
+        assert_eq!(starts("on:\n  push:\n    paths: [a, '!b']\n"), Some(Vec::new()), "asked for each time");
         for read in [
             "on:\n  push: # all\n",
             "on:\n- pull_request\n- push\n",
