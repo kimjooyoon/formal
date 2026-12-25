@@ -178,10 +178,7 @@ fn fill(text: &str, path: &str, values: &Values, exists: &dyn Fn(&str) -> bool) 
         let (reference, after) = after.split_once("}}").ok_or("`{{` without `}}`")?;
         filled += before;
         filled += &match reference.split_once(' ') {
-            Some(("value", name)) => {
-                let value = values.get(name).ok_or("a broken `value` reference")?;
-                if links { with_commas(value)? } else { value.clone() }
-            }
+            Some(("value", name)) => values.get(name).ok_or("a broken `value` reference")?.clone(),
             Some(("def", name)) => {
                 let (file, short) = definition(name)?;
                 if links { format!("[`{short}`]({up}{file})") } else { name.to_string() }
@@ -216,20 +213,6 @@ fn value(name: &str) -> Result<String> {
         return Ok(written.to_string());
     }
     output(Command::new(setup::ANTT).args(["nf", &file, name]))
-}
-
-fn with_commas(digits: &str) -> Result<String> {
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("not a number: {digits}").into());
-    }
-    let mut grouped = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    Ok(grouped)
 }
 
 struct Module {

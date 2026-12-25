@@ -132,7 +132,6 @@ fn agents_test_and_ship_side_by_side() {
     for output in &said {
         assert!(output.status.success(), "{}", said.iter().map(text).collect::<Vec<_>>().join("\n--\n"));
     }
-    assert_eq!(said.iter().filter(|output| text(output).contains("waits for a ship in ")).count(), 1);
     assert_eq!(seen, 0);
     let low = place.good("low", "git", &["rev-parse", "HEAD"]);
     for name in ["low", "up"] {

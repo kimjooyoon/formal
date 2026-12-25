@@ -9,7 +9,6 @@ const PLACE: usize = 32;
 const NAME: usize = 16;
 const PLACES: usize = rules::RECORD_BYTES as usize / PLACE;
 const RECENT: f32 = 8.0;
-const ENOUGH: u32 = 8;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Record {
@@ -134,26 +133,6 @@ fn all() -> Result<Vec<Record>> {
     if path.exists() { read(&open(&path)?) } else { Ok(Vec::new()) }
 }
 
-pub fn tools(names: impl Iterator<Item = (&'static str, &'static str)>) -> Result<String> {
-    Ok(judged(names, &all()?).join("\n"))
-}
-
-fn judged(names: impl Iterator<Item = (&'static str, &'static str)>, records: &[Record]) -> Vec<String> {
-    let mut lines = Vec::new();
-    for (_, name) in names {
-        let mut sum = Record::new(name);
-        records.iter().filter(|r| r.name().split(' ').next() == Some(name)).for_each(|r| sum.join(r));
-        let (all, failed, total) = (sum.worked + sum.failed, sum.failed, sum.total());
-        if all > 0 {
-            let often = if all >= ENOUGH && failed * 4 > all { ", TOO OFTEN" } else { "" };
-            let line = format!("{name}: {all} times, {:.2} s each, {total:.0} s, {failed} failed{often}", sum.mean);
-            lines.push((total, line));
-        }
-    }
-    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
-    lines.into_iter().map(|(_, line)| line).collect()
-}
-
 pub fn slower() -> Result<Vec<String>> {
     let is_slower = |r: &&Record| r.worked as f32 >= 2.0 * RECENT && r.recent > 1.0 && r.recent > 2.0 * r.mean;
     let line = |r: &Record| format!("{} has become slow: {:.1} s, and {:.1} s before", r.name(), r.recent, r.mean);
@@ -182,25 +161,6 @@ mod tests {
         assert_eq!(records.iter().map(|r| r.failed).sum::<u32>(), 500);
         assert!((records.iter().map(Record::total).sum::<f32>() - 2250.0).abs() < 1.0);
         fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn tools_are_judged_over_all_repositories() {
-        let record = |name: &str, worked, failed, mean| Record { worked, failed, mean, ..Record::new(name) };
-        let records = [
-            record("ship a", 10, 0, 50.0),
-            record("ship b", 10, 1, 30.0),
-            record("check a", 4, 4, 0.1),
-            record("test a", 6, 2, 2.0),
-        ];
-        let names = [("prove", "check"), ("publish", "ship"), ("prove", "gen"), ("try", "test")];
-        let lines = judged(names.into_iter(), &records);
-        let wanted = [
-            "ship: 21 times, 40.00 s each, 800 s, 1 failed",
-            "test: 8 times, 2.00 s each, 12 s, 2 failed",
-            "check: 8 times, 0.10 s each, 0 s, 4 failed, TOO OFTEN",
-        ];
-        assert_eq!(lines, wanted);
     }
 
     #[test]

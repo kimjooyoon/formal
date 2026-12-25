@@ -6,7 +6,7 @@ use std::{fs, io};
 use serde_json::Value;
 
 use crate::setup::{cache, clean, free_mib};
-use crate::{Result, check, docs, enter, record, rules, run, ship, status, time};
+use crate::{Result, check, docs, enter, record, rules, run, ship, status};
 
 pub const SETTINGS: (&str, &str) = (".claude/settings.json", include_str!("../.claude/settings.json"));
 
@@ -14,7 +14,7 @@ pub fn hook() -> Result<String> {
     let event: Value = serde_json::from_reader(std::io::stdin())?;
     let (name, input) = (event["hook_event_name"].as_str().unwrap_or_default(), &event["tool_input"]);
     if name == "PreToolUse" {
-        return time::too_long(input).map_or(Ok(String::new()), |reason| Err(reason.into()));
+        return too_long(input).map_or(Ok(String::new()), |reason| Err(reason.into()));
     }
     let folder = match (name, input["file_path"].as_str()) {
         ("PostToolUse", Some(file)) => Path::new(file).parent().unwrap_or(Path::new("/")).to_path_buf(),
@@ -25,6 +25,22 @@ pub fn hook() -> Result<String> {
         return Ok(String::new());
     }
     record::timed("hook", Path::new("."), || work(name))
+}
+
+fn too_long(input: &Value) -> Option<String> {
+    if input["run_in_background"] == true {
+        return None;
+    }
+    let command = input["command"].as_str().unwrap_or_default();
+    let waits = ["formal ship ", "gh run watch", "gh pr checks --watch"];
+    let reason = match waits.into_iter().find(|wait| command.contains(wait)) {
+        Some(wait) => format!("`{}` waits for a CI", wait.trim()),
+        None if input["timeout"].as_f64().is_some_and(|limit| limit > 1000.0 * rules::PATIENCE_SECONDS as f64) => {
+            format!("it may take over {} s", rules::PATIENCE_SECONDS)
+        }
+        None => return None,
+    };
+    Some(format!("{reason}: use run_in_background, and go on with something else meanwhile"))
 }
 
 fn work(event: &str) -> Result<String> {
@@ -78,6 +94,15 @@ fn replaces(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn what_takes_long_goes_to_the_background() {
+        let refused = |input: Value| too_long(&input).is_some();
+        assert!(refused(serde_json::json!({"command": "cargo formal ship x"})));
+        assert!(refused(serde_json::json!({"command": "cargo test", "timeout": 400_000})));
+        assert!(!refused(serde_json::json!({"command": "cargo formal ship x", "run_in_background": true})));
+        assert!(!refused(serde_json::json!({"command": "cargo formal check"})));
+    }
 
     #[test]
     fn only_a_newer_build_outside_the_cache_replaces_the_hook_program() -> Result<()> {
