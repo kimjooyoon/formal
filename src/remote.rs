@@ -164,8 +164,13 @@ impl Asked {
             let said = self.ci.gh(&["api", &format!("repos/{repo}/check-runs/{id}/annotations"), "--jq", SAID])?;
             job["tested"] = tested(&said, &self.ci.head).unwrap_or_default();
             if !is_good(&job["conclusion"]) {
-                let log = self.ci.gh(&["api", &format!("repos/{repo}/actions/jobs/{id}/logs")]).unwrap_or_default();
-                job["why"] = why(&log).into();
+                let path = format!("repos/{repo}/actions/jobs/{id}/logs");
+                // A newer gh refuses a log with colors without this, an older one doesn't know it.
+                let log = self.ci.gh(&["api", "--allow-escape-sequences", &path]);
+                job["why"] = match log.or_else(|_| self.ci.gh(&["api", &path])) {
+                    Ok(log) => why(&log).into(),
+                    Err(error) => json!([format!("no log: {}", error.to_string().lines().next().unwrap_or_default())]),
+                };
             }
         }
         Ok(jobs)

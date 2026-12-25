@@ -857,19 +857,23 @@ mod tests {
     #[test]
     fn generated_checks_pin_external_actions_and_drop_checkout_credentials() {
         let check = super::workflow();
-        assert_eq!(check.matches("uses: kimjooyoon/formal@main").count(), 1);
+        assert_eq!(check.matches("uses: kimjooyoon/formal@main").count(), check.matches("runs-on: ").count());
         assert!(!check.contains("uses: ./"));
         assert!(check.contains("contents: read"));
-        let checkout = |text: &str| {
-            let (_, rest) = text.split_once("uses: actions/checkout@").unwrap();
-            let (rev, options) = rest.split_once('\n').unwrap();
-            assert!(options.starts_with("        with:\n          persist-credentials: false\n"));
-            assert!(rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()));
-            rev.to_owned()
+        let checkouts = |text: &str| {
+            let revs = text.split("uses: actions/checkout@").skip(1).map(|rest| {
+                let (rev, options) = rest.split_once('\n').unwrap();
+                assert!(options.starts_with("        with:\n          persist-credentials: false\n"));
+                assert!(rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()));
+                rev.to_owned()
+            });
+            let revs: Vec<String> = revs.collect();
+            assert_eq!(revs.len(), text.matches("runs-on: ").count(), "each job has its own");
+            revs
         };
-        let rev = checkout(&check);
+        let revs = checkouts(&check);
         for text in [include_str!("../.github/workflows/tool.yml"), include_str!("../.github/workflows/provers.yml")] {
-            assert_eq!(checkout(text), rev);
+            assert!(checkouts(text).iter().chain(&revs).all(|rev| *rev == revs[0]));
         }
     }
 

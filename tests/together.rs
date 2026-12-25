@@ -307,7 +307,9 @@ case "$path" in
 */annotations)
   low=$([ "$attempt" = 1 ] && echo 01d || git -C "$here/origin/low" rev-parse refs/heads/work/x)
   echo "$head checks e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 $([ "$name" = up ] && echo "low:$low")" ;;
-*/logs) printf 'all is well\nerror: it broke\n##[error]Process completed with exit code 1.\nmore\n' ;;
+*/logs)
+  case "$*" in *--allow-escape-sequences*) ;; *) echo "the response contains terminal escape sequences" >&2; exit 1 ;; esac
+  printf 'all is well\nerror: it broke\n##[error]Process completed with exit code 1.\nmore\n' ;;
 esac
 "#;
 
