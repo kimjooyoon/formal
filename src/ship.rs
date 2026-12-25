@@ -10,6 +10,9 @@ use std::{
     iter,
 };
 
+use serde_json::{Value, json};
+
+use crate::fault::{At, Fault, fault, text_of};
 use crate::steady::{Versions, conflict, steady};
 use crate::{
     Result, Scratch, attack, builds, check, digest, docs, git, is_kept, near, output, pin, record, remote, rules,
@@ -29,11 +32,11 @@ pub const TOOL: &str = env!("CARGO_PKG_NAME");
 const SHOWN: usize = 24;
 const TRIES: usize = 2;
 
-pub fn cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<String> {
+pub fn cargo(folder: &Path, config: &[String], args: &[&str]) -> Result<Value> {
     record::timed(args[0], folder, || run_cargo(folder, config, args, SHOWN))
 }
 
-fn run_cargo(folder: &Path, config: &[String], args: &[&str], most: usize) -> Result<String> {
+fn run_cargo(folder: &Path, config: &[String], args: &[&str], most: usize) -> Result<Value> {
     let start = Instant::now();
     let mut command = crate::cargo(folder, config, args);
     let _scratch = Scratch::new(folder, format!("{}-{}", args[0], std::process::id()), &mut command)?;
@@ -65,85 +68,101 @@ fn run_cargo(folder: &Path, config: &[String], args: &[&str], most: usize) -> Re
     let news: Vec<&str> = text.lines().filter(is_news).collect();
     if output.status.success() {
         let seconds = start.elapsed().as_millis() as f64 / 1000.0;
-        return Ok(format!("{} {seconds} s {}", args[0], compiled.join(" ")).trim_end().into());
+        let mut said = json!({"cargo":args[0],"seconds":seconds});
+        if !compiled.is_empty() {
+            said["compiled"] = compiled.into();
+        }
+        return Ok(said);
     }
     let news = news[..news.len().min(most)].join("\n");
-    Err(format!("cargo {} in {}\n{news}", args[0], folder.display()).into())
+    Err(fault!("cargo", "argv": args, "folder": folder, "said": news))
 }
 
-pub fn test(folder: &Path, config: &[String]) -> Result<String> {
+pub fn test(folder: &Path, config: &[String]) -> Result<Value> {
     if !folder.join("src").exists() {
-        return Ok("ok".into());
+        return Ok(json!({"ok":true}));
     }
     let is_alone = !near::is_patched(config);
     let tested = folder.join("target/tested");
     if is_alone {
         if is_kept(&tested, || Ok(digest(code(folder)?))) {
-            return Ok("ok".into());
+            return Ok(json!({"ok":true}));
         }
         cargo(folder, &[], &["fmt", "--check"])?;
     }
     let work = || {
-        let works: [Box<dyn FnOnce() -> Result<String> + Send>; 2] =
-            [Box::new(|| lint(folder, config)), Box::new(|| cargo(folder, config, &TEST))];
-        side_by_side(works.into()).map_err(|errors| once(&errors.to_string()).into())
+        let works: [Box<dyn FnOnce() -> Result<Vec<Value>> + Send>; 2] =
+            [Box::new(|| lint(folder, config)), Box::new(|| Ok(vec![cargo(folder, config, &TEST)?]))];
+        side_by_side(works.into()).map_err(once)
     };
     let (state, done) = steady(TRIES, || code(folder), work)?;
     if is_alone {
         fs::write(tested, digest(state))?;
     }
-    Ok(format!("ok: {}", done.join(", ")))
+    Ok(json!({"ok":true,"ran":done.concat()}))
 }
 
 // What only the other system compiles is checked here too, where clippy already built the rest.
-fn lint(folder: &Path, config: &[String]) -> Result<String> {
+fn lint(folder: &Path, config: &[String]) -> Result<Vec<Value>> {
     let clippy = cargo(folder, config, &CLIPPY)?;
-    let elsewhere = elsewhere(folder, config)?;
-    Ok([clippy, elsewhere].into_iter().filter(|said| !said.is_empty()).collect::<Vec<_>>().join(", "))
+    Ok([Some(clippy), elsewhere(folder, config)?].into_iter().flatten().collect())
 }
 
 // All of `test` but the tests.
-pub fn lint_alone(folder: &Path) -> Result<String> {
+pub fn lint_alone(folder: &Path) -> Result<Value> {
     cargo(folder, &[], &["fmt", "--check"])?;
-    Ok(format!("ok: {}", lint(folder, &[])?))
+    Ok(json!({"ok":true,"ran":lint(folder, &[])?}))
 }
 
-fn elsewhere(folder: &Path, config: &[String]) -> Result<String> {
+fn elsewhere(folder: &Path, config: &[String]) -> Result<Option<Value>> {
     let (system, target) = ELSEWHERE;
     let mut libraries = Command::new("rustc");
     libraries.current_dir(folder).args(["--print", "target-libdir", "--target", target]);
     if !output(&mut libraries).is_ok_and(|path| Path::new(&path).is_dir()) {
-        return Ok(String::new());
+        return Ok(None);
     }
     let args = ["check", "--target", target, "--target-dir", "target/clippy", "--release", "--tests"];
     // The reason stands after all that the build scripts of others say.
     match record::timed(system, folder, || run_cargo(folder, config, &args, usize::MAX)) {
-        Ok(said) => Ok(format!("{system} {said}")),
-        Err(error) => judged(system, &error.to_string()),
+        Ok(mut said) => {
+            said["system"] = system.into();
+            Ok(Some(said))
+        }
+        Err(fault) if fault.is("cargo") => judged(system, fault).map(Some),
+        Err(fault) => Err(fault.with("system", system)),
     }
 }
 
 // The first error alone. C code needs a compiler for the other system, which says nothing about the Rust code.
-fn judged(system: &str, said: &str) -> Result<String> {
+fn judged(system: &str, fault: Fault) -> Result<Value> {
+    let said = fault.said["said"].as_str().unwrap_or_default();
     if let Some(script) = said.lines().find(|line| line.contains("failed to run custom build command for")) {
         let package = script.split('`').nth(1).unwrap_or(script);
-        return Ok(format!("{system} not checked: {package} builds C code"));
+        return Ok(json!({"system":system,"not_checked":"builds_c","package":package}));
     }
     let is_error = |line: &&str| line.starts_with("error");
     let mut lines = said.lines().skip_while(|line| !is_error(line));
     let first = lines.next().unwrap_or(said);
     let rest = lines.take_while(|line| !is_error(line) && !line.starts_with("warning"));
-    Err(format!("{system}: {}", iter::once(first).chain(rest).collect::<Vec<_>>().join("\n")).into())
+    let first = iter::once(first).chain(rest).collect::<Vec<_>>().join("\n");
+    let mut fault = fault.with("system", system);
+    fault.said["said"] = first.into();
+    Err(fault)
 }
 
-fn once(errors: &str) -> String {
-    let is_error = |line: &str| line.starts_with("error");
-    let (mut seen, mut is_new) = (BTreeSet::new(), true);
-    let new = errors.lines().filter(|line| {
-        is_new = if is_error(line) { seen.insert(*line) } else { is_new || line.starts_with("cargo ") };
-        is_new
-    });
-    new.collect::<Vec<_>>().join("\n")
+// What several calls of Cargo say of the same code: each error once.
+fn once(mut fault: Fault) -> Fault {
+    let mut seen = BTreeSet::new();
+    for one in fault.said.get_mut("errors").and_then(Value::as_array_mut).into_iter().flatten() {
+        let Some(said) = one["said"].as_str() else { continue };
+        let mut is_new = true;
+        let new = said.lines().filter(|line| {
+            is_new = if line.starts_with("error") { seen.insert(line.to_string()) } else { is_new };
+            is_new
+        });
+        one["said"] = new.collect::<Vec<_>>().join("\n").into();
+    }
+    fault
 }
 
 fn code(folder: &Path) -> Result<Versions> {
@@ -162,8 +181,7 @@ fn hash(folder: &Path, is_left_out: &dyn Fn(&str) -> bool) -> Result<String> {
 
 fn versions(folder: &Path, is_left_out: &dyn Fn(&str) -> bool) -> Result<Versions> {
     thread::scope(|scope| {
-        let compiler =
-            scope.spawn(|| output(Command::new("rustc").current_dir(folder).arg("-vV")).map_err(|e| e.to_string()));
+        let compiler = scope.spawn(|| output(Command::new("rustc").current_dir(folder).arg("-vV")));
         let mut versions = Versions::new();
         for file in tracked(folder)?.into_iter().filter(|file| is_code(file)) {
             let mut text = fs::read(folder.join(&file))?;
@@ -178,9 +196,9 @@ fn versions(folder: &Path, is_left_out: &dyn Fn(&str) -> bool) -> Result<Version
     })
 }
 
-pub fn ship(message: &str, with: &[PathBuf], is_by_ci: bool) -> Result<String> {
+pub fn ship(message: &str, with: &[PathBuf], is_by_ci: bool) -> Result<Value> {
     if message.trim().is_empty() {
-        return Err("say what changed: cargo formal ship MESSAGE".into());
+        return Err(fault!("no_message").next(&["ship", "MESSAGE"]));
     }
     let here = Path::new(".").canonicalize()?;
     let mut given = with.to_vec();
@@ -191,8 +209,9 @@ pub fn ship(message: &str, with: &[PathBuf], is_by_ci: bool) -> Result<String> {
     for folder in &all {
         let paths = uncommitted(folder)?;
         if !paths.is_empty() && !given.contains(folder) {
-            let next = "if it belongs to this, add the folder after the message";
-            return Err(format!("{}: it has uncommitted work\nnext: {next}", folder.display()).into());
+            // If it belongs to this change.
+            let next = ["ship", message, &folder.display().to_string()];
+            return Err(fault!("uncommitted", "folder": folder, "files": paths).next(&next));
         }
         changed.insert(folder.clone(), paths);
     }
@@ -201,11 +220,11 @@ pub fn ship(message: &str, with: &[PathBuf], is_by_ci: bool) -> Result<String> {
     let done = done.map_err(|error| {
         put_back(&changed, &written.lock().expect("no panic"), &shipped);
         let done: Vec<&String> = shipped.keys().collect();
-        if done.is_empty() { error } else { format!("{error}\nbut these are pushed: {done:?}").into() }
+        if done.is_empty() { error } else { error.with("pushed", done) }
     });
     done.map(|()| {
-        let names: Vec<&str> = shipped.keys().map(String::as_str).collect();
-        format!("pushed {}\nnext: cargo formal ci, which waits for the CI", names.join(" "))
+        let names: Vec<&String> = shipped.keys().collect();
+        json!({"pushed":names,"_links":{"next":{"argv":["cargo","formal","ci"]}}})
     })
 }
 
@@ -237,7 +256,7 @@ fn ship_all(
     for wave in waves {
         let is_same = codes()? == tested;
         if judged.is_some() && !is_same {
-            return Err("the code has changed since the CI judged it".into());
+            return Err(fault!("changed_since_ci").next(&["ci", "--work"]));
         }
         let is_tested = is_same && (all.len() > 1 || judged.is_some());
         let push = |folder: &PathBuf| {
@@ -289,7 +308,7 @@ impl Tool {
             }
         }
         for folder in all {
-            if let Some((address, _)) = sources(&fs::read_to_string(folder.join("Cargo.lock"))?).get(TOOL) {
+            if let Some((address, _)) = sources(&text_of(folder.join("Cargo.lock"))?).get(TOOL) {
                 let newest = git(folder, &["ls-remote", address, &format!("refs/heads/{}", rules::BASE_BRANCH)])?;
                 let commit = newest.split_whitespace().next().map(str::to_string);
                 return Ok(Tool { built: None, commit });
@@ -315,7 +334,7 @@ impl Tool {
             return Ok(said.trim().into());
         }
         let errors = String::from_utf8_lossy(&output.stderr);
-        Err(format!("{}: {said}{errors}", folder.display()).trim().into())
+        Err(Fault::read(&format!("{said}{errors}")).with("folder", folder))
     }
 }
 
@@ -328,11 +347,20 @@ fn ready(folder: &Path, tool: &Tool, written: &Mutex<Written>) -> Result<()> {
     note(vec!["Cargo.lock".into(), pin::WORKFLOWS.into()]);
     update(folder, &tool.moved(), &Shipped::new())?;
     let said = tool.call(folder, &["gen"]).and_then(|said| {
-        note(said.lines().filter_map(|line| line.strip_prefix("wrote ")).map(str::to_string).collect());
+        note(written_by(&said));
         tool.call(folder, &["check"])
     });
-    said.map_err(|error| format!("{error}\nthe {TOOL} that Cargo.lock names from now on refuses this"))?;
+    // Not the tool that runs here, but the one that Cargo.lock names from now on.
+    said.at("refused_by", tool.commit.as_deref().unwrap_or(TOOL))?;
     Ok(())
+}
+
+// What `gen` has written. An older tool than this one says it in lines.
+fn written_by(said: &str) -> Vec<String> {
+    match serde_json::from_str::<Value>(said) {
+        Ok(said) => said["wrote"].as_array().into_iter().flatten().filter_map(Value::as_str).map(Into::into).collect(),
+        Err(_) => said.lines().filter_map(|line| line.strip_prefix("wrote ")).map(Into::into).collect(),
+    }
 }
 
 // Only one at a time changes a folder; the others wait.
@@ -342,8 +370,7 @@ fn held(given: &[PathBuf]) -> Result<(Vec<Vec<PathBuf>>, Vec<File>)> {
         let mut all = waves.concat();
         all.sort();
         let start = Instant::now();
-        let hold =
-            |folder: &PathBuf| wait_for(&folder.join("target/ship.lock"), &format!("a ship in {}", folder.display()));
+        let hold = |folder: &PathBuf| wait_for(&folder.join("target/ship.lock"), "ship");
         let held = all.iter().map(hold).collect::<Result<Vec<_>>>()?;
         // What was shipped meanwhile may have other users.
         if start.elapsed() < LOOK || family(given)? == waves {
@@ -355,15 +382,15 @@ fn held(given: &[PathBuf]) -> Result<(Vec<Vec<PathBuf>>, Vec<File>)> {
 const LOOK: Duration = Duration::from_millis(100);
 
 pub fn wait_for(path: &Path, what: &str) -> Result<File> {
-    fs::create_dir_all(path.parent().ok_or("no folder")?)?;
+    fs::create_dir_all(path.parent().ok_or(fault!("no_folder"))?)?;
     let file = File::options().append(true).create(true).open(path)?;
     let start = Instant::now();
     while let Err(error) = file.try_lock() {
         if let fs::TryLockError::Error(error) = error {
-            return Err(format!("{}: {error}", path.display()).into());
+            return Err(error).at("file", path);
         }
         if start.elapsed().as_secs() >= rules::WAIT_SECONDS {
-            return Err(format!("{what} takes longer than {} s", rules::WAIT_SECONDS).into());
+            return Err(fault!("busy", "with": what, "lock": path, "seconds": rules::WAIT_SECONDS));
         }
         sleep(LOOK.min(start.elapsed() / 4 + Duration::from_millis(1)));
     }
@@ -373,11 +400,11 @@ pub fn wait_for(path: &Path, what: &str) -> Result<File> {
 // Two at once can't move the same branch of origin.
 pub fn with_origin(folder: &Path, args: &[&str]) -> Result<String> {
     let common = git(folder, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-    let _held = wait_for(&Path::new(&common).join("formal.lock"), &format!("Git in {}", folder.display()))?;
+    let _held = wait_for(&Path::new(&common).join("formal.lock"), "git")?;
     git(folder, args)
 }
 
-pub fn local() -> Result<String> {
+pub fn local() -> Result<Value> {
     let mut changed = Vec::new();
     for folder in around()? {
         // Without the branch of origin nothing is known to be published.
@@ -386,25 +413,26 @@ pub fn local() -> Result<String> {
             changed.push(folder);
         }
     }
-    if changed.is_empty() {
-        return Ok("ok: nothing unpublished".into());
-    }
-    let all = family(&changed)?.concat();
-    let test = |folder: &PathBuf| Ok(format!("{} {}", package(folder)?, near::test(folder, &all)?));
-    Ok(side_by_side(all.iter().map(|folder| || test(folder)).collect())?.join("\n"))
+    let all = if changed.is_empty() { Vec::new() } else { family(&changed)?.concat() };
+    let test = |folder: &PathBuf| -> Result<Value> {
+        let (repo, mut said) = (package(folder)?, near::test(folder, &all)?);
+        Ok(json!({"repo":repo,"ran":said["ran"].take()}))
+    };
+    // Those with something unpublished, and their users.
+    Ok(json!({"ok":true,"unpublished":side_by_side(all.iter().map(|folder| || test(folder)).collect())?}))
 }
 
 pub fn around() -> Result<Vec<PathBuf>> {
     let here = Path::new(".").canonicalize()?;
-    let around = here.parent().ok_or("no folder around this one")?;
+    let around = here.parent().ok_or(fault!("no_folder"))?;
     let mut all: Vec<PathBuf> = builds::known()?.into_iter().filter(|folder| folder.join(".git").is_dir()).collect();
     all.retain(|folder| folder.parent() == Some(around) && *folder != here);
     all.push(here);
     Ok(all)
 }
 
-pub fn ci() -> Result<String> {
-    Ok(side_by_side(around()?.iter().map(|folder| || watched(folder)).collect())?.join("\n"))
+pub fn ci() -> Result<Value> {
+    Ok(json!({"passed":true,"repos":side_by_side(around()?.iter().map(|folder| || watched(folder)).collect())?}))
 }
 
 fn from_here(command: &mut Command, shipped: &Shipped) -> Result<()> {
@@ -472,7 +500,7 @@ pub fn waves(mut left: Uses) -> Result<Vec<Vec<PathBuf>>> {
         let is_free = |used: &BTreeSet<PathBuf>| !used.iter().any(|other| left.contains_key(other));
         let wave: Vec<PathBuf> = left.iter().filter(|(_, used)| is_free(used)).map(|(one, _)| one.clone()).collect();
         if wave.is_empty() {
-            return Err(format!("these repositories use each other: {:?}", left.keys()).into());
+            return Err(fault!("cycle", "repos": left.keys().collect::<Vec<_>>()));
         }
         left.retain(|folder, _| !wave.contains(folder));
         waves.push(wave);
@@ -503,23 +531,24 @@ fn push_there(
     Tool { built: None, commit: None }.call(folder, &["ship", "--push", message])
 }
 
-fn watched(folder: &Path) -> Result<String> {
+fn watched(folder: &Path) -> Result<Value> {
     let seconds = watch(folder)?;
-    Ok(format!("ok: {} {}, CI {seconds} s", package(folder)?, git(folder, &["rev-parse", "--short", "HEAD"])?))
+    let commit = git(folder, &["rev-parse", "--short", "HEAD"])?;
+    Ok(json!({"repo":package(folder)?,"commit":commit,"seconds":seconds}))
 }
 
-pub fn push(message: &str) -> Result<String> {
+pub fn push(message: &str) -> Result<Value> {
     let here = Path::new(".");
     with_origin(here, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
     let base = format!("origin/{}", rules::BASE_BRANCH);
     if git(here, &["merge-base", "--is-ancestor", &base, "HEAD"]).is_err() {
-        return Err(format!("{base} has commits that aren't here\nnext: git rebase {base}").into());
+        return Err(fault!("behind", "base": base).then(&["git", "rebase", &base]));
     }
     docs::generate()?;
     pin::pin(here)?;
     cargo(here, &[], &["fmt"])?;
     let checked = tree()?;
-    let works: [fn() -> Result<String>; 3] = [
+    let works: [fn() -> Result<Value>; 3] = [
         || record::timed("check", Path::new("."), || check::check(false)),
         || record::timed("attack", Path::new("."), attack::attack),
         || test(Path::new("."), &[]),
@@ -528,7 +557,7 @@ pub fn push(message: &str) -> Result<String> {
     let is_checked = |now: &str| -> Result<()> {
         let paths = git(here, &["diff-tree", "-r", "--name-only", &checked, now])?;
         let paths: Vec<String> = paths.lines().map(str::to_string).collect();
-        if paths.is_empty() { Ok(()) } else { Err(conflict(&paths).into()) }
+        if paths.is_empty() { Ok(()) } else { Err(conflict(&paths)) }
     };
     is_checked(&tree()?)?;
     git(here, &["add", "-A"])?;
@@ -537,7 +566,7 @@ pub fn push(message: &str) -> Result<String> {
         git(here, &["commit", "-q", "-m", message])?;
     }
     with_origin(here, &["push", "-q", "origin", &format!("HEAD:{}", rules::BASE_BRANCH)])?;
-    Ok("ok".into())
+    Ok(json!({"ok":true}))
 }
 
 // All that would be committed now, without a change to what others have staged.
@@ -553,11 +582,11 @@ fn tree() -> Result<String> {
 
 pub fn side_by_side<T: Send, W: FnOnce() -> Result<T> + Send>(works: Vec<W>) -> Result<Vec<T>> {
     let results: Vec<_> = thread::scope(|scope| {
-        let running: Vec<_> = works.into_iter().map(|work| scope.spawn(|| work().map_err(|e| e.to_string()))).collect();
+        let running: Vec<_> = works.into_iter().map(|work| scope.spawn(work)).collect();
         running.into_iter().map(|work| work.join().expect("no panic")).collect()
     });
-    let errors: Vec<&str> = results.iter().filter_map(|result| result.as_ref().err().map(String::as_str)).collect();
-    if errors.is_empty() { Ok(results.into_iter().flatten().collect()) } else { Err(errors.join("\n").into()) }
+    let faults: Vec<Fault> = results.iter().filter_map(|result| result.as_ref().err().cloned()).collect();
+    if faults.is_empty() { Ok(results.into_iter().flatten().collect()) } else { Err(Fault::all(faults)) }
 }
 
 pub fn in_turns<T: Send>(count: usize, at_once: usize, work: &(dyn Fn(usize) -> Result<T> + Sync)) -> Result<Vec<T>> {
@@ -613,7 +642,7 @@ pub struct Ci {
 impl Ci {
     pub fn new(folder: &Path) -> Result<Self> {
         let url = address(folder)?;
-        let repo = github_name(&url).ok_or("CI requires a GitHub origin")?;
+        let repo = github_name(&url).ok_or(fault!("not_on_github", "origin": url))?;
         Ok(Self::at(repo, git(folder, &["rev-parse", "HEAD"])?))
     }
 
@@ -685,16 +714,14 @@ fn failure(repo: &str, run: &Run, gh: &dyn Fn(&[&str]) -> Result<String>) -> ser
     detail
 }
 
-pub fn ci_once() -> Result<String> {
-    let report = |folder: &PathBuf| -> Result<serde_json::Value> {
-        Ok(Ci::new(folder).and_then(|ci| ci.snapshot()).unwrap_or_else(|e| {
-            serde_json::json!({
-                "repo":folder.file_name().and_then(|s|s.to_str()),"state":"unknown","error":e.to_string()
-            })
-        }))
+pub fn ci_once() -> Result<Value> {
+    let report = |folder: &PathBuf| -> Result<Value> {
+        let name = folder.file_name().and_then(|s| s.to_str());
+        let unknown = |fault: Fault| fault.with("repo", name).with("state", "unknown").said;
+        Ok(Ci::new(folder).and_then(|ci| ci.snapshot()).unwrap_or_else(unknown))
     };
     let repos = side_by_side(around()?.iter().map(|folder| || report(folder)).collect())?;
-    Ok(serde_json::json!({"repos":repos,"_links":{"wait":{"argv":["cargo","formal","ci"]}}}).to_string())
+    Ok(json!({"repos":repos,"_links":{"wait":{"argv":["cargo","formal","ci"]}}}))
 }
 
 fn watch(folder: &Path) -> Result<u64> {
@@ -706,7 +733,7 @@ fn watch(folder: &Path) -> Result<u64> {
     }
     let pushed = ["for-each-ref", "--count=1", "--contains", &head, "refs/remotes/origin"];
     if git(folder, &pushed)?.is_empty() {
-        return Err(format!("{}: {} isn't pushed", package(folder)?, &head[..7]).into());
+        return Err(fault!("not_pushed", "repo": package(folder)?, "commit": &head[..7]));
     }
     let seconds = wait(&Ci::new(folder)?)?;
     record::record("run", folder, Some(seconds as f32));
@@ -721,24 +748,21 @@ fn wait(ci: &Ci) -> Result<u64> {
         quiet = if runs.iter().all(|r| r.status == "completed") { quiet + 1 } else { 0 };
         if quiet >= if runs.is_empty() { 20 } else { 2 } {
             if runs.is_empty() {
-                return Err(format!("{}: no CI started for {}", ci.repo, ci.head).into());
+                return Err(fault!("no_ci", "repo": ci.repo, "commit": ci.head));
             }
             let Some(failed) = runs.iter().find(|r| r.failed()) else {
                 return Ok(runs.iter().map(|r| r.seconds).max().unwrap_or_default());
             };
             let log = ci.gh(&["run", "view", &failed.id.to_string(), "--log-failed"]).unwrap_or_default();
             let lines: Vec<&str> = log.lines().map(|line| line.rsplit('\t').next().unwrap_or(line)).collect();
-            return Err(format!(
-                "{}: {}\n{}",
-                ci.repo,
-                ci.failure(failed),
-                lines[lines.len().saturating_sub(40)..].join("\n")
-            )
-            .into());
+            let log = lines[lines.len().saturating_sub(40)..].join("\n");
+            return Err(
+                fault!("ci_failed", "repo": ci.repo, "commit": ci.head, "run": ci.failure(failed), "said": log),
+            );
         }
         sleep(Duration::from_secs(3));
     }
-    Err(format!("{}: the CI is still running after 15 minutes", ci.repo).into())
+    Err(fault!("ci_still_runs", "repo": ci.repo, "commit": ci.head, "minutes": 15).next(&["ci"]))
 }
 
 fn address(folder: &Path) -> Result<String> {
@@ -751,7 +775,7 @@ pub fn package(folder: &Path) -> Result<String> {
 
 fn update(folder: &Path, moved: &BTreeMap<String, String>, shipped: &Shipped) -> Result<()> {
     let lock = || -> Result<BTreeMap<String, String>> {
-        let all = sources(&fs::read_to_string(folder.join("Cargo.lock"))?);
+        let all = sources(&text_of(folder.join("Cargo.lock"))?);
         Ok(all.into_iter().map(|(name, (_, commit))| (name, commit)).collect())
     };
     let mut wanted = lock()?;
@@ -767,7 +791,7 @@ fn update(folder: &Path, moved: &BTreeMap<String, String>, shipped: &Shipped) ->
             output(cargo.current_dir(folder).args(["update", wrong, "--precise", &wanted[wrong]]))
         })?;
     }
-    Err(format!("{}: Cargo.lock doesn't keep its commits", folder.display()).into())
+    Err(fault!("lock_moves", "folder": folder))
 }
 
 pub fn sources(lock: &str) -> BTreeMap<String, (String, String)> {
@@ -781,20 +805,20 @@ pub fn sources(lock: &str) -> BTreeMap<String, (String, String)> {
     lock.split("[[package]]").filter_map(package).collect()
 }
 
-pub fn new(name: &str, description: &str) -> Result<String> {
+pub fn new(name: &str, description: &str) -> Result<Value> {
     worktree::check_name(name)?;
     let folder = Path::new("..").canonicalize()?.join(name);
     if folder.exists() {
-        return Err(format!("{} is there already", folder.display()).into());
+        return Err(fault!("exists", "folder": folder));
     }
     let url = address(Path::new("."))?;
-    let (owner, _) = url.rsplit_once('/').ok_or("the address of origin has no owner")?;
+    let (owner, _) = url.rsplit_once('/').ok_or(fault!("no_owner", "origin": url))?;
     let toml = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\
          description = {description:?}\n\n[workspace]\nmembers = [\"tools\"]\n\n[dependencies]\n\n\
          [profile.release]\noverflow-checks = true\n"
     );
-    let project = fs::read_to_string("spec/antt/antt-project.json")?.replace(&package(Path::new("."))?, name);
+    let project = text_of("spec/antt/antt-project.json")?.replace(&package(Path::new("."))?, name);
     let nodes = serde_json::json!([{"id":"lib","out":["library"],"src":["src/lib.rs"]}]);
     let graph = serde_json::json!({"repo":name,"roots":["lib"],"nodes":nodes});
     let attacks = format!("attack README.md: edit a generated document\n- # {name}\n+ # not {name}\n");
@@ -825,7 +849,9 @@ pub fn new(name: &str, description: &str) -> Result<String> {
     let formal = ["formal", "gen"];
     output(Command::new("cargo").current_dir(&folder).env_remove("FORMAL_ROOT").args(formal))?;
     pin::pin(&folder)?;
-    Ok(format!("{}\nnext: make {owner}/{name} on GitHub, then cargo formal ship MESSAGE", folder.display()))
+    // It has to be made on GitHub first.
+    Ok(json!({"folder":folder,"origin":format!("{owner}/{name}"),
+        "_links":{"next":{"argv":["cargo","formal","ship","MESSAGE"]}}}))
 }
 
 const TOOLS: &str = "\
@@ -851,7 +877,10 @@ fn workflow() -> String {
 mod tests {
     use std::fs;
 
+    use serde_json::json;
+
     use super::{Run, code, failure, own_code, state};
+    use crate::fault::{Fault, fault};
     use crate::git;
 
     #[test]
@@ -953,25 +982,38 @@ mod tests {
     #[test]
     fn every_error_is_told() {
         let works = |works: [std::result::Result<u8, &'static str>; 3]| {
-            super::side_by_side(works.map(|work| move || Ok(work?)).into()).map_err(|error| error.to_string())
+            super::side_by_side(works.map(|work| move || Ok(work?)).into())
         };
         assert_eq!(works([Ok(1), Ok(2), Ok(3)]), Ok(vec![1, 2, 3]));
-        assert_eq!(works([Err("a"), Ok(2), Err("b")]), Err("a\nb".into()));
+        assert_eq!(works([Err("a"), Ok(2), Err("b")]), Err(Fault::all(vec!["a".into(), "b".into()])));
+        assert_eq!(works([Err("a"), Ok(2), Err("a")]), Err("a".into()));
+    }
+
+    #[test]
+    fn an_older_tool_says_in_lines_what_it_wrote() {
+        for said in ["wrote AGENTS.md\nwrote a b.md", r#"{"wrote":["AGENTS.md","a b.md"]}"#] {
+            assert_eq!(super::written_by(said), ["AGENTS.md", "a b.md"]);
+        }
+        assert!(super::written_by("").is_empty() && super::written_by(r#"{"wrote":[]}"#).is_empty());
     }
 
     #[test]
     fn only_the_first_error_for_the_other_system_is_said() {
-        let said = "cargo check in .\nwarning: w\nerror[E1]: a\n --> x\nerror: b\n --> y";
-        assert_eq!(super::judged("linux", said).unwrap_err().to_string(), "linux: error[E1]: a\n --> x");
-        let said = "cargo check in .\nwarning: ring@1: error\nerror: failed to run custom build command for `ring v1.0.0`\nCaused by:\n";
-        assert_eq!(super::judged("linux", said).unwrap(), "linux not checked: ring v1.0.0 builds C code");
+        let judged = |said: &str| super::judged("linux", fault!("cargo", "said": said));
+        let first = judged("warning: w\nerror[E1]: a\n --> x\nerror: b\n --> y").unwrap_err();
+        assert_eq!(first, fault!("cargo", "system": "linux", "said": "error[E1]: a\n --> x"));
+        let said = "warning: ring@1: error\nerror: failed to run custom build command for `ring v1.0.0`\nCaused by:\n";
+        let wanted = json!({"system":"linux","not_checked":"builds_c","package":"ring v1.0.0"});
+        assert_eq!(judged(said).unwrap(), wanted);
     }
 
     #[test]
     fn an_error_is_said_once() {
-        let errors = "cargo clippy in .\nerror: a\n --> x\nerror: b\n --> y\ncargo test in .\nerror: a\n --> x\nerror: c\n --> z";
-        let said = "cargo clippy in .\nerror: a\n --> x\nerror: b\n --> y\ncargo test in .\nerror: c\n --> z";
-        assert_eq!(super::once(errors), said);
+        let both = |of_test: &str| {
+            let clippy = fault!("cargo", "argv": ["clippy"], "said": "error: a\n --> x\nerror: b\n --> y");
+            Fault::all(vec![clippy, fault!("cargo", "argv": ["test"], "said": of_test)])
+        };
+        assert_eq!(super::once(both("error: a\n --> x\nerror: c\n --> z")), both("error: c\n --> z"));
     }
 
     #[test]

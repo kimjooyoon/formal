@@ -19,7 +19,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 struct Reply {
     text: String,
@@ -33,8 +33,14 @@ impl Reply {
         &self.value["answer"]
     }
 
-    fn error(&self) -> &str {
-        self.value["error"].as_str().unwrap_or_else(|| panic!("{}", self.text))
+    // The answer as text, to look for what is somewhere in it.
+    fn said(&self) -> String {
+        self.answer().to_string()
+    }
+
+    // The fault, and its code.
+    fn fault(&self) -> (&str, &Value) {
+        (self.value["error"].as_str().unwrap_or_else(|| panic!("{}", self.text)), &self.value)
     }
 
     fn failed(&self) -> bool {
@@ -354,19 +360,19 @@ fn measured(name: &str, value: impl std::fmt::Display, unit: &str) {
     println!("measured {name} {value} {unit}");
 }
 
-// What `show` prints, made again from what `show-each` or `bundle` answered.
-fn shown(answer: &Value) -> String {
-    if let Some(text) = answer.as_str() {
-        return text.into();
+// What `show` answers, made again from what `show-each` or `bundle` answered.
+fn shown(answer: &Value) -> Value {
+    if answer.is_array() {
+        return answer.clone();
     }
     let definitions = answer["definitions"].as_array().unwrap();
     let one = |at: &Value| {
         let one = &definitions[at.as_u64().unwrap() as usize];
         let place = one["id"].as_str().unwrap().split_once('~').unwrap().0;
-        format!("{place}\n{}", one["text"].as_str().unwrap())
+        json!([place, one["text"]])
     };
     let refs = answer["refs"].as_array().unwrap().iter().flat_map(|refs| refs.as_array().unwrap());
-    refs.map(one).collect::<Vec<_>>().join("\n\n")
+    refs.map(one).collect()
 }
 
 // (repo/file, name, line, distance)

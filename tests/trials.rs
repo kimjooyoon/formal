@@ -7,10 +7,10 @@ use serde_json::{Value, json};
 
 const ARMS: [&str; 2] = ["separate", "checks-map"];
 
-fn formal(cache: &Path, args: &[&str]) -> String {
+fn formal(cache: &Path, args: &[&str]) -> Value {
     let mut call = Command::new(env!("CARGO_BIN_EXE_formal"));
     let done = call.args(args).env("XDG_CACHE_HOME", cache).env_remove("FORMAL_ROOT").output().unwrap();
-    String::from_utf8(done.stdout).unwrap().trim().into()
+    serde_json::from_slice(&done.stdout).unwrap()
 }
 
 // A cache of its own with runs as they are after their first try, without the copies that agents work in.
@@ -51,21 +51,21 @@ fn void_runs_are_left_out_of_both_summaries_and_counted() {
         runs.put(&run(old, "one"), true, 5);
         runs.put(&run(new, "one"), true, 2);
         let clean = formal(&runs.0, &["trial", kind]);
-        assert!(clean.contains(&format!("{task}: 1 and 1 subjects")) && !clean.contains("void"), "{clean}");
+        assert!(clean["subjects"][task] == json!([1, 1]) && clean["void"] == 0, "{clean}");
         runs.put(&run(old, "two"), false, 100);
         runs.put(&run(new, "two"), false, 100);
         assert_ne!(formal(&runs.0, &["trial", kind]), clean);
         let voided = [run(old, "two"), run(new, "two")];
         let said = formal(&runs.0, &["trial", "void", &voided[0], &voided[1]]);
-        assert_eq!(said, format!("{}: void\n{}: void", voided[0], voided[1]));
-        let wanted = clean.replace("\nchoose: ", "\nleft out: 2 void runs\nchoose: ");
+        assert_eq!(said, json!({"void":voided}));
+        let mut wanted = clean;
+        wanted["void"] = json!(2);
         assert_eq!(formal(&runs.0, &["trial", kind]), wanted);
         // Nothing is left of a task with only void runs in an arm.
         formal(&runs.0, &["trial", "void", &run(new, "one")]);
         let said = formal(&runs.0, &["trial", kind]);
-        assert!(said.contains(&format!("{task}: 1 and 0 subjects")), "{said}");
-        assert!(said.contains(&format!("{old}: 0 of 0 solved at first, 0 calls, 0 bytes")), "{said}");
-        assert!(said.contains("left out: 3 void runs"), "{said}");
+        assert!(said["subjects"][task] == json!([1, 0]) && said["void"] == 3, "{said}");
+        assert_eq!(said["arms"][0], json!({"arm":old,"solved_first":0,"subjects":0,"calls":0,"bytes":0}));
     }
 }
 
@@ -74,7 +74,7 @@ fn voiding_takes_only_runs_that_are_there() {
     let runs = Runs::new("missing");
     runs.put("plan/known/separate/one", true, 1);
     let said = formal(&runs.0, &["trial", "void", "plan/known/separate/one", "plan/known/separate/two"]);
-    assert_eq!(said, "error: no trial plan/known/separate/two");
+    assert_eq!(said, json!({"error":"no_trial","run":"plan/known/separate/two"}));
     assert!(!runs.folder("plan/known/separate/one").join("void").exists());
     assert!(!runs.folder("plan/known/separate/two").exists());
 }
@@ -93,7 +93,9 @@ fn a_void_run_can_still_be_judged() {
     }
     formal(&runs.0, &["trial", "void", run]);
     let said = formal(&runs.0, &["trial", "judge", run]);
-    assert!(said.starts_with(&format!("{run}: failed: no answer, try 2, first try solved, ")), "{said}");
+    let said = &said[0];
+    assert_eq!([&said["run"], &said["said"]["wrong"]], [&json!(run), &json!("no_answer")]);
+    assert_eq!([&said["solved"], &said["try"], &said["solved_first"]], [&json!(false), &json!(2), &json!(true)]);
     assert!(runs.folder(run).join("void").is_file());
 }
 
@@ -122,8 +124,7 @@ impl Driver {
     fn work(&self, names: &[&str], edit: bool, only_commands: bool) -> Value {
         let ids = || -> Vec<Vec<String>> {
             let said = self.ask(&names.iter().map(|name| format!("ids {name}")).collect::<Vec<_>>());
-            let lines = |one: &Value| one["answer"].as_str().unwrap_or_default().lines().map(str::to_string).collect();
-            said.iter().map(lines).collect()
+            said.iter().map(|one| serde_json::from_value(one["answer"].clone()).unwrap_or_default()).collect()
         };
         let mut found = ids();
         let unknown: Vec<&str> = names.iter().zip(&found).filter(|(_, ids)| ids.is_empty()).map(|(n, _)| *n).collect();
@@ -201,22 +202,19 @@ fn plan_tasks() {
                 let subject = if is_hasty { "hasty" } else { "driver" };
                 let run = format!("plan/{task}/{name}/{subject}");
                 let brief = formal(&cache, &["trial", "plan", task, name, subject]);
-                assert!(brief.ends_with(&format!("\njudge: cargo formal trial judge {run}")), "{brief}");
+                assert_eq!(brief["_links"]["judge"]["argv"][4], run, "{brief}");
                 let folder = cache.join("formal/trials").join(&run);
                 let driver = Driver { repo: folder.join("formal"), look: folder.join("look"), arm, is_hasty };
                 let answer = driver.work(names, task == "stale", task == "commands");
                 fs::write(folder.join("answer.json"), answer.to_string()).unwrap();
-                let said = formal(&cache, &["trial", "judge", &run]);
-                println!("answered {run} = {}", said.split(", ").next().unwrap());
-                assert_eq!(said.starts_with(&format!("{run}: solved: ")), !is_hasty, "{said}");
+                let said = formal(&cache, &["trial", "judge", &run])[0].take();
+                println!("answered {run} = {} {}", said["solved"], said["said"]);
+                assert_eq!(said["solved"], !is_hasty, "{said}");
                 if !is_hasty {
-                    let number = |unit: &str| -> usize {
-                        let words = said.split(", ").find(|part| part.contains(unit)).unwrap();
-                        words.split(' ').next().unwrap().parse().unwrap()
-                    };
+                    let number = |name: &str| said[name].as_u64().unwrap() as usize;
                     solved[arm] += 1;
-                    calls[arm] += number(" calls in ");
-                    bytes[arm] += number(" bytes");
+                    calls[arm] += number("calls");
+                    bytes[arm] += number("bytes");
                 }
             }
         }

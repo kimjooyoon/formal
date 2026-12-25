@@ -3,13 +3,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
+use crate::fault::fault;
 use crate::{Result, Scratch, cargo, ship, worktree, write};
 
 pub fn near() -> Result<Vec<PathBuf>> {
     let main = worktree::main_checkout()?;
-    let around = main.parent().ok_or("no folder around this one")?;
+    let around = main.parent().ok_or(fault!("no_folder"))?;
     let packages = ship::sources(&fs::read_to_string("Cargo.lock")?).into_keys();
     let near = packages.filter(|name| name != ship::TOOL).map(|name| around.join(name));
     Ok(near.filter(|folder| folder.join("Cargo.toml").is_file()).collect())
@@ -76,11 +77,11 @@ fn with<T>(folder: &Path, near: &[PathBuf], work: impl FnOnce(&[String]) -> Resu
     done
 }
 
-pub fn local(args: &[&str]) -> Result<String> {
+pub fn local(args: &[&str]) -> Result<Value> {
     let near = near()?;
     let done = with(Path::new("."), &near, |settings| ship::cargo(Path::new("."), settings, args))?;
     let names = near.iter().map(|folder| ship::package(folder)).collect::<Result<Vec<_>>>()?;
-    Ok(format!("ok: {done}, with {}", names.join(" ")))
+    Ok(json!({"ok":true,"ran":[done],"with":names}))
 }
 
 pub fn said(folder: Option<&Path>, args: &[&str]) -> Result<String> {
@@ -96,11 +97,11 @@ pub fn said(folder: Option<&Path>, args: &[&str]) -> Result<String> {
         }
         let all = said + &String::from_utf8_lossy(&done.stderr);
         let wrong = all.lines().filter(|line| ["error", "panicked", "FAILED"].iter().any(|word| line.contains(word)));
-        Err(wrong.take(10).collect::<Vec<_>>().join("\n").into())
+        Err(fault!("cargo", "argv": args, "folder": folder, "said": wrong.take(10).collect::<Vec<_>>().join("\n")))
     })
 }
 
-pub fn test(folder: &Path, near: &[PathBuf]) -> Result<String> {
+pub fn test(folder: &Path, near: &[PathBuf]) -> Result<Value> {
     with(folder, near, |settings| ship::test(folder, settings))
 }
 

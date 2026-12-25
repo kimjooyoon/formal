@@ -35,6 +35,11 @@ const PLAYED: &str = "shift\ncommit=$(sed -n 's|.*owner/formal#\\([0-9a-f]*\\)\"
     if [ \"$1\" = check ] && [ \"$commit\" = \"$(cat \"$around/strict\" 2> /dev/null)\" ] && [ -n \"$commit\" ]; then\n\
     echo 'error: AGENTS.md is out of date'\nexit 1\nfi\n";
 
+// What formal says is one JSON value.
+fn fault(said: &Output) -> serde_json::Value {
+    serde_json::from_slice(&said.stdout).unwrap_or_else(|_| panic!("{}", text(said)))
+}
+
 impl Place {
     // `up` uses `low`. GitHub, its CI and the provers are played by files and scripts here.
     fn new(name: &str) -> Place {
@@ -180,8 +185,8 @@ fn what_changes_during_a_ship_is_not_committed_unchecked() {
     for file in ["other.txt", "tools/other.bin"] {
         edit(file);
         let said = place.call("up", "formal", &["ship", "one"]);
-        let conflict = format!("conflict {{\"changed\":[\"{file}\"]}}");
-        assert!(!said.status.success() && text(&said).contains(&conflict), "{}", text(&said));
+        let conflict = serde_json::json!({"error":"conflict","changed":[file],"folder":up});
+        assert!(!said.status.success() && fault(&said) == conflict, "{}", text(&said));
         assert_eq!(place.good("up", "git", &["rev-parse", "HEAD"]), before);
         assert_eq!(place.good("up", "git", &["diff", "--cached", "--name-only"]), "", "nothing is staged for others");
         assert!(up.join(file).exists());
@@ -207,7 +212,11 @@ fn what_passed_before_decides_nothing_in_ci() {
     }
     fs::write(&broken, "").unwrap();
     for tool in tools {
-        assert_eq!(place.good("low", "formal", &[tool]), "ok", "{tool} knows here that this code has passed");
+        assert_eq!(
+            place.good("low", "formal", &[tool]),
+            r#"{"ok":true}"#,
+            "{tool} knows here that this code has passed"
+        );
         let in_ci = place.command("low", "formal", &[tool]).env("CI", "true").output().unwrap();
         assert!(!in_ci.status.success(), "{tool} believes in CI what lies in target/: {}", text(&in_ci));
     }
@@ -274,9 +283,9 @@ fn the_tool_of_the_new_lock_judges_before_anything_is_pushed() {
     let published = || ["low", "up"].map(|name| place.good(name, "git", &["ls-remote", "origin", "refs/heads/main"]));
     let before = published();
     let refused = place.call("low", "formal", &["ship", "two"]);
-    let said = text(&refused);
-    assert!(!refused.status.success() && said.contains("AGENTS.md is out of date"), "{said}");
-    assert!(said.contains("the formal that Cargo.lock names from now on refuses this"), "{said}");
+    let said = fault(&refused);
+    assert!(!refused.status.success() && text(&refused).contains("AGENTS.md is out of date"), "{said}");
+    assert_eq!(said["refused_by"], newer, "the formal that Cargo.lock names from now on refuses this: {said}");
     assert_eq!(published(), before, "`low` alone isn't pushed either");
     assert_eq!(place.good("up", "git", &["status", "--short"]), "", "the lock is as before");
     assert_eq!(place.good("low", "git", &["status", "--short"]), "M src/lib.rs", "the change is still there");
@@ -388,8 +397,9 @@ fn only_a_published_action_is_a_judge() {
         place.commit(up, ".github/workflows/check.yml", &check(pin));
         assert!(place.hand(up, &[]).0);
         let said = place.call(up, "formal", &["ship", "--ci", "judged"]);
-        let why = format!("its workflows run formal@{pin}, which isn't on main of kimjooyoon/formal");
-        assert!(!said.status.success() && text(&said).contains(&why), "{}", text(&said));
+        let said = (said.status.success(), fault(&said));
+        assert!(!said.0 && said.1["error"] == "unpublished_action", "{}", said.1);
+        assert_eq!(said.1["action"], format!("kimjooyoon/formal@{pin}"));
         place.good(up, "git", &["reset", "-q", "--hard", "HEAD~1"]);
     }
     assert!(place.hand(up, &[]).0);
@@ -404,7 +414,8 @@ fn a_workflow_for_some_files_counts_where_they_change() {
     let ship = |with: &[&str]| place.call(up, "formal", &[&["ship", "--ci", "judged"], with].concat());
     let refused = |with: &[&str], why: &str| {
         let said = ship(with);
-        assert!(!said.status.success() && text(&said).contains(why), "{why}: {}", text(&said));
+        assert!(!said.status.success() && fault(&said)["error"] == why, "{why}: {}", text(&said));
+        fault(&said)
     };
     place.commit(up, "more.txt", "more");
     let (is_fine, said) = place.hand(up, &[]);
@@ -412,9 +423,10 @@ fn a_workflow_for_some_files_counts_where_they_change() {
 
     let proven = place.commit(up, "lean/a", "a proof");
     let (is_fine, said) = place.hand(up, &[]);
-    let error = said["repos"][0]["error"].as_str().unwrap_or_default();
-    assert!(!is_fine && error.contains("no run of .github/workflows/lean.yml"), "{said}");
-    refused(&[], "no run of .github/workflows/lean.yml");
+    let lean = ".github/workflows/lean.yml";
+    let one = &said["repos"][0];
+    assert!(!is_fine && one["error"] == "no_run" && one["workflow"] == lean, "{said}");
+    assert_eq!(refused(&[], "no_run")["workflow"], lean);
 
     write(&place.0.join("lean-up"), &proven);
     assert!(place.hand(up, &[]).0);
@@ -423,14 +435,14 @@ fn a_workflow_for_some_files_counts_where_they_change() {
     assert!(is_fine && said["repos"][0]["jobs"][1]["job"] == "proofs", "its files are those of the run: {said}");
     write(&place.0.join("end-lean"), "failure");
     assert!(!place.hand(up, &[]).0);
-    refused(&[], "completed failure");
+    assert_eq!(refused(&[], "run_not_passed")["conclusion"], "failure");
     fs::remove_file(place.0.join("end-lean")).unwrap();
 
     place.commit(low, "more.txt", "more");
     let (is_fine, said) = place.hand(up, &[]);
     assert!(is_fine && said["repos"][1]["jobs"][1]["with"].is_null(), "{said}");
     let other = place.0.join(low).display().to_string();
-    refused(&[&other], "proofs doesn't say which commits of low it ran with");
+    assert_eq!(refused(&[&other], "unknown_neighbours")["job"], "proofs");
     place.good(low, "git", &["push", "-q", "origin", "--delete", "work/x"]);
     place.good(low, "git", &["reset", "-q", "--hard", "origin/main"]);
     assert!(place.hand(up, &[]).0);
@@ -451,8 +463,8 @@ fn commits_of_others_on_a_branch_are_not_overwritten() {
     place.commit(low, "more.txt", "and more");
     let (is_fine, said) = place.hand(low, &[]);
     assert_eq!(place.on_origin("low"), theirs, "{said}");
-    let error = said["error"].as_str().unwrap();
-    assert!(!is_fine && error.contains(&format!("work/x at {}, which isn't here", &theirs[..7])), "{error}");
+    assert!(!is_fine && said["error"] == "unknown_commit" && said["branch"] == "work/x", "{said}");
+    assert!(theirs.starts_with(said["commit"].as_str().unwrap()), "{said}");
 
     // They push once more between the look and the push.
     let later = place.commit("elsewhere", "theirs.txt", "later");
@@ -481,7 +493,7 @@ fn what_the_ci_has_judged_is_shipped_without_a_test_here() {
 
     write(&place.0.join(low).join("src/lib.rs"), "pub fn cost() -> u32 {\n    2\n}\n");
     let (is_fine, said) = hand();
-    assert!(!is_fine && said["error"].as_str().unwrap().contains("uncommitted: src/lib.rs"), "{said}");
+    assert!(!is_fine && said["error"] == "uncommitted" && said["files"] == serde_json::json!(["src/lib.rs"]), "{said}");
     commit(low, "src/lib.rs", "pub fn cost() -> u32 {\n    2\n}\n");
     commit(up, "src/lib.rs", "#[test]\nfn cost() {\n    assert!(low::cost() > 1);\n}\n");
 
@@ -498,11 +510,9 @@ fn what_the_ci_has_judged_is_shipped_without_a_test_here() {
     assert_eq!(said["repos"][1]["jobs"][0]["why"], serde_json::json!(["error: it broke"]));
 
     fs::remove_file(place.0.join("end-up")).unwrap();
-    for (file, text, why) in [
-        ("none", "", "no run of .github/workflows/check.yml has started"),
-        ("status", "in_progress", "not over"),
-        ("other", "", "judged with other commits of its neighbours, or cancelled"),
-    ] {
+    for (file, text, why) in
+        [("none", "", "no_run"), ("status", "in_progress", "not_over"), ("other", "", "other_neighbours")]
+    {
         write(&place.0.join(file), text);
         let (is_fine, said) = hand();
         fs::remove_file(place.0.join(file)).unwrap();
@@ -523,27 +533,29 @@ fn what_the_ci_has_judged_is_shipped_without_a_test_here() {
     let ship = || place.call(low, "formal", &["ship", "--ci", "judged", &other]);
     let refused = |why: &str| {
         let said = ship();
-        assert!(!said.status.success() && text(&said).contains(why), "{why}: {}", text(&said));
+        assert!(!said.status.success() && fault(&said)["error"] == why, "{why}: {}", text(&said));
         for tree in &trees {
             assert_eq!(place.good(tree, "git", &["status", "--short", "Cargo.lock", "AGENTS.md"]), "");
         }
+        fault(&said)
     };
-    refused("https://x/up completed failure");
+    let said = refused("run_not_passed");
+    assert_eq!([&said["run"], &said["status"], &said["conclusion"]], ["https://x/up", "completed", "failure"]);
     fs::remove_file(place.0.join("end-up")).unwrap();
     fs::remove_file(place.0.join("attempt-up")).unwrap();
-    refused("ran with {\"low\":\"01d\"}");
+    assert_eq!(refused("other_neighbours")["with"], serde_json::json!({"low":"01d"}));
     write(&place.0.join("attempt-up"), "2");
     write(&place.0.join(up).join("more.txt"), "more");
-    refused("not as committed: more.txt");
+    assert_eq!(refused("not_as_committed")["files"], serde_json::json!(["more.txt"]));
     commit(up, "more.txt", "more");
-    refused("no run of .github/workflows/check.yml");
+    assert_eq!(refused("no_run")["workflow"], ".github/workflows/check.yml");
     commit(up, "AGENTS.md", "By hand.\n");
     place.good(up, "git", &["push", "-q", "-f", "origin", "work/x"]);
-    refused("not as committed: AGENTS.md");
+    assert_eq!(refused("not_as_committed")["files"], serde_json::json!(["AGENTS.md"]));
     place.good(up, "git", &["reset", "-q", "--hard", "HEAD~1"]);
     commit(up, ".github/workflows/check.yml", "on:\n  push:\n    branches: ['work/**']\n");
     place.good(up, "git", &["push", "-q", "-f", "origin", "work/x"]);
-    refused("its workflows aren't those of origin/main");
+    refused("other_workflows");
     place.good(up, "git", &["reset", "-q", "--hard", "HEAD~1"]);
     place.good(up, "git", &["push", "-q", "-f", "origin", "work/x"]);
 
@@ -558,11 +570,12 @@ fn what_the_ci_has_judged_is_shipped_without_a_test_here() {
 
     let branch = |name: &str| place.good(name, "git", &["ls-remote", "origin", "refs/heads/work/x"]);
     assert!(!branch("up").is_empty() && !branch("up").starts_with(&of("up")), "the ship has moved the lock");
-    assert!(place.good("up", "formal", &["worktree", "remove", "x"]).ends_with("deleted work/x on origin"));
+    let remove = |name: &str| fault(&place.call(name, "formal", &["worktree", "remove", "x"]));
+    assert_eq!(remove("up")["origin"], "deleted");
     assert_eq!(branch("up"), "");
     let there = place.good("low", "git", &["commit-tree", "-m", "of others", "HEAD^{tree}"]);
     place.good("low", "git", &["push", "-q", "-f", "origin", &format!("{there}:refs/heads/work/x")]);
-    let said = place.good("low", "formal", &["worktree", "remove", "x"]);
-    assert!(said.contains("kept work/x on origin") && !branch("low").is_empty(), "{said}");
+    let said = remove("low");
+    assert!(said["origin"] == "kept" && !branch("low").is_empty(), "{said}");
     assert_eq!(fs::read_to_string(place.0.join("forgotten")).unwrap(), "up 5\n", "only the caches of a deleted branch");
 }

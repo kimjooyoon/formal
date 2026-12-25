@@ -4,9 +4,7 @@ mod surface;
 mod verify;
 
 use serde::Serialize;
-#[cfg(test)]
-use serde_json::Value;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -17,6 +15,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::fault::{At, Fault, fault, text_of};
 use crate::{Result, builds, docs, files, git, measure, mutants, near, output, rules, ship, tracked, worktree, write};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -87,8 +86,8 @@ const TRIES: usize = 3;
 // Some file systems keep the time of a change only this exactly.
 const TICK: Duration = Duration::from_millis(10);
 
-pub fn unused() -> Result<String> {
-    Ok(Map::load()?.without_users().join("\n"))
+pub fn unused() -> Result<Value> {
+    Ok(Map::load()?.without_users())
 }
 
 #[derive(Default, Eq, PartialEq, Ord, PartialOrd)]
@@ -161,7 +160,7 @@ struct Plan<'a> {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Answer<'a> {
-    Text(String),
+    Rows(Value),
     Plan(Plan<'a>),
     Batch {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,39 +178,36 @@ enum Answer<'a> {
 }
 
 impl Map {
-    pub fn find(&self, words: &[&str]) -> Result<String> {
-        self.found(words, |at| self.line(at))
+    pub fn find(&self, words: &[&str]) -> Result<Value> {
+        self.found(words, |at| self.row(at))
     }
 
-    fn found(&self, words: &[&str], line: impl Fn(usize) -> String) -> Result<String> {
+    fn found(&self, words: &[&str], row: impl Fn(usize) -> Value) -> Result<Value> {
         let mut texts = 0;
         let found = self.search(&words.join(" ")).into_iter().filter(|at| {
             texts += usize::from(self.nodes[*at].kind == Kind::Text);
             self.nodes[*at].kind != Kind::Text || texts <= SHOWN / 4
         });
-        let found: Vec<String> = found.take(SHOWN).map(line).collect();
-        if found.is_empty() { Err("nothing is about that".into()) } else { Ok(found.join("\n")) }
+        let found: Vec<Value> = found.take(SHOWN).map(row).collect();
+        if found.is_empty() { Err(fault!("nothing_found", "words": words)) } else { Ok(found.into()) }
     }
 
-    pub fn impact(&self, name: Option<&str>) -> Result<String> {
+    pub fn impact(&self, name: Option<&str>) -> Result<Value> {
         let Some(name) = name else { return self.changes(&format!("origin/{}", rules::BASE_BRANCH)) };
         let from = self.called(name)?;
-        let mut lines: Vec<String> = from.iter().map(|at| self.line(*at)).collect();
-        lines.extend(self.reach(&from));
-        Ok(lines.join("\n"))
+        let mut said = self.reach(&from);
+        said["of"] = from.iter().map(|at| self.row(*at)).collect();
+        Ok(said)
     }
 
-    pub fn show(&self, names: &[&str]) -> Result<String> {
+    pub fn show(&self, names: &[&str]) -> Result<Value> {
         let all = names.iter().map(|name| self.called(name)).collect::<Result<Vec<_>>>()?;
         Ok(self.shown(all.iter().flatten()))
     }
 
-    fn shown<'a>(&self, all: impl Iterator<Item = &'a usize>) -> String {
-        let show = |at: &usize| {
-            let Node { repo, file, lines, text, .. } = &self.nodes[*at];
-            format!("{repo}/{file}:{}\n{text}", lines.start())
-        };
-        all.map(show).collect::<Vec<_>>().join("\n\n")
+    // Rows of REPO/FILE:LINE and the definition.
+    fn shown<'a>(&self, all: impl Iterator<Item = &'a usize>) -> Value {
+        all.map(|at| json!([self.place(*at), self.nodes[*at].text])).collect()
     }
 
     fn tests(&self, names: &[&str], compact: bool) -> Result<Plan<'_>> {
@@ -225,11 +221,7 @@ impl Map {
             from.extend(hits);
         }
         if !missing.is_empty() {
-            if let [name] = names {
-                return Err(format!("no {name}\nnext: cargo formal find WORDS").into());
-            }
-            let missing = missing.into_iter().collect::<Vec<_>>().join(", ");
-            return Err(format!("unknown names: {missing}\nnext: cargo formal find WORDS").into());
+            return Err(no_name(missing));
         }
         from.sort_unstable();
         from.dedup();
@@ -249,7 +241,7 @@ impl Map {
         });
         for (repo, status) in ship::side_by_side(status.collect())? {
             for entry in status.split_terminator('\0') {
-                let file = entry.get(3..).ok_or("invalid git status")?;
+                let file = entry.get(3..).ok_or(fault!("bad_git_status", "entry": entry))?;
                 let path = format!("{repo}/{file}");
                 if entry[..2].contains('D') {
                     deleted.insert(path.clone());
@@ -486,28 +478,35 @@ impl Map {
         }
         self.ensure_index(false)?;
         match words.as_slice() {
-            ["find-ids", words @ ..] if !words.is_empty() => self.found(words, |at| self.identified_line(at)).map(Answer::Text),
+            ["find-ids", words @ ..] if !words.is_empty() => {
+                self.found(words, |at| self.identified_row(at)).map(Answer::Rows)
+            }
             ["show-each", names @ ..] if !names.is_empty() => self.show_each(names),
-            ["ids", names @ ..] if !names.is_empty() => self.ids_of(names).map(Answer::Text),
+            ["ids", names @ ..] if !names.is_empty() => self.ids_of(names).map(Answer::Rows),
             ["bundle", args @ ..] if !args.is_empty() => self.bundle(args).map(Answer::Bundle),
-            ["find", words @ ..] if !words.is_empty() => self.find(words).map(Answer::Text),
-            ["show", names @ ..] if !names.is_empty() => self.show(names).map(Answer::Text),
-            ["impact", name] => self.impact(Some(name)).map(Answer::Text),
-            [kind @ ("checks-each" | "checks-map"), names @ ..] if !names.is_empty() => self.checks_each(names, *kind=="checks-map"),
-            [kind @ ("tests" | "checks"), names @ ..] if !names.is_empty() => self.tests(names, *kind == "checks").map(Answer::Plan),
-            _ => Err(
-                "expected find WORDS, find-ids WORDS, ids NAME.., show NAME.., show-each NAME.., bundle [rows=N] [bytes=N] [have=ID].. NAME.., impact NAME, tests NAME.., checks-each NAME.., checks-map NAME.., checks [NAME..], handoff [NAME..] or reuse [BASIS]"
-                    .into(),
-            ),
+            ["find", words @ ..] if !words.is_empty() => self.find(words).map(Answer::Rows),
+            ["show", names @ ..] if !names.is_empty() => self.show(names).map(Answer::Rows),
+            ["impact", name] => self.impact(Some(name)).map(Answer::Rows),
+            [kind @ ("checks-each" | "checks-map"), names @ ..] if !names.is_empty() => {
+                self.checks_each(names, *kind == "checks-map")
+            }
+            [kind @ ("tests" | "checks"), names @ ..] if !names.is_empty() => {
+                self.tests(names, *kind == "checks").map(Answer::Plan)
+            }
+            _ => Err(fault!("bad_request", "request": line, "forms": FORMS)),
         }
     }
 
-    pub fn query(&mut self, input: impl BufRead, output: impl Write) -> Result<String> {
+    pub fn query(&mut self, input: impl BufRead, output: impl Write) -> Result<Value> {
         #[derive(Serialize)]
-        #[serde(rename_all = "lowercase")]
+        struct Good<'a> {
+            answer: Answer<'a>,
+        }
+        #[derive(Serialize)]
+        #[serde(untagged)]
         enum Row<'a> {
-            Answer(Answer<'a>),
-            Error(String),
+            Answer(Good<'a>),
+            Error(Value),
         }
         struct Stream<W> {
             sink: W,
@@ -551,8 +550,8 @@ impl Map {
                 continue;
             }
             let row = match self.reply(key) {
-                Ok(answer) => Row::Answer(answer),
-                Err(error) => Row::Error(error.to_string()),
+                Ok(answer) => Row::Answer(Good { answer }),
+                Err(fault) => Row::Error(fault.said),
             };
             let answered = micros(start);
             output.get_mut().sent = false;
@@ -560,7 +559,10 @@ impl Map {
             output.write_all(b"\n")?;
             if !output.get_ref().sent
                 && key.len() <= 1024
-                && matches!(row, Row::Answer(Answer::Plan(Plan { files: None, .. }) | Answer::Batch { .. }))
+                && matches!(
+                    row,
+                    Row::Answer(Good { answer: Answer::Plan(Plan { files: None, .. }) | Answer::Batch { .. } })
+                )
             {
                 if recent.len() == 32 {
                     recent.clear();
@@ -572,21 +574,21 @@ impl Map {
             self.spent.answer += answered.saturating_sub(ready(&self.spent) - before);
             self.spent.write += micros(start) - answered;
         }
-        Ok(String::new())
+        Ok(Value::Null)
     }
 
-    fn without_users(&self) -> Vec<String> {
-        let mut lines = Vec::new();
+    fn without_users(&self) -> Value {
+        let (mut unused, mut only_tested) = (Vec::new(), Vec::new());
         for (at, node) in self.nodes.iter().enumerate().filter(|(_, node)| node.kind == Kind::Code) {
             let users = self.users[at].iter().filter(|user| **user != at).map(|user| self.nodes[*user].kind);
             let kinds: BTreeSet<Kind> = users.collect();
             let is_start = ["main", "is_empty"].iter().any(|name| node.name.ends_with(name)) || node.file == "build.rs";
             if !is_start && !kinds.contains(&Kind::Code) {
-                let by = if kinds.contains(&Kind::Test) { "only tests use" } else { "nobody uses" };
-                lines.push(format!("{by} {}", self.line(at)));
+                let to = if kinds.contains(&Kind::Test) { &mut only_tested } else { &mut unused };
+                to.push(self.row(at));
             }
         }
-        lines
+        json!({"unused":unused,"only_tested":only_tested})
     }
 
     fn matches(&self, name: &str) -> Vec<usize> {
@@ -627,7 +629,7 @@ impl Map {
             return Ok(vec![self.identified(name)?]);
         }
         let found = self.matches(name);
-        if found.is_empty() { Err(format!("no {name}\nnext: cargo formal find WORDS").into()) } else { Ok(found) }
+        if found.is_empty() { Err(no_name([name])) } else { Ok(found) }
     }
 
     pub fn workspace() -> Result<Self> {
@@ -637,7 +639,7 @@ impl Map {
 
     // A worktree stands in for its main checkout, whose siblings are its own.
     fn beside(here: PathBuf, main: PathBuf, known: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
-        let around = main.parent().ok_or("no folder around this one")?;
+        let around = main.parent().ok_or(fault!("no_folder"))?;
         let near = known.into_iter().filter(|path| path.parent() == Some(around) && *path != main);
         let mut folders: BTreeMap<_, _> =
             near.filter(|path| path.join(".git").is_dir()).map(|path| (called(&path), path)).collect();
@@ -670,7 +672,7 @@ impl Map {
             }
             self.refresh();
         }
-        Err("sources keep changing; ask again".into())
+        Err(fault!("sources_change", "tries": TRIES))
     }
 
     fn read_index(&mut self, summary: bool) -> Result<bool> {
@@ -683,11 +685,7 @@ impl Map {
             self.spent.sources += micros(start);
             let start = Instant::now();
             let indexes =
-                ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources, summary)).collect())
-                    .map_err(|errors| {
-                        let errors = errors.to_string();
-                        errors.lines().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join("; ")
-                    })?;
+                ship::side_by_side(folders.iter().map(|folder| || index(folder, &sources, summary)).collect())?;
             self.spent.index += micros(start);
             let (mut files, start) = (Vec::new(), Instant::now());
             for (folder, (file, built)) in folders.iter().zip(indexes) {
@@ -765,7 +763,7 @@ impl Map {
                 continue;
             }
             self.read.note(&path);
-            let text = fs::read_to_string(path)?;
+            let text = text_of(path)?;
             let lines: Vec<&str> = text.lines().collect();
             let mut definitions = Vec::new();
             let mut references = Vec::new();
@@ -899,7 +897,7 @@ impl Map {
             let module = path.rsplit('/').next().unwrap_or(&path).trim_end_matches(".antt").to_string();
             let file = format!("{}/{module}.antt", docs::SPECS);
             self.read.note(Path::new(&path));
-            let text = fs::read_to_string(&path)?;
+            let text = text_of(&path)?;
             let mut document = None;
             let mut start = 1;
             for part in text.split("\n\n") {
@@ -983,12 +981,17 @@ impl Map {
         }
     }
 
-    fn line(&self, at: usize) -> String {
+    fn place(&self, at: usize) -> String {
         let node = &self.nodes[at];
-        self.line_as(at, format_args!("{}/{}:{}", node.repo, node.file, node.lines.start()))
+        format!("{}/{}:{}", node.repo, node.file, node.lines.start())
     }
 
-    fn line_as(&self, at: usize, place: impl std::fmt::Display) -> String {
+    fn row(&self, at: usize) -> Value {
+        self.row_as(at, self.place(at))
+    }
+
+    // Where it is, its name, and what it says of itself.
+    fn row_as(&self, at: usize, place: String) -> Value {
         let node = &self.nodes[at];
         let about = if node.about.is_empty() { &node.text } else { &node.about };
         let about = about.lines().find(|line| !line.starts_with("#[")).unwrap_or_default().trim();
@@ -996,7 +999,7 @@ impl Map {
         let about: String = about.chars().take(110).collect();
         let about = about.trim().trim_start_matches("--@doc ").trim_start_matches("-- ");
         let (name, about) = (&node.name, about.strip_prefix(&*node.name).unwrap_or(about).trim());
-        format!("{place} {name}: {about}")
+        json!([place, name, about])
     }
 
     fn all_users(&self, from: &[usize]) -> Vec<(usize, usize)> {
@@ -1025,9 +1028,10 @@ impl Map {
         around.min_by_key(|lines| lines.end() - lines.start())
     }
 
-    fn reach(&self, from: &[usize]) -> Vec<String> {
+    // Of each kind, how much of which repositories it reaches, and what is next to it: of tests the nearest.
+    fn reach(&self, from: &[usize]) -> Value {
         let users = self.all_users(from);
-        let mut lines = Vec::new();
+        let mut said = json!({});
         for (kind, what) in
             [(Kind::Code, "code"), (Kind::Spec, "proofs"), (Kind::Text, "documents"), (Kind::Test, "tests")]
         {
@@ -1048,23 +1052,19 @@ impl Map {
             }
             let mut repos = BTreeMap::new();
             of.iter().for_each(|(at, _)| *repos.entry(&*self.nodes[*at].repo).or_insert(0) += 1);
-            let repos: Vec<String> = repos.into_iter().map(|(repo, count)| format!("{repo} {count}")).collect();
-            let label = if kind == Kind::Test { "nearest tests" } else { "next to it" };
-            lines.push(format!("{what} that it reaches: {}; {label}: {}", repos.join(", "), few(&near)));
+            said[what] = json!({"repos":repos,"near":few(&near)});
         }
         let is_one = |node: &&Node| node.kind == Kind::Test && node.text.contains(measure::MARK);
         let measured = users.iter().map(|(at, _)| &self.nodes[*at]).filter(is_one);
-        let measured: Vec<String> = measured.map(|node| format!("{} {}", node.repo, node.name)).collect();
+        let measured: Vec<_> = measured.map(|node| [&node.repo, &node.name]).collect();
         if !measured.is_empty() {
-            lines.push(format!(
-                "`measure NAME` there compares the speed or the answers with before: {}",
-                few(&measured)
-            ));
+            // `cargo formal measure NAME` there compares with before.
+            said["measured"] = few(&measured);
         }
-        lines
+        said
     }
 
-    fn changes(&self, published: &str) -> Result<String> {
+    fn changes(&self, published: &str) -> Result<Value> {
         let (mut changed, mut gone) = (Vec::new(), Vec::new());
         for (repo, folder) in &self.folders {
             for (file, hunks) in mutants::changed(folder, published, &["src", "tests", docs::SPECS])? {
@@ -1102,25 +1102,26 @@ impl Map {
         let (tests, code): (Vec<usize>, Vec<usize>) =
             changed.iter().partition(|at| self.nodes[**at].kind == Kind::Test);
         if code.is_empty() && tests.is_empty() && gone.is_empty() {
-            return Ok(String::new());
+            return Ok(json!({}));
         }
         let tests: Vec<usize> = tests.into_iter().filter(|at| self.nodes[*at].is_promise()).collect();
         let names = |list: &[usize]| few(&list.iter().map(|at| &*self.nodes[*at].name).collect::<Vec<_>>());
-        let mut lines = vec![format!("changed: {}", names(&code))];
-        lines.extend(self.reach(&code));
+        let mut said = self.reach(&code);
+        said["changed"] = names(&code);
         let is_tested = |at: &usize| self.all_users(&[*at]).iter().any(|(user, _)| self.nodes[*user].is_promise());
         let free: Vec<usize> =
             code.iter().copied().filter(|at| self.nodes[*at].is_function() && !is_tested(at)).collect();
         for (what, list) in [
-            ("no test reaches", names(&free)),
-            ("promises that are new or others now", names(&tests)),
-            ("taken out", few(&gone)),
+            ("untested", names(&free)),
+            // Tests that are new or others now.
+            ("promises", names(&tests)),
+            ("gone", few(&gone)),
         ] {
-            if !list.is_empty() {
-                lines.push(format!("{what}: {list}"));
+            if list != json!([]) {
+                said[what] = list;
             }
         }
-        Ok(lines.join("\n"))
+        Ok(said)
     }
 
     fn search(&self, words: &str) -> Vec<usize> {
@@ -1190,11 +1191,35 @@ fn called(folder: &Path) -> String {
 type Ids = HashMap<String, usize>;
 type Uses = HashMap<String, Vec<usize>>;
 
-fn few(names: &[impl AsRef<str>]) -> String {
-    let more = names.len().saturating_sub(SHOWN);
-    let list = names.iter().take(SHOWN).map(AsRef::as_ref).collect::<Vec<_>>().join(", ");
-    if more > 0 { format!("{list} and {more} more") } else { list }
+// The first, and how many are cut.
+fn few(names: &[impl Serialize]) -> Value {
+    let mut few: Vec<Value> = names.iter().take(SHOWN).map(|name| json!(name)).collect();
+    if names.len() > SHOWN {
+        few.push(json!({"cut":names.len() - SHOWN}));
+    }
+    few.into()
 }
+
+fn no_name<'a>(names: impl IntoIterator<Item = &'a str>) -> Fault {
+    fault!("no_name", "names": names.into_iter().collect::<Vec<_>>()).next(&["find", "WORDS"])
+}
+
+const FORMS: [&str; 14] = [
+    "find WORDS",
+    "find-ids WORDS",
+    "ids NAME..",
+    "show NAME..",
+    "show-each NAME..",
+    "bundle [rows=N] [bytes=N] [have=ID].. NAME..",
+    "impact NAME",
+    "tests NAME..",
+    "checks-each NAME..",
+    "checks-map NAME..",
+    "checks [NAME..]",
+    "handoff [NAME..]",
+    "reuse [BASIS]",
+    "phases",
+];
 
 fn is_above(line: &str) -> bool {
     line.starts_with("//") || line.starts_with("#[")
@@ -1313,7 +1338,7 @@ fn seen_sources(folders: &[PathBuf]) -> Result<Seen> {
     let own = near::sources(folders)?;
     let mut used = BTreeSet::new();
     for folder in folders {
-        used.extend(ship::sources(&fs::read_to_string(folder.join("Cargo.lock"))?).into_keys());
+        used.extend(ship::sources(&text_of(folder.join("Cargo.lock"))?).into_keys());
     }
     let others = own.iter().filter(|(_, (name, _))| used.contains(name));
     let of = |(folder, (name, code)): (&PathBuf, &(String, String))| {
@@ -1352,13 +1377,15 @@ fn index(folder: &Path, sources: &Seen, summary: bool) -> Result<(fs::File, Opti
         write(&folder.join(SETTINGS), config.to_string())?;
         let args = ["scip", ".", "--output", path, "--config-path", SETTINGS];
         let run = output(Command::new("rust-analyzer").current_dir(folder).args(args));
-        run.map_err(|error| {
-            let why = error.to_string().lines().last().unwrap_or_default().trim().to_string();
-            format!("{why}; next: rustup component add rust-analyzer")
-        })?;
+        run.map_err(|mut fault| {
+            let last = fault.said["said"].as_str().and_then(|said| said.lines().last()).map(str::trim);
+            fault.said["said"] = last.into();
+            fault.then(&["rustup", "component", "add", "rust-analyzer"])
+        })
+        .at("folder", folder)?;
         let folders: Vec<_> = sources.own.keys().cloned().collect();
         if near::seen(folder, &seen_sources(&folders)?.from(folder))? != (settings, state.clone()) {
-            return Err("sources changed during indexing; ask again".into());
+            return Err(fault!("sources_changed", "folder": folder));
         }
         built = Some(micros(start));
         Ok(())
@@ -2110,7 +2137,7 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         for question in questions.lines() {
             let value = match map.answer(question) {
                 Ok(answer) => json!({"answer":answer}),
-                Err(error) => json!({"error":error.to_string()}),
+                Err(fault) => fault.said,
             };
             expected.extend_from_slice(value.to_string().as_bytes());
             expected.push(b'\n');
@@ -2234,7 +2261,7 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         assert_eq!(plan["checks"].as_array().unwrap().len(), 2);
         assert_eq!(plan["checks"][1]["repo"], "upper");
         assert_eq!(plan["checks"][1]["argv"], json!(["cargo", "test", "--locked", "--workspace", "--all-targets"]));
-        assert!(map.answer("tests page zzz aaa zzz").unwrap_err().to_string().contains("aaa, zzz"));
+        assert_eq!(map.answer("tests page zzz aaa zzz").unwrap_err().said["names"], json!(["aaa", "zzz"]));
         assert!(map.answer("tests").is_err());
         fs::remove_dir_all(around).unwrap();
     }
@@ -2331,7 +2358,7 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
             }
         }
         let error = map.answer(&format!("checks-each {} missing another", names.join(" "))).unwrap_err();
-        assert!(error.to_string().starts_with("no missing"));
+        assert_eq!((&error.said["error"], &error.said["names"][0]), (&json!("no_name"), &json!("missing")));
     }
 
     #[test]
@@ -2509,24 +2536,28 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
         assert_eq!(names("Money.rate"), all);
         assert!(names("old").is_empty() && names("Shop").is_empty());
         let fee = map.nodes.iter().position(|node| node.name == "fee").unwrap();
-        assert_eq!(map.line(fee), "lower/src/lib.rs:1 fee: What is kept.");
-        assert_eq!(map.reach(&[fee])[0], "code that it reaches: lower 1, upper 2; next to it: Shop::Shown::show");
-        assert!(!map.reach(&[fee]).iter().any(|line| line.contains("`measure")));
+        assert_eq!(map.row(fee), json!(["lower/src/lib.rs:1", "fee", "What is kept."]));
+        let reached = map.reach(&[fee]);
+        assert_eq!(reached["code"], json!({"repos":{"lower":1,"upper":2},"near":["Shop::Shown::show"]}));
+        assert!(reached.get("measured").is_none());
         let page = map.nodes.iter().position(|node| node.name == "a_page_shows_the_fee").unwrap();
         map.nodes[page].text.insert_str(0, measure::MARK);
-        assert!(map.reach(&[fee]).pop().unwrap().ends_with("with before: upper a_page_shows_the_fee"));
+        assert_eq!(map.reach(&[fee])["measured"], json!([["upper", "a_page_shows_the_fee"]]));
         let rate = map.nodes.iter().position(|node| node.name == "Money.rate").unwrap();
-        assert_eq!(map.line(rate), "lower/spec/antt/src/Money.antt:4 Money.rate: Of every token.");
+        assert_eq!(map.row(rate), json!(["lower/spec/antt/src/Money.antt:4", "Money.rate", "Of every token."]));
         assert_eq!(map.around("src/lib.rs", 5), Some(4..=6));
         assert_eq!(map.around("src/lib.rs", 2), None);
         assert_eq!(
             map.without_users(),
-            [
-                "nobody uses lower/src/lib.rs:10 old: pub fn old() {",
-                "nobody uses upper/src/lib.rs:1 Shop: pub struct Shop;",
-                "only tests use upper/src/lib.rs:9 page: pub fn page(what: &dyn Shown) -> String {"
-            ]
+            json!({
+                "unused": [
+                    ["lower/src/lib.rs:10", "old", "pub fn old() {"],
+                    ["upper/src/lib.rs:1", "Shop", "pub struct Shop;"],
+                ],
+                "only_tested": [["upper/src/lib.rs:9", "page", "pub fn page(what: &dyn Shown) -> String {"]],
+            })
         );
+        assert_eq!(few(&(0..SHOWN + 2).collect::<Vec<_>>())[SHOWN], json!({"cut":2}));
         fs::remove_dir_all(around).unwrap();
     }
 
@@ -2547,9 +2578,12 @@ fn unrelated() { /* env!("CARGO_BIN_EXE_my-tool") */ }"#,
             git(folder, &["commit", "-q", "-m", "before"]);
             fs::write(folder.join("src/lib.rs"), now).unwrap();
         }
-        let wanted = "changed: fee
-code that it reaches: lower 1, upper 2; next to it: Shop::Shown::show
-tests that it reaches: upper 1; nearest tests: a_page_shows_the_fee\ntaken out: gone";
+        let wanted = json!({
+            "changed": ["fee"],
+            "code": {"repos":{"lower":1,"upper":2},"near":["Shop::Shown::show"]},
+            "tests": {"repos":{"upper":1},"near":["a_page_shows_the_fee"]},
+            "gone": ["gone"],
+        });
         let pending = map.answer("checks").unwrap();
         assert_eq!(pending["files"], json!(["lower/src/lib.rs"]));
         assert_eq!(pending["unindexed"], json!([]));
@@ -2558,10 +2592,10 @@ tests that it reaches: upper 1; nearest tests: a_page_shows_the_fee\ntaken out: 
         assert_eq!(map.changes("HEAD").unwrap(), wanted);
         fs::write(folders[0].join("src/lib.rs"), older.replace("fn old() {", "fn old()  {")).unwrap();
         fs::write(folders[1].join("src/lib.rs"), UPPER.replace("    page(&Shop);", "    page( &Shop);")).unwrap();
-        let wanted = "changed: old\nno test reaches: old\npromises that are new or others now: a_page_shows_the_fee";
+        let wanted = json!({"changed":["old"],"untested":["old"],"promises":["a_page_shows_the_fee"]});
         assert_eq!(map.changes("HEAD").unwrap(), wanted);
         folders.iter().for_each(|folder| _ = git(folder, &["checkout", "-q", "."]));
-        assert_eq!(map.changes("HEAD").unwrap(), "");
+        assert_eq!(map.changes("HEAD").unwrap(), json!({}));
         assert_eq!(map.answer("checks").unwrap()["checks"], json!([]));
         let mut session = Map { folders: map.folders.clone(), deferred: true, ..Map::default() };
         assert_eq!(session.answer("checks").unwrap(), map.answer("checks").unwrap());

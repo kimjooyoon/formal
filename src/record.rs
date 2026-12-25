@@ -3,7 +3,10 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::{Result, Verdict, rules, setup};
+use serde_json::{Value, json};
+
+use crate::fault::fault;
+use crate::{Result, rules, setup};
 
 const PLACE: usize = 32;
 const NAME: usize = 16;
@@ -76,7 +79,7 @@ impl Record {
 pub fn timed<T>(name: &str, folder: &Path, work: impl FnOnce() -> Result<T>) -> Result<T> {
     let start = Instant::now();
     let done = work();
-    let has_worked = done.as_ref().map_or_else(|error| error.is::<Verdict>(), |_| true);
+    let has_worked = done.as_ref().map_or_else(|error| error.is_answer, |_| true);
     record(name, folder, has_worked.then(|| start.elapsed().as_secs_f32()));
     done
 }
@@ -117,7 +120,7 @@ fn add(file: &File, name: &str, seconds: Option<f32>) -> Result<()> {
         None if records.len() < PLACES => records.len(),
         None => {
             let least = (1..PLACES).min_by(|a, b| records[*a].total().total_cmp(&records[*b].total()));
-            let least = least.ok_or("no place for a record")?;
+            let least = least.ok_or(fault!("no_place"))?;
             let mut others = records[0];
             others.join(&records[least]);
             write(0, &others)?;
@@ -133,10 +136,11 @@ fn all() -> Result<Vec<Record>> {
     if path.exists() { read(&open(&path)?) } else { Ok(Vec::new()) }
 }
 
-pub fn slower() -> Result<Vec<String>> {
+pub fn slower() -> Result<Vec<Value>> {
     let is_slower = |r: &&Record| r.worked as f32 >= 2.0 * RECENT && r.recent > 1.0 && r.recent > 2.0 * r.mean;
-    let line = |r: &Record| format!("{} has become slow: {:.1} s, and {:.1} s before", r.name(), r.recent, r.mean);
-    Ok(all()?.iter().filter(is_slower).map(line).collect())
+    let tenths = |seconds: f32| (f64::from(seconds) * 10.0).round() / 10.0;
+    let row = |r: &Record| json!({"call":r.name(),"seconds":tenths(r.recent),"before":tenths(r.mean)});
+    Ok(all()?.iter().filter(is_slower).map(row).collect())
 }
 
 #[cfg(test)]

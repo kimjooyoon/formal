@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
+use crate::fault::fault;
 use crate::{Result, digest, output, write};
 
 const KEPT: &str = "target/weaken-order";
@@ -55,9 +57,9 @@ fn usable(kept: &str, said: &str, toolchain: &str) -> Option<Vec<String>> {
     (kept.toolchain == toolchain && kept.tests == tests).then_some(kept.first)
 }
 
-pub fn keep(folder: &Path, all: &BTreeMap<usize, Vec<Ended>>, name: impl Fn(usize) -> String) -> Result<String> {
+pub fn keep(folder: &Path, all: &BTreeMap<usize, Vec<Ended>>, name: impl Fn(usize) -> String) -> Result<Value> {
     _ = fs::remove_file(KEPT);
-    let as_is = all.get(&0).ok_or("the tests didn't run")?;
+    let as_is = all.get(&0).ok_or(fault!("no_tests_ran"))?;
     let tried: Vec<_> = all.iter().filter(|(mistake, ended)| **mistake > 0 && !ended.is_empty()).collect();
     let mut seen = BTreeMap::new();
     for Ended { test, .. } in as_is {
@@ -75,7 +77,7 @@ pub fn keep(folder: &Path, all: &BTreeMap<usize, Vec<Ended>>, name: impl Fn(usiz
         seen.insert(test.clone(), (ms, tried.iter().map(|(_, ended)| of(ended)).collect::<String>()));
     }
     let first = represent(&seen);
-    let said = format!("ok: {} of {} tests first, by {} mistakes", first.len(), seen.len(), tried.len());
+    let said = json!({"ok":true,"first":first.len(),"tests":seen.len(),"mistakes":tried.len(),"kept":KEPT});
     let tests = listed(as_is.iter().cloned());
     let mistakes = tried.iter().map(|(mistake, _)| name(**mistake)).collect();
     let order = Order { toolchain: toolchain(folder)?, tests, first, mistakes, seen };

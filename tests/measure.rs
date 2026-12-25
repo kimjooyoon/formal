@@ -2,6 +2,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use serde_json::{Value, json};
+
 fn run(folder: &Path, program: &str, args: &[&str]) -> String {
     let output = Command::new(program).current_dir(folder).args(args).output().unwrap();
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -51,29 +53,30 @@ fn what_got_worse_is_seen() {
     commit(&here);
 
     let cache = format!("XDG_CACHE_HOME={}", around.join("cache").display());
-    let measure = || {
+    let measure = || -> Value {
         let args = [&*cache, env!("CARGO_BIN_EXE_formal"), "measure", "cost", "HEAD"];
-        run(&here, "env", &args).trim().to_string()
+        serde_json::from_str(&run(&here, "env", &args)).unwrap()
     };
-    assert_eq!(measure(), "cost: 10 ms, as before (10)");
+    let cost = |value: f64, is: &str, before: f64| json!({"metrics":[{"name":"cost","value":value,"unit":"ms","is":is,"before":before}]});
+    assert_eq!(measure(), cost(10.0, "same", 10.0));
     theirs(20);
-    assert_eq!(measure(), "cost: 20 ms, WORSE (10)", "the other one got worse");
+    assert_eq!(measure(), cost(20.0, "worse", 10.0), "the other one got worse");
     theirs(10);
     ours(10);
-    assert_eq!(measure(), "cost: 20 ms, WORSE (10)", "this one did");
+    assert_eq!(measure(), cost(20.0, "worse", 10.0), "this one did");
     commit(&here);
     ours(0);
-    assert_eq!(measure(), "cost: 10 ms, better (20)");
+    assert_eq!(measure(), cost(10.0, "better", 20.0));
     let fixture = |text: &str| {
         fs::write(here.join("src/lib.rs"), format!("#[test] #[ignore] fn cost() {{println!({text:?})}}")).unwrap()
     };
     fixture("measured wake 2 ms\nmeasured rss 40 bytes\nanswered q = yes\nanswered q = yes");
     commit(&here);
     fixture("measured wake 1500 us\nanswered q = yes");
-    assert_eq!(
-        measure(),
-        "wake: 1500 us, unit changed (2 ms)\nmetrics: 1 missing [rss (1)]\nanswers: 1 the same, 0 OTHERS, 0 new\nanswers: 1 missing [q (1)]"
-    );
+    let wake = json!({"name":"wake","value":1500.0,"unit":"us","is":"unit_changed","before":2.0,"before_unit":"ms"});
+    let gone = |name: &str| json!({"count":1,"first":{name:1}});
+    let answers = json!({"same":1,"others":0,"new":0,"missing":gone("q")});
+    assert_eq!(measure(), json!({"metrics":[wake],"missing":gone("rss"),"answers":answers}));
     let kept = fs::read_to_string(here.join("target/measures.jsonl")).unwrap();
     assert_eq!(kept.lines().count(), 5);
     let last: serde_json::Value = serde_json::from_str(kept.lines().last().unwrap()).unwrap();
@@ -95,17 +98,14 @@ fn what_got_worse_is_seen() {
     modes(800, 400, "yes");
     commit(&here);
     modes(400, 100, "yes");
-    assert_eq!(
-        measure(),
-        "rss: 400 KiB/group, better (800)\nrss shared: 100 KiB/group, better (400), 0.25 of alone (400)\nanswers: 2 the same, 0 OTHERS, 0 new"
-    );
-    modes(400, 100, "no");
     let said = measure();
-    assert!(
-        said.contains(
-            "rss shared: 100 KiB/group, not compared (400): other answers, not compared with alone: other answers"
-        ),
-        "{said}"
-    );
+    let verdicts = |said: &Value| [&said["metrics"][0]["is"], &said["metrics"][1]["is"]].map(Value::clone);
+    assert_eq!(verdicts(&said), ["better", "better"]);
+    assert_eq!(said["metrics"][1]["alone"], json!({"value":400.0,"ratio":0.25}));
+    assert_eq!(said["answers"], json!({"same":2,"others":0,"new":0}));
+    modes(400, 100, "no");
+    let shared = measure()["metrics"][1].take();
+    assert_eq!((&shared["is"], &shared["why"]), (&json!("not_compared"), &json!("other_answers")), "{shared}");
+    assert_eq!(shared["alone"], json!({"is":"not_compared","why":"other_answers"}));
     fs::remove_dir_all(&around).unwrap();
 }

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::Result;
+use crate::fault::{Fault, fault};
 
 // Of each file or program that a work reads, what stands in it.
 pub type Versions = BTreeMap<String, String>;
@@ -10,8 +11,8 @@ pub fn changed(before: &Versions, after: &Versions) -> Vec<String> {
     names.filter(|name| before.get(*name) != after.get(*name)).cloned().collect()
 }
 
-pub fn conflict(paths: &[String]) -> String {
-    format!("conflict {}", serde_json::json!({"changed":paths}))
+pub fn conflict(paths: &[String]) -> Fault {
+    fault!("conflict", "changed": paths)
 }
 
 // What a work finds is only true of what it read, so it is done again when that changed meanwhile.
@@ -30,7 +31,7 @@ pub fn steady<T>(
         }
         before = after;
     }
-    Err(conflict(&paths).into())
+    Err(conflict(&paths))
 }
 
 #[cfg(test)]
@@ -57,11 +58,10 @@ mod tests {
                 },
             )
             .map(|(_, seen)| seen)
-            .map_err(|e| e.to_string())
         };
         assert_eq!((run(0), works.get()), (Ok("1".into()), 1));
         assert_eq!((run(2), works.get()), (Ok("2 2".into()), 3));
-        assert_eq!((run(3), works.get()), (Err(r#"conflict {"changed":["b"]}"#.into()), 3));
+        assert_eq!((run(3), works.get()), (Err(conflict(&["b".into()])), 3));
         files.borrow_mut().insert("b".into(), "bad".into());
         assert_eq!((run(1), works.get()), (Ok("1 1".into()), 2), "an error about what is gone");
         files.borrow_mut().insert("b".into(), "bad".into());

@@ -69,12 +69,12 @@ impl Place {
         self.git(&["commit", "-q", "-m", "a change"]);
     }
 
-    fn weaken(&self, args: &[&str]) -> String {
+    fn weaken(&self, args: &[&str]) -> serde_json::Value {
         let path = format!("{}:{}", self.0.join("bin").display(), env::var("PATH").unwrap());
         let mut call = Command::new(env!("CARGO_BIN_EXE_formal"));
         call.current_dir(self.here()).env("PATH", path).env("XDG_CACHE_HOME", self.0.join("cache"));
         let done = call.env_remove("FORMAL_ROOT").arg("weaken").args(args).output().unwrap();
-        String::from_utf8_lossy(&done.stdout).trim().to_string()
+        serde_json::from_slice(&done.stdout).unwrap()
     }
 
     fn calls(&self) -> usize {
@@ -163,7 +163,8 @@ fn example(place: &Place, wait: u32) -> u128 {
     edit(place, KNOWN, "c", "d");
     let start = Instant::now();
     let calibrated = place.weaken(&["calibrate", "HEAD~1"]);
-    assert_eq!(calibrated, format!("ok: {KNOWN} of {} tests first, by {KNOWN} mistakes", 60 + 2 * FUNCTIONS));
+    let count = |name: &str| calibrated[name].as_u64().unwrap() as usize;
+    assert_eq!((count("first"), count("tests"), count("mistakes")), (KNOWN, 60 + 2 * FUNCTIONS, KNOWN));
     let calibration = start.elapsed().as_millis();
     edit(place, KNOWN, "d", "e");
     edit(place, FUNCTIONS, "c", "e");
@@ -189,7 +190,8 @@ fn what_the_first_tests_miss_all_tests_judge() {
 
     let is_ordered = || place.here().join("target/weaken/target/said-0-first").exists();
     let missed = place.weaken(&["since", "HEAD~2"]);
-    assert!(is_ordered() && missed.starts_with("error: 1 of 6\n"), "{missed}");
+    assert!(is_ordered() && missed["error"] == "not_noticed" && missed["tried"] == 6, "{missed}");
+    assert_eq!(missed["missed"].as_array().unwrap().len(), 1, "{missed}");
     let runs = place.runs();
     let is_whole = |mistake: usize| place.here().join(format!("target/weaken/target/said-{mistake}")).exists();
     assert_eq!((0..=FUNCTIONS).filter(|mistake| is_whole(*mistake)).count(), 1 + FUNCTIONS - KNOWN);
@@ -249,7 +251,7 @@ fn compare(name: &str, place: &Place, since: &str, rounds: usize, calibration: u
     println!("measured weaken.{name}.calibration {calibration} ms");
     let others = verdicts.iter().filter(|verdict| **verdict != verdicts[0]).count();
     println!("measured weaken.{name}.others {others} verdicts");
-    println!("answered weaken.{name} = {}", verdicts[0].replace('\n', "; "));
+    println!("answered weaken.{name} = {}", verdicts[0]);
 }
 
 #[test]
@@ -277,7 +279,7 @@ fn weaken_order_here() {
     let start = Instant::now();
     let shown = place.weaken(&["calibrate", "HEAD~1"]);
     let calibration = start.elapsed().as_millis();
-    assert!(shown.starts_with("ok: "), "{shown}");
+    assert_eq!(shown["ok"], true, "{shown}");
     println!("answered weaken.here.calibration = {shown}");
     place.git(&["checkout", "-q", "-B", "main", judged]);
     compare("here", &place, calibrated, 5, calibration);

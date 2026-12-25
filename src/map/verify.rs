@@ -1,4 +1,5 @@
 use super::{CommandLine, Map};
+use crate::fault::{At, fault};
 use crate::{Result, digest, git, measure, ship};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -8,7 +9,7 @@ use std::time::Instant;
 pub(super) const TESTS: [&str; 5] = ["cargo", "test", "--locked", "--workspace", "--all-targets"];
 
 impl Map {
-    pub(crate) fn verify_all(mut self, extra: &[&str]) -> Result<String> {
+    pub(crate) fn verify_all(mut self, extra: &[&str]) -> Result<Value> {
         let parent = Path::new("..").canonicalize()?;
         for &name in extra {
             let folder = parent.join(name).canonicalize()?;
@@ -17,7 +18,7 @@ impl Map {
                 || !folder.join(".git").is_dir()
                 || !folder.join("Cargo.toml").is_file()
             {
-                return Err(format!("expected a sibling Cargo repository: {name}").into());
+                return Err(fault!("not_a_sibling", "name": name));
             }
             self.folders.insert(name.to_string(), folder);
         }
@@ -42,10 +43,10 @@ impl Map {
                 measurements.push(execute(&self.folders[repo], &CommandLine { repo, argv, exact: names.len() }, None)?);
             }
         }
-        Ok(json!({"scope":"all","checks":checks,"measurements":measurements}).to_string())
+        Ok(json!({"scope":"all","checks":checks,"measurements":measurements}))
     }
 
-    pub(crate) fn verify(mut self) -> Result<String> {
+    pub(crate) fn verify(mut self) -> Result<Value> {
         let folders = self.folders.clone();
         let plan = self.pending()?;
         let full = plan.unindexed.as_ref().is_some_and(|files| !files.is_empty());
@@ -58,21 +59,22 @@ impl Map {
                 let expected =
                     jobs.iter().find(|j| j.repo == check.repo).map_or(&[][..], |j| &j.argv[j.argv.len() - j.exact..]);
                 if found != expected {
-                    return Err(format!("{}: measurement mismatch, planned {expected:?}, discovered {found:?}. Run cargo formal verify --all",check.repo).into());
+                    let fault = fault!("other_measurements", "repo": check.repo, "planned": expected, "found": found);
+                    return Err(fault.next(&["verify", "--all"]));
                 }
             }
             Ok(report)
         })?;
         let measurements = jobs.iter().map(|job| execute(&folders[job.repo], job, None)).collect::<Result<Vec<_>>>()?;
-        Ok(json!({"files":plan.files,"checks":checks,"measurements":measurements}).to_string())
+        Ok(json!({"files":plan.files,"checks":checks,"measurements":measurements}))
     }
 }
 
 fn execute(folder: &Path, job: &CommandLine<'_>, discover: Option<&mut Vec<String>>) -> Result<Value> {
-    let (program, args) = job.argv.split_first().ok_or("empty check")?;
+    let (program, args) = job.argv.split_first().ok_or(fault!("empty_check"))?;
     let exact = &args[args.len() - job.exact..];
     if exact.iter().any(|name| name.starts_with('-')) {
-        return Err("invalid measurement name".into());
+        return Err(fault!("bad_measurement_name", "names": exact));
     }
     let start = Instant::now();
     let output = Command::new(program).current_dir(folder).args(args).output()?;
@@ -81,11 +83,12 @@ fn execute(folder: &Path, job: &CommandLine<'_>, discover: Option<&mut Vec<Strin
         let failed: Vec<_> = stdout.lines().filter(|line| line.ends_with(" ... FAILED")).take(8).collect();
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail = &stderr[stderr.ceil_char_boundary(stderr.len().saturating_sub(1024))..];
-        return Err(format!("{} {:?} {} {failed:?} {tail}", job.repo, job.argv, output.status).into());
+        return Err(fault!("cargo", "repo": job.repo, "argv": job.argv, "exit": output.status.code(),
+            "failed": failed, "said": tail));
     }
-    let mut report = summarize(&stdout, exact).map_err(|e| format!("{}: {e}", job.repo))?;
+    let mut report = summarize(&stdout, exact).at("repo", job.repo)?;
     if let Some(names) = discover {
-        let (found, count) = measurement_names(&stdout).map_err(|e| format!("{}: {e}", job.repo))?;
+        let (found, count) = measurement_names(&stdout).at("repo", job.repo)?;
         *names = found;
         report["ignored"] = json!(count);
     }
@@ -112,7 +115,7 @@ fn measurement_names(out: &str) -> Result<(Vec<String>, usize)> {
         if let Some(previous) = ignored.insert(name, marked)
             && (previous || marked)
         {
-            return Err(format!("ambiguous measurement: {name}").into());
+            return Err(fault!("ambiguous", "name": name));
         }
     }
     Ok((ignored.into_iter().filter(|(_, marked)| *marked).map(|(name, _)| name.into()).collect(), count))
@@ -126,7 +129,7 @@ fn summarize(out: &str, exact: &[&str]) -> Result<Value> {
     let mut under = None;
     for line in out.lines() {
         if let Some(summary) = line.strip_prefix("test result: ok. ") {
-            passed += summary.split_once(" passed;").ok_or("invalid test summary")?.0.parse::<usize>()?;
+            passed += summary.split_once(" passed;").ok_or(fault!("bad_summary", "line": line))?.0.parse::<usize>()?;
         }
         if !exact.is_empty() {
             let (test, payload) = measure::payload(line);
@@ -136,8 +139,8 @@ fn summarize(out: &str, exact: &[&str]) -> Result<Value> {
             }
             under = measure::conditions(payload).or(under);
             if payload.starts_with("measured ") {
-                let metric =
-                    measure::metric::<f64>(payload).filter(|m| m.1.is_finite()).ok_or("invalid measurement")?;
+                let metric = measure::metric::<f64>(payload).filter(|m| m.1.is_finite());
+                let metric = metric.ok_or(fault!("bad_measurement", "line": payload))?;
                 let mut metric = json!(metric);
                 if let (Some(under), Some(metric)) = (&under, metric.as_array_mut()) {
                     metric.push(json!(under));
@@ -148,10 +151,10 @@ fn summarize(out: &str, exact: &[&str]) -> Result<Value> {
         }
     }
     if !missing.is_empty() || passed < exact.len() {
-        return Err(format!("expected {exact:?}, missing {missing:?}, passed {passed}").into());
+        return Err(fault!("tests_missing", "wanted": exact, "missing": missing, "passed": passed));
     }
     if passed == 0 {
-        return Err("no tests passed".into());
+        return Err(fault!("no_tests_passed"));
     }
     let mut report = json!({"passed":passed});
     if !exact.is_empty() {
@@ -224,8 +227,7 @@ fn workspace_verification_runs_locked_checks_before_measurements() {
         map.users.push(Default::default());
         map
     };
-    let clean = workspace().verify().unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&clean).unwrap(), json!({"checks":[],"files":[],"measurements":[]}));
+    assert_eq!(workspace().verify().unwrap(), json!({"checks":[],"files":[],"measurements":[]}));
     write(&folder.join("Cargo.toml"), "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n[workspace]\nmembers=['member']\ndefault-members=['.']\n")
         .unwrap();
     write(&folder.join("member/Cargo.toml"), "[package]\nname='member'\nversion='0.1.0'\nedition='2024'\n").unwrap();
@@ -262,9 +264,9 @@ fn workspace_verification_runs_locked_checks_before_measurements() {
         ),
     )
     .unwrap();
-    assert!(incomplete.verify().unwrap_err().to_string().contains("measurement mismatch"));
+    assert!(incomplete.verify().unwrap_err().is("other_measurements"));
     assert!(!folder.join("ran").exists());
-    let result: Value = serde_json::from_str(&run("").unwrap()).unwrap();
+    let result = run("").unwrap();
     assert!(folder.join("ran").is_file());
     assert_eq!(result["checks"][0]["passed"], 2);
     assert_eq!(result["measurements"][0]["exact"], json!(["rate"]));
@@ -275,7 +277,7 @@ fn workspace_verification_runs_locked_checks_before_measurements() {
     std::fs::remove_file(folder.join("ran")).unwrap();
     git(&folder, &["add", "Cargo.toml"]).unwrap();
     git(&folder, &["-c", "user.name=a", "-c", "user.email=a@localhost", "commit", "-q", "-m", "a"]).unwrap();
-    let all: Value = serde_json::from_str(&workspace().verify_all(&[]).unwrap()).unwrap();
+    let all = workspace().verify_all(&[]).unwrap();
     assert_eq!(all["scope"], "all");
     assert_eq!(all["checks"][0]["passed"], 2);
     assert_eq!(all["checks"][0]["ignored"], 1);

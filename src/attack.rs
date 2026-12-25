@@ -6,11 +6,15 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
+use serde_json::{Value, json};
+
+use crate::fault::{At, Fault, fault, text_of};
 use crate::map::Map;
 use crate::order::{self, Ended};
-use crate::{Result, Scratch, Verdict, cargo, digest, is_kept, near, ship, switch, tracked, write};
+use crate::{Result, Scratch, cargo, digest, is_kept, near, ship, switch, tracked, write};
 
 const ATTACKS: &str = "spec/attacks.txt";
+const FORMS: [&str; 3] = ["attack FILE: NAME", "- OLD", "+ NEW"];
 
 #[derive(Default)]
 pub struct Attack {
@@ -32,7 +36,7 @@ impl Attack {
             return Ok(format!("{text}\n{new}\n"));
         }
         if !text.contains(&old) || old == new {
-            return Err(format!("{}: {} doesn't have the text to replace", self.name, self.file).into());
+            return Err(fault!("stale_attack", "attack": self.name, "file": self.file));
         }
         Ok(text.replacen(&old, &new, 1))
     }
@@ -49,7 +53,7 @@ pub fn parse(text: &str) -> Result<Vec<Attack>> {
                 "-" => attack.old.push(text.into()),
                 "+" => attack.new.push(text.into()),
                 "" if text.trim().is_empty() => {}
-                _ => return Err(format!("what is this? {line}").into()),
+                _ => return Err(fault!("bad_line", "line": line, "forms": FORMS)),
             }
         }
     }
@@ -78,15 +82,21 @@ fn state(files: &[(String, Vec<u8>)], attacks: &[Attack]) -> String {
     digest(seen.collect::<Vec<_>>())
 }
 
-fn judged(attack: &Attack, (passed, why): &switch::Outcome) -> Option<(bool, Option<String>)> {
-    let name = &attack.name;
+#[derive(Debug, PartialEq)]
+enum Said {
+    Missed,
+    Untested,
+    Noticed,
+}
+
+// None for a made mistake that doesn't compile.
+fn judged(attack: &Attack, (passed, why): &switch::Outcome) -> Option<Said> {
     let is_broken = !passed && why.starts_with("error") && !why.contains("test failed");
     match (attack.at.is_some(), *passed) {
         (true, _) if is_broken => None,
-        (_, true) => Some((true, Some(format!("{name}: NOT noticed")))),
-        (true, false) => Some((false, None)),
-        (false, false) if is_broken => Some((true, Some(format!("{name}: NOT tested, {why}")))),
-        (false, false) => Some((false, Some(format!("{name}: {why}")))),
+        (_, true) => Some(Said::Missed),
+        (false, false) if is_broken => Some(Said::Untested),
+        _ => Some(Said::Noticed),
     }
 }
 
@@ -97,19 +107,19 @@ fn cause(said: &str) -> String {
     place.map_or_else(|| error.into(), |place| format!("{error} at {place}"))
 }
 
-fn stale(attacks: &[Attack]) -> Vec<String> {
+fn stale(attacks: &[Attack]) -> Vec<Fault> {
     let written = attacks.iter().filter(|attack| attack.at.is_none());
     let wrong = written.filter_map(|attack| {
-        let text = fs::read_to_string(&attack.file).map_err(|e| format!("{}: {}: {e}", attack.name, attack.file));
-        text.and_then(|text| attack.apply(&text).map_err(|e| e.to_string())).err()
+        let text = text_of(&attack.file).at("attack", &attack.name);
+        text.and_then(|text| attack.apply(&text)).err()
     });
     wrong.collect()
 }
 
-pub fn weaken_as(name: &str, text: &str) -> Result<String> {
-    let attacks = parse(text)?;
+pub fn weaken_as(name: &str, text: &str) -> Result<Value> {
+    let attacks = parse(text).at("in", name)?;
     if attacks.is_empty() {
-        return Err(format!("{name}: no line `attack FILE: NAME`, with `- OLD` and `+ NEW` lines after it").into());
+        return Err(fault!("no_attacks", "in": name, "forms": FORMS));
     }
     weaken(&attacks)
 }
@@ -214,7 +224,7 @@ fn in_order(first: &[String], run: &dyn Fn(&[String]) -> Result<switch::Outcome>
     run(&[])
 }
 
-pub fn calibrate(attacks: &[Attack]) -> Result<String> {
+pub fn calibrate(attacks: &[Attack]) -> Result<Value> {
     let tests = tried(attacks, true)?.1;
     let ended = tests.into_iter().flat_map(|all| all.into_inner().expect("no panic")).collect();
     order::keep(Path::new("target/weaken"), &ended, |mistake| attacks[mistake - 1].name.clone())
@@ -224,11 +234,11 @@ type Tried = (Vec<switch::Outcome>, Option<Mutex<BTreeMap<usize, Vec<Ended>>>>);
 
 fn tried(attacks: &[Attack], is_whole: bool) -> Result<Tried> {
     if attacks.is_empty() {
-        return Err("no changed code to weaken".into());
+        return Err(fault!("nothing_changed"));
     }
     let stale = stale(attacks);
     if !stale.is_empty() {
-        return Err(stale.join("\n").into());
+        return Err(Fault::all(stale));
     }
     let copy = Path::new("target/weaken");
     let put = |file: &str, text: &[u8]| -> Result<()> {
@@ -257,10 +267,10 @@ fn tried(attacks: &[Attack], is_whole: bool) -> Result<Tried> {
     };
     let alone: Vec<_> = attacks.iter().enumerate().filter(|(at, _)| !results.contains_key(at)).collect();
     if let (false, why) = if alone.is_empty() { (true, String::new()) } else { test(0)? } {
-        return Err(format!("the tests fail as the code is: {why}").into());
+        return Err(fault!("tests_fail_already", "said": why));
     }
     for (at, attack) in alone {
-        let text = fs::read_to_string(&attack.file).map_err(|e| format!("{}: {e}", attack.file))?;
+        let text = text_of(&attack.file)?;
         put(&attack.file, attack.apply(&text)?.as_bytes())?;
         let result = test(at + 1);
         put(&attack.file, text.as_bytes())?;
@@ -269,29 +279,40 @@ fn tried(attacks: &[Attack], is_whole: bool) -> Result<Tried> {
     Ok((results.into_values().collect(), tests.ended))
 }
 
-pub fn weaken(attacks: &[Attack]) -> Result<String> {
+pub fn weaken(attacks: &[Attack]) -> Result<Value> {
     if attacks.is_empty() {
-        return Ok("ok: no changed code to weaken".into());
+        return Ok(json!({"ok":true,"tried":0}));
     }
-    let (mut lines, mut missed, mut skipped) = (Vec::new(), 0, 0);
-    for (attack, result) in attacks.iter().zip(tried(attacks, false)?.0) {
-        match judged(attack, &result) {
-            None => skipped += 1,
-            Some((is_missed, line)) => {
-                missed += usize::from(is_missed);
-                lines.extend(line);
-            }
+    let results = tried(attacks, false)?.0;
+    let (mut tried, mut missed, mut untested, mut by) = (0, Vec::new(), json!({}), json!({}));
+    for (attack, result) in attacks.iter().zip(results) {
+        let said = judged(attack, &result);
+        tried += usize::from(said.is_some());
+        match said {
+            Some(Said::Missed) => missed.push(&attack.name),
+            Some(Said::Untested) => untested[&attack.name] = result.1.into(),
+            // Who has written a mistake asks which test it is that notices it.
+            Some(Said::Noticed) if attack.at.is_none() => by[&attack.name] = result.1.into(),
+            _ => {}
         }
     }
-    let (lines, tried) = (lines.join("\n"), attacks.len() - skipped);
-    if missed == 0 {
-        Ok(format!("ok: {tried} noticed\n{lines}"))
-    } else {
-        Err(Box::new(Verdict(format!("{missed} of {tried}\n{lines}"))))
+    let mut said = json!({"tried":tried});
+    if by != json!({}) {
+        said["noticed_by"] = by;
     }
+    if missed.is_empty() && untested == json!({}) {
+        said["ok"] = true.into();
+        return Ok(said);
+    }
+    said["error"] = "not_noticed".into();
+    said["missed"] = missed.into_iter().map(String::as_str).collect();
+    if untested != json!({}) {
+        said["untested"] = untested;
+    }
+    Err(Fault::new(said).answer())
 }
 
-pub fn attack() -> Result<String> {
+pub fn attack() -> Result<Value> {
     let copies = std::env::current_dir()?.join("target/attack");
     if copies.exists() {
         fs::remove_dir_all(&copies)?;
@@ -299,22 +320,25 @@ pub fn attack() -> Result<String> {
     let files = tracked(Path::new("."))?.into_iter().map(|file| Ok((file.clone(), fs::read(file)?)));
     let files = files.collect::<Result<Vec<_>>>()?;
 
-    let attacks = parse(&fs::read_to_string(ATTACKS).map_err(|e| format!("{ATTACKS}: {e}"))?)?;
+    let attacks = text_of(ATTACKS).and_then(|text| parse(&text).at("in", ATTACKS))?;
     let caught_at = Path::new("target/attacked");
     let state = digest((fs::read(std::env::current_exe()?)?, state(&files, &attacks)));
     if is_kept(caught_at, || Ok(state.clone())) {
-        return Ok("ok".into());
+        return Ok(json!({"ok":true}));
     }
 
     let before = check(&copies.join("none"), &files)?;
     if !before.status.success() {
-        let why = String::from_utf8_lossy(&before.stdout);
-        return Err(format!("the specifications don't hold as they are\n{}", why.trim_end()).into());
+        let why = Fault::read(&String::from_utf8_lossy(&before.stdout));
+        return Err(fault!("specs_fail_already", "why": why.said));
     }
     let is_caught = |at: usize| -> Result<bool> {
         let attack: &Attack = &attacks[at];
         let mut files = files.clone();
-        let (_, text) = files.iter_mut().find(|(file, _)| *file == attack.file).ok_or(format!("no {}", attack.file))?;
+        let (_, text) = files
+            .iter_mut()
+            .find(|(file, _)| *file == attack.file)
+            .ok_or_else(|| fault!("no_file", "file": attack.file, "attack": attack.name))?;
         *text = attack.apply(std::str::from_utf8(text)?)?.into_bytes();
         Ok(!check(&copies.join(at.to_string()), &files)?.status.success())
     };
@@ -324,9 +348,9 @@ pub fn attack() -> Result<String> {
     let missed: Vec<&str> = missed.collect();
     if missed.is_empty() {
         fs::write(caught_at, state)?;
-        return Ok(format!("ok: {} caught", attacks.len()));
+        return Ok(json!({"ok":true,"caught":attacks.len()}));
     }
-    Err(format!("{} attacks got through: {}", missed.len(), missed.join(", ")).into())
+    Err(fault!("not_caught", "missed": missed, "of": attacks.len()))
 }
 
 #[cfg(test)]
@@ -337,12 +361,11 @@ mod tests {
     fn each_attack_gets_its_verdict() {
         let written = Attack { name: "a".into(), ..Attack::default() };
         let made = Attack { name: "a".into(), at: Some((0, String::new())), ..Attack::default() };
-        let said = |line: &str| Some(line.to_string());
         for (passed, why, of_written, of_made) in [
-            (true, "", Some((true, said("a: NOT noticed"))), Some((true, said("a: NOT noticed")))),
-            (false, "tests::b", Some((false, said("a: tests::b"))), Some((false, None))),
-            (false, "error[E1]: x", Some((true, said("a: NOT tested, error[E1]: x"))), None),
-            (false, "error: test failed", Some((false, said("a: error: test failed"))), Some((false, None))),
+            (true, "", Some(Said::Missed), Some(Said::Missed)),
+            (false, "tests::b", Some(Said::Noticed), Some(Said::Noticed)),
+            (false, "error[E1]: x", Some(Said::Untested), None),
+            (false, "error: test failed", Some(Said::Noticed), Some(Said::Noticed)),
         ] {
             let result = (passed, why.to_string());
             assert_eq!((judged(&written, &result), judged(&made, &result)), (of_written, of_made), "{why}");
@@ -356,7 +379,7 @@ mod tests {
                 Ok((noticed.is_empty() || !is_run, noticed.to_string()))
             };
             let result = in_order(&first, &run).unwrap();
-            assert_eq!(judged(&made, &result).unwrap().0, noticed.is_empty(), "{noticed}");
+            assert_eq!(judged(&made, &result) == Some(Said::Missed), noticed.is_empty(), "{noticed}");
             assert_eq!(asked.take(), [1, 0][..runs]);
         }
     }

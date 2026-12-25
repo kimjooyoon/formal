@@ -9,6 +9,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::fault::{Fault, fault};
 use crate::{Result, Scratch, blank, digest, git, output, rules, setup, ship, tasks, worktree, write};
 
 const LOOK: &str = "look";
@@ -29,7 +30,7 @@ pub struct Subject {
 
 pub struct Verdict {
     pub is_solved: bool,
-    pub said: String,
+    pub said: Value,
     // What was judged: the same again is no other try.
     pub of: String,
 }
@@ -66,11 +67,11 @@ impl Subject {
         let around = home.join(case);
         let name = match name {
             Some(name) => worktree::check_name(name).map(|()| name.to_string())?,
-            None => (1..).map(|n: u32| n.to_string()).find(|n| !around.join(n).exists()).ok_or("no number")?,
+            None => (1..).map(|n: u32| n.to_string()).find(|n| !around.join(n).exists()).ok_or(fault!("no_number"))?,
         };
         let subject = Subject { run: format!("{case}/{name}"), folder: around.join(name) };
         if subject.folder.exists() {
-            return Err(format!("{} is there already\nnext: another SUBJECT", subject.run).into());
+            return Err(fault!("exists", "run": subject.run));
         }
         put(&subject.repo()).and_then(|()| subject.equip(kinds)).inspect_err(|_| {
             _ = fs::remove_dir_all(&subject.folder);
@@ -94,7 +95,7 @@ impl Subject {
     fn find(run: &str) -> Result<Subject> {
         let folder = home()?.join(run);
         if !folder.join(CALLS).is_file() || run.contains("..") {
-            return Err(format!("no trial {run}").into());
+            return Err(no_trial(run));
         }
         Ok(Subject { run: run.into(), folder })
     }
@@ -111,8 +112,10 @@ impl Subject {
         format!("{} trial ask", self.file(LOOK).display())
     }
 
-    pub fn judge(&self) -> String {
-        format!("judge: cargo formal trial judge {}", self.run)
+    // What the agent under trial is told, word by word, and how to judge what it did.
+    pub fn brief(&self, words: String) -> Value {
+        let judge = json!({"argv":["cargo","formal","trial","judge",self.run]});
+        json!({"run":self.run,"brief":words,"_links":{"judge":judge}})
     }
 
     // All that it changed, also in new files.
@@ -132,7 +135,7 @@ impl Subject {
         Ok(last.and_then(|last| last.duration_since(start).ok()).unwrap_or_default().as_secs())
     }
 
-    fn judged(&self, verdict: Verdict) -> Result<String> {
+    fn judged(&self, verdict: Verdict) -> Result<Value> {
         let said = String::from_utf8_lossy(&fs::read(self.file(CALLS))?).into_owned();
         let (calls, errors) = read(&said);
         let turns = said.lines().filter(|line| *line == TURN).count();
@@ -143,18 +146,9 @@ impl Subject {
             let lines = tries.iter().map(serde_json::to_string).collect::<std::result::Result<Vec<_>, _>>()?;
             write(&self.file(TRIES), lines.join("\n"))?;
         }
-        let word = |is_solved| if is_solved { "solved" } else { "failed" };
-        Ok(format!(
-            "{}: {}: {}, try {}, first try {}, {calls} calls in {turns} turns, {} errors, {} bytes, {} s",
-            self.run,
-            word(verdict.is_solved),
-            verdict.said,
-            tries.len(),
-            word(tries[0].solved),
-            errors,
-            said.len(),
-            self.seconds()?
-        ))
+        Ok(json!({"run":self.run,"solved":verdict.is_solved,"said":verdict.said,"try":tries.len(),
+            "solved_first":tries[0].solved,"calls":calls,"turns":turns,"errors":errors,"bytes":said.len(),
+            "seconds":self.seconds()?}))
     }
 
     fn tries(&self) -> Vec<Try> {
@@ -169,29 +163,30 @@ fn read(said: &str) -> (usize, usize) {
     (starting("> "), starting("error: "))
 }
 
-pub fn judge(runs: &[&str]) -> Result<String> {
-    let _held = ship::wait_for(&home()?.join("judge.lock"), "another judge")?;
+fn no_trial(run: &str) -> Fault {
+    fault!("no_trial", "run": run)
+}
+
+pub fn judge(runs: &[&str]) -> Result<Value> {
+    let _held = ship::wait_for(&home()?.join("judge.lock"), "judge")?;
     let judged = |run: &&str| {
         let subject = Subject::find(run)?;
         let verdict = match run.split('/').collect::<Vec<_>>()[..] {
             ["blank", case, _] => blank::judge(case, &subject),
             ["plan", task, _, _] => tasks::judge_plan(task, &subject),
             ["edit", task, _, _] => tasks::judge_edit(task, &subject),
-            _ => Err(format!("no trial {run}").into()),
+            _ => Err(no_trial(run)),
         };
         subject.judged(verdict?)
     };
-    Ok(runs.iter().map(judged).collect::<Result<Vec<_>>>()?.join("\n"))
+    runs.iter().map(judged).collect()
 }
 
 // A void run is kept and can be judged, but the arms don't count it. All runs are there, or none is marked.
-pub fn void(runs: &[&str]) -> Result<String> {
+pub fn void(runs: &[&str]) -> Result<Value> {
     let subjects = runs.iter().map(|run| Subject::find(run)).collect::<Result<Vec<_>>>()?;
-    let marked = |subject: Subject| {
-        write(&subject.file(VOID), "")?;
-        Ok(format!("{}: void", subject.run))
-    };
-    Ok(subjects.into_iter().map(marked).collect::<Result<Vec<_>>>()?.join("\n"))
+    subjects.iter().try_for_each(|subject| write(&subject.file(VOID), ""))?;
+    Ok(json!({"void":runs}))
 }
 
 // Where patches of copies of this commit are tried, one after another.
@@ -208,7 +203,7 @@ struct Sum {
 }
 
 // What the first tries of each arm came to, over the tasks that both arms have.
-pub fn arms(kind: &str, arms: [&str; 2], tasks: &[&str]) -> Result<String> {
+pub fn arms(kind: &str, arms: [&str; 2], tasks: &[&str]) -> Result<Value> {
     let home = home()?;
     let mut void = 0;
     let mut of = |task: &str, arm: &str| {
@@ -223,22 +218,20 @@ pub fn arms(kind: &str, arms: [&str; 2], tasks: &[&str]) -> Result<String> {
         }
         sum
     };
-    let (mut sums, mut lines) = ([Sum::default(); 2], Vec::new());
+    let (mut sums, mut subjects) = ([Sum::default(); 2], json!({}));
     for task in tasks {
         let both = arms.map(|arm| of(task, arm));
         if both.iter().all(|sum| sum.subjects > 0) {
             sums = [add(sums[0], both[0]), add(sums[1], both[1])];
         }
-        lines.push(format!("{task}: {} and {} subjects", both[0].subjects, both[1].subjects));
+        subjects[task] = json!(both.map(|sum| sum.subjects));
     }
-    for (arm, Sum { solved, subjects, calls, bytes }) in arms.iter().zip(sums) {
-        lines.push(format!("{arm}: {solved} of {subjects} solved at first, {calls} calls, {bytes} bytes"));
-    }
-    if void > 0 {
-        lines.push(format!("left out: {void} void runs"));
-    }
-    lines.push(format!("choose: {}", if is_chosen(sums) { arms[1] } else { arms[0] }));
-    Ok(lines.join("\n"))
+    let row = |(arm, sum): (&&str, Sum)| {
+        let Sum { solved, subjects, calls, bytes } = sum;
+        json!({"arm":arm,"solved_first":solved,"subjects":subjects,"calls":calls,"bytes":bytes})
+    };
+    let rows: Vec<Value> = arms.iter().zip(sums).map(row).collect();
+    Ok(json!({"subjects":subjects,"arms":rows,"void":void,"choose":arms[usize::from(is_chosen(sums))]}))
 }
 
 fn add(a: Sum, b: Sum) -> Sum {
@@ -294,19 +287,20 @@ pub fn diff(folder: &Path, of: &[&str]) -> Result<String> {
     let mut command = Command::new("git");
     let done = command.arg("-C").arg(folder).args(["diff", "--no-color", "--no-ext-diff"]).args(of).output()?;
     if !done.status.success() {
-        return Err(String::from_utf8_lossy(&done.stderr).trim().into());
+        return Err(crate::command_error(&command, String::from_utf8_lossy(&done.stderr).trim()));
     }
     Ok(String::from_utf8(done.stdout)?)
 }
 
 // Why the patch can't be applied, if so.
-pub fn apply(folder: &Path, patch: &str) -> Result<Option<String>> {
+pub fn apply(folder: &Path, patch: &str) -> Result<Option<Value>> {
     if patch.trim().is_empty() {
         return Ok(None);
     }
     write(&folder.join("target/patch"), patch)?;
     let done = git(folder, &["apply", "target/patch"]);
-    Ok(done.err().map(|error| format!("rejected: {}", error.to_string().lines().last().unwrap_or_default())))
+    let last = |fault: Fault| fault.said["said"].as_str().and_then(|said| said.lines().last()).map(str::to_string);
+    Ok(done.err().map(|fault| json!({"rejected":"patch","said":last(fault)})))
 }
 
 const TURN: &str = "# turn";
@@ -320,7 +314,7 @@ pub fn call(args: &[&str]) -> Option<ExitCode> {
         _ => return None,
     };
     Some(done.unwrap_or_else(|error| {
-        println!("error: {error}");
+        println!("{error}");
         ExitCode::FAILURE
     }))
 }
@@ -332,7 +326,7 @@ fn recorded(look: &Path, program: &Path, args: &[&str]) -> Result<ExitCode> {
         return Err(command.exec().into());
     }
     let at = |file: &str| look.with_file_name(file);
-    let calls = File::options().append(true).open(at(CALLS)).map_err(|_| "no trial here")?;
+    let calls = File::options().append(true).open(at(CALLS)).map_err(|_| fault!("no_trial_here"))?;
     let kinds = fs::read_to_string(at(KINDS))?;
     command.env(NESTED, "1").env("XDG_CACHE_HOME", at("cache")).stdout(Stdio::piped());
     if args == ["query", "-"] {
@@ -340,7 +334,7 @@ fn recorded(look: &Path, program: &Path, args: &[&str]) -> Result<ExitCode> {
     }
     let mut child = command.spawn()?;
     let mut said = String::new();
-    let mut lines = BufReader::new(child.stdout.take().ok_or("no output")?);
+    let mut lines = BufReader::new(child.stdout.take().ok_or(fault!("no_pipe"))?);
     let mut line = Vec::new();
     while lines.read_until(b'\n', &mut line)? > 0 {
         std::io::stdout().write_all(&line)?;
@@ -376,8 +370,8 @@ fn session(
     mut to: impl Write,
 ) -> Result<ExitCode> {
     let mut child = command.stdin(Stdio::piped()).spawn()?;
-    let mut asked = child.stdin.take().ok_or("no input")?;
-    let mut answers = BufReader::new(child.stdout.take().ok_or("no output")?);
+    let mut asked = child.stdin.take().ok_or(fault!("no_pipe"))?;
+    let mut answers = BufReader::new(child.stdout.take().ok_or(fault!("no_pipe"))?);
     calls.write_all(format!("{TURN}\n").as_bytes())?;
     for line in input.lines() {
         let line = line?;
@@ -387,11 +381,12 @@ fn session(
             _ = writeln!(asked, "{line}");
             answers.read_line(&mut answer)?;
         } else {
-            answer = json!({"error": format!("{kind}: not in this trial, only {kinds}")}).to_string() + "\n";
+            let only: Vec<&str> = kinds.split(' ').collect();
+            answer = fault!("not_in_this_trial", "asked": kind, "only": only).to_string() + "\n";
         }
         let kept = match answer.as_str() {
             "" => "error: no answer\n".into(),
-            answer if answer.starts_with("{\"error\"") => format!("error: {answer}"),
+            answer if is_error(answer) => format!("error: {answer}"),
             answer => answer.to_string(),
         };
         calls.write_all(format!("> {line}\n{kept}").as_bytes())?;
@@ -405,17 +400,21 @@ fn session(
     Ok(code(child.wait()?))
 }
 
+fn is_error(answer: &str) -> bool {
+    serde_json::from_str::<Value>(answer).is_ok_and(|said| said["error"].is_string())
+}
+
 // What the lookup of this version says in a folder.
 pub fn answers(folder: &Path, questions: &[String]) -> Result<Vec<Value>> {
     let mut command = Command::new(std::env::current_exe()?);
     command.args(["query", "-"]).current_dir(folder).env_remove("FORMAL_ROOT").stdin(Stdio::piped());
     let mut child = command.stdout(Stdio::piped()).spawn()?;
-    let mut asked = child.stdin.take().ok_or("no input")?;
-    let mut lines = BufReader::new(child.stdout.take().ok_or("no output")?).lines();
+    let mut asked = child.stdin.take().ok_or(fault!("no_pipe"))?;
+    let mut lines = BufReader::new(child.stdout.take().ok_or(fault!("no_pipe"))?).lines();
     let mut all = Vec::new();
     for question in questions {
         writeln!(asked, "{question}")?;
-        all.push(serde_json::from_str(&lines.next().ok_or("no answer")??)?);
+        all.push(serde_json::from_str(&lines.next().ok_or(fault!("no_answer", "asked": question))??)?);
     }
     drop(asked);
     child.wait()?;
@@ -456,15 +455,15 @@ pub fn run(place: &Path, args: &[&str], filter: &[&str]) -> Result<Option<Ran>> 
     Ok((!tests.is_empty()).then_some(Ran { tests, flaky }))
 }
 
-pub fn counted<'a>(tests: impl Iterator<Item = (&'a String, &'a bool)> + Clone) -> String {
+// How many passed of how many, and the first that failed.
+pub fn counted<'a>(tests: impl Iterator<Item = (&'a String, &'a bool)> + Clone) -> Value {
     let failed: Vec<&str> = tests.clone().filter(|(_, passed)| !**passed).map(|(name, _)| name.as_str()).collect();
     let all = tests.count();
-    let count = format!("{}/{all}", all - failed.len());
-    if failed.is_empty() { count } else { format!("{count} [{}]", failed[..failed.len().min(SHOWN)].join(", ")) }
-}
-
-pub fn flaky(names: &[String]) -> String {
-    names.iter().map(|name| format!(", flaky {name}")).collect()
+    let mut said = json!({"passed":all - failed.len(),"of":all});
+    if !failed.is_empty() {
+        said["failed"] = json!(failed[..failed.len().min(SHOWN)]);
+    }
+    said
 }
 
 #[cfg(test)]
@@ -488,13 +487,14 @@ mod tests {
         assert_eq!(subject(&root, None, &[])?.run, "blank/case/2");
         let verdict = |is_solved, of: &str| Verdict { is_solved, said: "x".into(), of: of.into() };
         fs::write(a.file(CALLS), "# turn\n> ids a\n\"b\"\n> ids c\nerror: {\"error\":\"no c\"}\n")?;
-        let first = a.judged(verdict(false, "one"))?;
-        assert!(
-            first.starts_with("blank/case/opus: failed: x, try 1, first try failed, 2 calls in 1 turns, 1 errors, ")
-        );
-        assert!(a.judged(verdict(false, "one"))?.contains(", try 1, "), "nothing changed since");
-        assert!(a.judged(verdict(true, "two"))?.contains("solved: x, try 2, first try failed, "));
-        assert!(b.judged(verdict(true, "one"))?.contains("solved: x, try 1, first try solved, 0 calls in 0 turns, "));
+        let said = |subject: &Subject, verdict| -> Result<Value> {
+            let said = subject.judged(verdict)?;
+            Ok(["solved", "try", "solved_first", "calls", "turns", "errors"].map(|name| said[name].clone()).into())
+        };
+        assert_eq!(said(&a, verdict(false, "one"))?, json!([false, 1, false, 2, 1, 1]));
+        assert_eq!(said(&a, verdict(false, "one"))?[1], 1, "nothing changed since");
+        assert_eq!(said(&a, verdict(true, "two"))?, json!([true, 2, false, 2, 1, 1]));
+        assert_eq!(said(&b, verdict(true, "one"))?, json!([true, 1, true, 0, 0, 0]));
         Ok(fs::remove_dir_all(root)?)
     }
 
@@ -514,7 +514,7 @@ mod tests {
         assert_eq!(to, "{\"answer\":\"a\"}\n{\"error\":\"no\"}\n");
         assert_eq!(kept, "# turn\n> ids a\n{\"answer\":\"a\"}\n> bad\nerror: {\"error\":\"no\"}\n");
         let (to, kept) = ask(echo, "ids end", "show a\nend\nids b\n");
-        assert!(to.contains("show: not in this trial, only ids end") && to.lines().count() == 1);
+        assert_eq!(to, "{\"asked\":\"show\",\"error\":\"not_in_this_trial\",\"only\":[\"ids\",\"end\"]}\n");
         assert_eq!((read(&kept), kept.ends_with("> end\nerror: no answer\n")), ((2, 2), true), "{kept}");
         Ok(fs::remove_dir_all(root)?)
     }
@@ -544,7 +544,8 @@ mod tests {
             ),
         )?;
         let ran = run(&place, &["test", "--lib"], &[])?.ok_or("nothing ran")?;
-        assert_eq!((counted(ran.tests.iter()), ran.flaky), ("2/3 [bad]".into(), vec!["once".to_string()]));
+        let wanted = json!({"passed":2,"of":3,"failed":["bad"]});
+        assert_eq!((counted(ran.tests.iter()), ran.flaky), (wanted, vec!["once".to_string()]));
         write(&place.join("src/lib.rs"), "wrong")?;
         assert!(run(&place, &["test", "--lib"], &[])?.is_none());
         Ok(fs::remove_dir_all(place)?)
@@ -570,7 +571,7 @@ mod tests {
     fn failed_tests_are_named() {
         let tests: BTreeMap<String, bool> =
             [("a", true), ("b", false), ("c", false)].map(|(a, b)| (a.into(), b)).into();
-        assert_eq!(counted(tests.iter()), "1/3 [b, c]");
-        assert_eq!(counted(tests.iter().filter(|(_, passed)| **passed)), "1/1");
+        assert_eq!(counted(tests.iter()), json!({"passed":1,"of":3,"failed":["b","c"]}));
+        assert_eq!(counted(tests.iter().filter(|(_, passed)| **passed)), json!({"passed":1,"of":1}));
     }
 }

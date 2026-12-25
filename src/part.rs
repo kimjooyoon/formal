@@ -3,8 +3,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::fault::fault;
 use crate::{Result, output, ship};
 
 // To link and start a target takes as long as to compile that much code: 4 s for each of wtn's 25 smaller ones.
@@ -20,7 +21,7 @@ pub struct Part {
 impl Part {
     pub fn read(text: &str) -> Result<Part> {
         let part = text.split_once('/').and_then(|(at, of)| Some(Part { at: at.parse().ok()?, of: of.parse().ok()? }));
-        part.filter(|part| part.at < part.of).ok_or_else(|| format!("{text}: a part is AT/OF, the first 0/OF").into())
+        part.filter(|part| part.at < part.of).ok_or_else(|| fault!("bad_part", "part": text, "form": "AT/OF"))
     }
 
     pub fn has(&self, at: usize) -> bool {
@@ -39,10 +40,11 @@ fn targets(folder: &Path) -> Result<Vec<Target>> {
     let args = ["metadata", "--no-deps", "--format-version", "1"];
     let about: Value = serde_json::from_str(&output(Command::new("cargo").current_dir(folder).args(args))?)?;
     let manifest = folder.canonicalize()?.join("Cargo.toml");
-    let packages = about["packages"].as_array().ok_or("cargo metadata: no packages")?;
+    let packages = about["packages"].as_array().ok_or(fault!("cargo_metadata", "missing": "packages"))?;
     let package = packages.iter().find(|package| package["manifest_path"] == manifest.display().to_string());
     let mut targets = Vec::new();
-    for target in package.and_then(|package| package["targets"].as_array()).ok_or("cargo metadata: no targets")? {
+    let found = package.and_then(|package| package["targets"].as_array());
+    for target in found.ok_or(fault!("cargo_metadata", "missing": "targets"))? {
         let (kind, name) =
             (target["kind"][0].as_str().unwrap_or_default(), target["name"].as_str().unwrap_or_default());
         let code = Path::new(target["src_path"].as_str().unwrap_or_default());
@@ -55,7 +57,7 @@ fn targets(folder: &Path) -> Result<Vec<Target>> {
         };
         // A folder of its own holds the modules of a target.
         let is_whole = code.file_stem().is_some_and(|stem| stem == "main" || stem == "lib");
-        let bytes = if is_whole { size(code.parent().ok_or("no folder")?) } else { size(code) };
+        let bytes = if is_whole { size(code.parent().ok_or(fault!("no_folder"))?) } else { size(code) };
         targets.push(Target { bytes: bytes + LINKED, args });
         if target["doctest"] == true {
             targets.push(Target { bytes: 0, args: vec!["--doc".into()] });
@@ -81,7 +83,7 @@ fn spread(mut targets: Vec<Target>, of: usize) -> Vec<Vec<Target>> {
     parts.into_iter().map(|(_, targets)| targets).collect()
 }
 
-pub fn test(folder: &Path, part: Part) -> Result<String> {
+pub fn test(folder: &Path, part: Part) -> Result<Value> {
     let mine = spread(targets(folder)?, part.of).swap_remove(part.at);
     let (documents, code): (Vec<Target>, Vec<Target>) =
         mine.into_iter().partition(|target| target.args == ["--doc".to_string()]);
@@ -93,10 +95,11 @@ pub fn test(folder: &Path, part: Part) -> Result<String> {
         let chosen: BTreeSet<String> = targets.iter().map(|target| target.args.join(" ")).collect();
         let args =
             ship::TEST.into_iter().chain(targets.iter().flat_map(|target| target.args.iter().map(String::as_str)));
-        let done = ship::cargo(folder, &[], &args.collect::<Vec<_>>())?;
-        said.push(format!("{done}: {}", chosen.into_iter().collect::<Vec<_>>().join(" ")));
+        let mut done = ship::cargo(folder, &[], &args.collect::<Vec<_>>())?;
+        done["targets"] = json!(chosen);
+        said.push(done);
     }
-    Ok(format!("ok: {}", said.join(", ")))
+    Ok(json!({"ok":true,"ran":said}))
 }
 
 #[cfg(test)]

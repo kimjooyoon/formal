@@ -57,12 +57,9 @@ fn work(place: &Place, task: Task, how: How) -> Log {
         log.times.pop(); // it waited for the index
         let Some(found) = found else { return log };
         // A search also finds what only speaks of the name.
-        let is_named = |line: &&str| {
-            let of = line.split(' ').nth(1).map(|name| name.trim_end_matches(':'));
-            of.is_none_or(|of| of.rsplit("::").next() == Some(name))
-        };
-        let ids = found.as_str().unwrap().lines().filter(is_named);
-        let ids: Vec<&str> = ids.map(|line| line.split(' ').next().unwrap()).collect();
+        let is_named = |row: &&Value| row[1].as_str().is_none_or(|of| of.rsplit("::").next() == Some(name));
+        let ids = found.as_array().unwrap().iter().filter(is_named);
+        let ids: Vec<&str> = ids.map(|row| row[0].as_str().or(row.as_str()).unwrap()).collect();
         let [id] = ids.as_slice() else {
             log.events.push("choice needed");
             return log;
@@ -115,8 +112,8 @@ fn nothing_runs_after_an_error_or_an_open_choice() {
     }
     let place = Place::new("boundary-plans", 3);
     let mut session = place.open();
-    let ambiguous = session.ask("bundle dup").error().to_string();
-    assert!(ambiguous.starts_with("ambiguous dup: ") && ambiguous.matches('~').count() == 2, "{ambiguous}");
+    let ambiguous = session.ask("bundle dup");
+    assert_eq!((ambiguous.fault().0, ambiguous.text.matches('~').count()), ("ambiguous", 2), "{}", ambiguous.text);
     let [each, map] = ["checks-each page1 fee", "checks-map page1 fee"].map(|question| session.ask(question));
     assert!(each.answer().get("tests").is_none() && each.text.len() < map.text.len(), "a plan alone stays short");
     for part in ["plans", "plan_ids", "linked_counts"] {
@@ -128,8 +125,9 @@ fn nothing_runs_after_an_error_or_an_open_choice() {
 fn a_name_that_fits_several_is_planned_for_all_of_them() {
     let place = Place::new("boundary-several", 3);
     let mut session = place.open();
-    let ids = session.ask("ids dup").answer().as_str().unwrap().replace('\n', " ");
-    assert_eq!(ids.split(' ').count(), 2);
+    let ids: Vec<String> = serde_json::from_value(session.ask("ids dup").answer().clone()).unwrap();
+    assert_eq!(ids.len(), 2);
+    let ids = ids.join(" ");
     let tests = |answer: &Value| {
         let mut names: Vec<String> =
             answer["tests"].as_array().unwrap().iter().map(|one| one["name"].to_string()).collect();

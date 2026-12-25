@@ -3,54 +3,58 @@ use std::process::Command;
 use std::time::SystemTime;
 use std::{fs, io};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::fault::{Fault, fault};
 use crate::setup::{cache, clean, free_mib};
 use crate::{Result, check, docs, enter, record, rules, run, ship, status};
 
 pub const SETTINGS: (&str, &str) = (".claude/settings.json", include_str!("../.claude/settings.json"));
 
-pub fn hook() -> Result<String> {
+pub fn hook() -> Result<Value> {
     let event: Value = serde_json::from_reader(std::io::stdin())?;
     let (name, input) = (event["hook_event_name"].as_str().unwrap_or_default(), &event["tool_input"]);
     if name == "PreToolUse" {
-        return too_long(input).map_or(Ok(String::new()), |reason| Err(reason.into()));
+        return too_long(input).map_or(Ok(Value::Null), Err);
     }
     let folder = match (name, input["file_path"].as_str()) {
         ("PostToolUse", Some(file)) => Path::new(file).parent().unwrap_or(Path::new("/")).to_path_buf(),
-        ("Stop", _) if event["stop_hook_active"] == true => return Ok(String::new()),
+        ("Stop", _) if event["stop_hook_active"] == true => return Ok(Value::Null),
         _ => std::env::current_dir()?,
     };
     if enter(&folder).is_err() || !Path::new(docs::SPECS).exists() {
-        return Ok(String::new());
+        return Ok(Value::Null);
     }
     record::timed("hook", Path::new("."), || work(name))
 }
 
-fn too_long(input: &Value) -> Option<String> {
+fn too_long(input: &Value) -> Option<Fault> {
     if input["run_in_background"] == true {
         return None;
     }
     let command = input["command"].as_str().unwrap_or_default();
     let waits = ["formal ship ", "formal ci --work", "gh run watch", "gh pr checks --watch"];
-    let reason = match waits.into_iter().find(|wait| command.contains(wait)) {
-        Some(wait) => format!("`{}` waits for a CI", wait.trim()),
+    let fault = match waits.into_iter().find(|wait| command.contains(wait)) {
+        Some(wait) => fault!("waits_for_ci", "command": wait.trim()),
         None if input["timeout"].as_f64().is_some_and(|limit| limit > 1000.0 * rules::PATIENCE_SECONDS as f64) => {
-            format!("it may take over {} s", rules::PATIENCE_SECONDS)
+            fault!("too_long", "most_seconds": rules::PATIENCE_SECONDS)
         }
         None => return None,
     };
-    Some(format!("{reason}: use run_in_background, and go on with something else meanwhile"))
+    Some(fault.with("set", json!({"run_in_background":true})))
 }
 
-fn work(event: &str) -> Result<String> {
+fn work(event: &str) -> Result<Value> {
     match event {
         "SessionStart" => {
             if free_mib()? < rules::MIN_FREE_MIB {
                 clean()?;
             }
             keep()?;
-            return status();
+            // Claude Code reads the answer of a hook in its own form.
+            let said = status()?;
+            let more = json!({"hookEventName":event,"additionalContext":said.to_string()});
+            return Ok(if said == json!({}) { Value::Null } else { json!({"hookSpecificOutput":more}) });
         }
         "PostToolUse" | "Stop" => {
             docs::generate()?;
@@ -62,7 +66,7 @@ fn work(event: &str) -> Result<String> {
         }
         _ => {}
     }
-    Ok(String::new())
+    Ok(Value::Null)
 }
 
 fn keep() -> Result<()> {

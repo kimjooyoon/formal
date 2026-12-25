@@ -36,7 +36,7 @@ fn round(processes: usize, questions: &[String], seen: &mut Seen) {
         writeln!(child.stdin.as_mut().unwrap(), "{question}").unwrap();
         let mut answer = String::new();
         said.read_line(&mut answer).unwrap();
-        assert!(answer.starts_with("{\"answer\":"), "{answer}");
+        assert!(serde_json::from_str::<serde_json::Value>(&answer).unwrap()["answer"].is_object(), "{answer}");
         seen.answers.push(answer);
     }
     seen.ready.push(start.elapsed().as_micros() / questions.len() as u128);

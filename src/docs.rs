@@ -3,6 +3,9 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde_json::{Value, json};
+
+use crate::fault::{At, fault, text_of};
 use crate::steady::{Versions, conflict};
 use crate::{Result, digest, files, hook, output, setup, ship, write};
 
@@ -11,7 +14,7 @@ const RUST: &str = "--@rust ";
 
 const SOURCES: [(&str, &str); 4] = [("antt", "--"), ("smt2", ";"), ("rt", "//"), ("rs", "//")];
 
-pub fn generate() -> Result<String> {
+pub fn generate() -> Result<Value> {
     setup::installed()?;
     let mut written = Vec::new();
     let (settings, hooks) = hook::SETTINGS;
@@ -20,7 +23,7 @@ pub fn generate() -> Result<String> {
         written.push(settings.to_string());
     }
     written.extend(settle(true, &|_| ())?);
-    Ok(written.iter().map(|path| format!("wrote {path}")).collect::<Vec<_>>().join("\n"))
+    Ok(json!({"wrote":written}))
 }
 
 const LOCKS: &str = "target/generated";
@@ -61,7 +64,7 @@ fn settle(is_locked: bool, step: &dyn Fn(Step)) -> Result<Vec<String>> {
         let mut held = Vec::new();
         for path in all.iter().filter(|_| is_locked) {
             let lock = Path::new(LOCKS).join(path.replace('/', "%"));
-            held.push((ship::wait_for(&lock, &format!("cargo formal gen of {path}"))?, lock));
+            held.push((ship::wait_for(&lock, "gen")?, lock));
         }
         step(Step::Locked);
         paths = other(&mut wanted)?;
@@ -74,7 +77,7 @@ fn settle(is_locked: bool, step: &dyn Fn(Step)) -> Result<Vec<String>> {
         };
         for one in all.iter().zip(&held) {
             if is_edited(one)? {
-                return Err(conflict(std::slice::from_ref(one.0)).into());
+                return Err(conflict(std::slice::from_ref(one.0)));
             }
         }
         for (at, path) in all.iter().enumerate() {
@@ -82,7 +85,7 @@ fn settle(is_locked: bool, step: &dyn Fn(Step)) -> Result<Vec<String>> {
             // Nobody sees half of it.
             let new = Path::new(LOCKS).join(format!("new-{}-{:?}", std::process::id(), std::thread::current().id()));
             write(&new, text)?;
-            fs::create_dir_all(Path::new(path).parent().ok_or("no folder")?)?;
+            fs::create_dir_all(Path::new(path).parent().ok_or(fault!("no_folder"))?)?;
             fs::rename(new, path)?;
             if let Some((_, lock)) = held.get(at) {
                 fs::write(lock, digest(Some(text)))?;
@@ -94,7 +97,7 @@ fn settle(is_locked: bool, step: &dyn Fn(Step)) -> Result<Vec<String>> {
             return Ok(all);
         }
     }
-    if paths.is_empty() { Ok(all) } else { Err(conflict(&paths).into()) }
+    if paths.is_empty() { Ok(all) } else { Err(conflict(&paths)) }
 }
 
 pub fn outputs() -> Result<BTreeMap<String, String>> {
@@ -117,7 +120,7 @@ pub fn outputs() -> Result<BTreeMap<String, String>> {
             if is_markdown && in_table.is_some_and(|in_table| !(in_table && body.starts_with('|'))) {
                 text.push('\n');
             }
-            text += &fill(body, path, &values, &exists).map_err(|e| format!("{source}: {e}"))?;
+            text += &fill(body, path, &values, &exists).at("source", source)?;
             in_table = Some(body.lines().last().is_some_and(|line| line.starts_with('|')));
         }
         outputs.insert(path.clone(), text);
@@ -132,14 +135,15 @@ fn blocks() -> Result<Blocks> {
     let mut blocks = Blocks::new();
     for (extension, comment) in SOURCES {
         for source in files(Path::new("."), extension)? {
-            let text = fs::read_to_string(&source)?;
+            let text = text_of(&source)?;
             let mut lines = text.lines();
             while let Some(line) = lines.next() {
                 let Some(header) = line.strip_prefix(comment).and_then(|l| l.strip_prefix("@doc ")) else {
                     continue;
                 };
-                let (path, order) = header.split_once(' ').ok_or(format!("{source}: bad header: {line}"))?;
-                let order = order.parse().map_err(|e| format!("{source}: {line}: {e}"))?;
+                let bad = || fault!("bad_header", "source": source, "line": line, "form": "@doc PATH ORDER");
+                let (path, order) = header.split_once(' ').ok_or_else(bad)?;
+                let order = order.parse().map_err(|_| bad())?;
                 let mut body = String::new();
                 for line in lines.by_ref().map_while(|l| l.strip_prefix(comment)) {
                     body += line.strip_prefix(' ').unwrap_or(line);
@@ -147,7 +151,7 @@ fn blocks() -> Result<Blocks> {
                 }
                 let old = blocks.entry(path.into()).or_default().insert(order, (source.clone(), body));
                 if let Some((other, _)) = old {
-                    return Err(format!("{path}: block {order} is in both {other} and {source}").into());
+                    return Err(fault!("block_twice", "file": path, "block": order, "sources": [other, source]));
                 }
             }
         }
@@ -175,17 +179,17 @@ fn fill(text: &str, path: &str, values: &Values, exists: &dyn Fn(&str) -> bool) 
     let mut filled = String::new();
     let mut rest = text;
     while let Some((before, after)) = rest.split_once("{{") {
-        let (reference, after) = after.split_once("}}").ok_or("`{{` without `}}`")?;
+        let (reference, after) = after.split_once("}}").ok_or(fault!("open_reference"))?;
         filled += before;
         filled += &match reference.split_once(' ') {
-            Some(("value", name)) => values.get(name).ok_or("a broken `value` reference")?.clone(),
+            Some(("value", name)) => values.get(name).ok_or(fault!("bad_reference", "reference": reference))?.clone(),
             Some(("def", name)) => {
                 let (file, short) = definition(name)?;
                 if links { format!("[`{short}`]({up}{file})") } else { name.to_string() }
             }
             Some(("file", target)) if !links && exists(target) => target.to_string(),
             Some(("file", target)) if exists(target) => format!("[{target}]({up}{target})"),
-            _ => return Err(format!("bad reference: {reference}").into()),
+            _ => return Err(fault!("bad_reference", "reference": reference)),
         };
         rest = after;
     }
@@ -193,19 +197,20 @@ fn fill(text: &str, path: &str, values: &Values, exists: &dyn Fn(&str) -> bool) 
 }
 
 fn definition(name: &str) -> Result<(String, &str)> {
-    let (module, name) = name.split_once('.').ok_or(format!("{name}: write MODULE.NAME"))?;
+    let bad = fault!("bad_reference", "reference": name, "form": "MODULE.NAME");
+    let (module, name) = name.split_once('.').ok_or(bad)?;
     let file = format!("{SPECS}/{module}.antt");
-    let text = fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+    let text = text_of(&file)?;
     let declared = text.lines().any(|line| {
         let words = line.split(' ').skip_while(|word| ["abbrev", "pub", "data", "record"].contains(word));
         !line.starts_with(' ') && words.take(1).eq([name])
     });
-    if declared { Ok((file, name)) } else { Err(format!("{file} doesn't declare {name}").into()) }
+    if declared { Ok((file, name)) } else { Err(fault!("not_declared", "file": file, "name": name)) }
 }
 
 fn value(name: &str) -> Result<String> {
     let (file, name) = definition(name)?;
-    let text = fs::read_to_string(&file)?;
+    let text = text_of(&file)?;
     let written = text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(" = ")).unwrap_or("");
     let quoted = written.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'));
     let number = !written.is_empty() && written.bytes().all(|b| b.is_ascii_digit());
@@ -224,7 +229,7 @@ struct Module {
 fn modules() -> Result<Vec<Module>> {
     let mut modules = Vec::new();
     for path in files(Path::new(SPECS), "antt")? {
-        let text = fs::read_to_string(&path)?;
+        let text = text_of(&path)?;
         if let Some(rust) = text.lines().find_map(|line| line.strip_prefix(RUST)) {
             let name = path[SPECS.len() + 1..].trim_end_matches(".antt").to_string();
             modules.push(Module { name, rust: rust.to_string(), text });
@@ -258,11 +263,9 @@ fn constants(module: &Module, values: &Values) -> Result<String> {
                 lines.next_if(|l| l.starts_with("  ")).and_then(|l| l.split_once(" : "))
             {
                 if kind != name {
-                    return Err(format!(
-                        "{}.{name}: {constructor} takes something, so it has no Rust name",
-                        module.name
-                    )
-                    .into());
+                    // It takes something, so it has no Rust name.
+                    return Err(fault!("not_a_constant", "name": format!("{}.{name}", module.name),
+                        "constructor": constructor.trim()));
                 }
                 names.push(format!("\"{}\"", constructor.trim().trim_end_matches('_')));
             }
@@ -408,10 +411,8 @@ mod tests {
                 let is_kept = file != "output" || fs::read_to_string(README).unwrap() == "by hand";
                 overwritten += usize::from(!is_kept);
                 accepted += usize::from(result.is_ok() && is_stale());
-                let error = result.err().map(|e| e.to_string()).unwrap_or_default();
-                if let Some(paths) = error.strip_prefix("conflict ") {
-                    let paths: serde_json::Value = serde_json::from_str(paths).unwrap();
-                    assert!(paths["changed"].as_array().unwrap().contains(&README.into()), "{paths}");
+                if let Some(fault) = result.err().filter(|fault| fault.is("conflict")) {
+                    assert!(fault.said["changed"].as_array().unwrap().contains(&README.into()), "{fault}");
                     conflicts += 1;
                 }
                 let own = fs::read_to_string(if file == "other" { "spec/antt/src/Own1.antt" } else { SHARED }).unwrap();

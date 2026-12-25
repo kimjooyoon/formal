@@ -1,11 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde_json::{Value, json};
+
+use crate::fault::fault;
 use crate::{Result, git, output, remote, rules, setup, ship};
 
 pub fn main_checkout() -> Result<PathBuf> {
     let git = git(Path::new("."), &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-    Ok(PathBuf::from(git).parent().ok_or("no main checkout")?.to_path_buf())
+    Ok(PathBuf::from(git).parent().ok_or(fault!("no_main_checkout"))?.to_path_buf())
 }
 
 fn worktrees() -> Result<Vec<(String, String)>> {
@@ -20,18 +23,17 @@ fn worktrees() -> Result<Vec<(String, String)>> {
 pub fn check_name(name: &str) -> Result<()> {
     let is_fine = |byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-');
     if name.is_empty() || name.starts_with('-') || !name.bytes().all(is_fine) {
-        return Err(format!("{name}: use lowercase letters, digits and dashes").into());
+        return Err(fault!("bad_name", "name": name, "allowed": "a-z0-9-"));
     }
     Ok(())
 }
 
-pub fn new(name: &str) -> Result<String> {
+pub fn new(name: &str) -> Result<Value> {
     check_name(name)?;
     let open = worktrees()?.len() as u64;
     if open >= rules::MAX_WORKTREES {
-        return Err(
-            format!("{open} worktrees are open, the most allowed\nnext: cargo formal worktree remove NAME").into()
-        );
+        return Err(fault!("too_many_worktrees", "open": open, "most": rules::MAX_WORKTREES)
+            .next(&["worktree", "remove", "NAME"]));
     }
     let root = main_checkout()?;
     let folder = root.join(rules::WORKTREE_FOLDER).join(name);
@@ -40,28 +42,32 @@ pub fn new(name: &str) -> Result<String> {
     let base = if fetched { format!("origin/{}", rules::BASE_BRANCH) } else { rules::BASE_BRANCH.to_string() };
     output(Command::new("git").args(["worktree", "add", "-q", "--no-track", "-b", &branch]).arg(&folder).arg(&base))?;
     setup::link(&folder)?;
-    Ok(format!("cd {}", folder.display()))
+    Ok(json!({"folder":folder,"branch":branch}))
 }
 
-pub fn list() -> Result<String> {
-    let show = |(folder, branch): (String, String)| format!("{branch} {folder}");
-    Ok(worktrees()?.into_iter().map(show).collect::<Vec<_>>().join("\n"))
+pub fn list() -> Result<Value> {
+    let row = |(folder, branch): (String, String)| json!({"folder":folder,"branch":branch});
+    Ok(worktrees()?.into_iter().map(row).collect())
 }
 
-pub fn remove(name: &str) -> Result<String> {
+pub fn remove(name: &str) -> Result<Value> {
     let root = main_checkout()?;
     let folder = root.join(rules::WORKTREE_FOLDER).join(name);
     let branch = format!("{}{name}", rules::BRANCH_PREFIX);
     if !worktrees()?.iter().any(|(_, open)| *open == branch) {
-        return Err(format!("no worktree {name}\nnext: cargo formal worktree list").into());
+        return Err(fault!("no_worktree", "name": name).next(&["worktree", "list"]));
     }
     output(Command::new("git").arg("-C").arg(&root).args(["worktree", "remove"]).arg(&folder))?;
     let known = git(&root, &["rev-parse", &branch])?;
     let merged = git(&root, &["branch", "-d", &branch]).is_ok();
-    let mut said = vec![if merged { "ok".into() } else { format!("ok, and kept {branch}, which isn't merged") }];
+    let mut said = json!({"removed":folder,"branch":branch,"here":if merged { "deleted" } else { "kept_unmerged" }});
     match remote::forget(&root, &branch, &known) {
-        Ok(is_there) => said.extend(is_there.then(|| format!("deleted {branch} on origin"))),
-        Err(error) => said.push(format!("kept {branch} on origin: {error}")),
+        Ok(true) => said["origin"] = "deleted".into(),
+        Ok(false) => {}
+        Err(error) => {
+            said["origin"] = "kept".into();
+            said["why"] = error.said;
+        }
     }
-    Ok(said.join("\n"))
+    Ok(said)
 }

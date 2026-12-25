@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
+use crate::fault::{At, fault};
 use crate::{Result, digest, git, near, ship, write};
 
 pub const MARK: &str = "#[ignore = \"a measurement\"]";
@@ -19,8 +20,9 @@ const AROUND: usize = 50;
 const RAW: &str = "target/measures.jsonl";
 const KEPT: usize = 100;
 const ALONE: &str = "alone";
+const OTHER_ANSWERS: &str = "other_answers";
 
-pub fn measure(name: &str, commit: &str) -> Result<String> {
+pub fn measure(name: &str, commit: &str) -> Result<Value> {
     let old = Path::new("target/measured");
     fs::create_dir_all(old)?;
     let git = |args: &[&str]| git(Path::new("."), args);
@@ -54,19 +56,24 @@ pub fn measure(name: &str, commit: &str) -> Result<String> {
     let lines: Vec<&str> = kept.lines().chain([new.as_str()]).collect();
     write(Path::new(RAW), lines[lines.len().saturating_sub(KEPT)..].join("\n") + "\n")?;
     let [then, now] = &said;
-    comparison(then, now)
+    comparison(then, now).at("name", name).at("raw", RAW)
 }
 
-fn missing<'a>(kind: &str, remaining: impl Iterator<Item = (&'a str, usize)>) -> Option<String> {
-    let mut total = 0;
-    let mut examples = Vec::new();
+// How many there are no more, and the first of them.
+fn missing<'a>(remaining: impl Iterator<Item = (&'a str, usize)>) -> Option<Value> {
+    let (mut total, mut first) = (0, BTreeMap::new());
     for (name, n) in remaining.filter(|(_, n)| *n != 0) {
         total += n;
-        if examples.len() < SHOWN {
-            examples.push(format!("{name} ({n})"));
+        if first.len() < SHOWN {
+            first.insert(name, n);
         }
     }
-    (total > 0).then(|| format!("{kind}: {total} missing [{}]", examples.join(", ")))
+    (total > 0).then(|| json!({"count":total,"first":first}))
+}
+
+// As short as it is written: 0.1, not what an f64 makes of it.
+fn short(value: f32) -> Value {
+    value.to_string().parse::<f64>().map_or(Value::Null, |value| json!(value))
 }
 
 type Under<'a> = BTreeMap<&'a str, &'a str>;
@@ -156,34 +163,36 @@ impl<'a> Said<'a> {
     }
 
     // What sharing changes, by the same version: only the mode and the number of processes may differ.
-    fn sharing(self, shared: &Number, least: impl Fn(&Number) -> f32, is_unsure: bool) -> Option<String> {
+    fn sharing(self, shared: &Number, least: impl Fn(&Number) -> f32, is_unsure: bool) -> Option<Value> {
         let alone = self.alone(shared)?;
         let is_free = |key: &str| ["mode", "processes"].contains(&key);
         let answers = self.answered(shared);
         let why = if shared.unit != alone.unit {
-            format!("{} there", alone.unit)
+            json!({"unit":alone.unit})
         } else if !shared.unit.contains('/') {
-            format!("{} of what? say {0}/process or {0}/group", shared.unit)
+            // Of what? It has to be KiB/process or KiB/group.
+            json!("unit_without_per")
         } else if let Some(other) = other(&alone.under, &shared.under, is_free) {
             other
         } else if answers.is_empty() {
-            "no answers".into()
+            json!("no_answers")
         } else if is_unsure || answers != self.answered(&alone) {
-            "other answers".into()
+            json!(OTHER_ANSWERS)
         } else if least(&alone) <= 0.0 {
-            "nothing there".into()
+            json!("nothing_there")
         } else {
-            return Some(format!(", {:.2} of {ALONE} ({})", least(shared) / least(&alone), least(&alone)));
+            let ratio = (least(shared) / least(&alone) * 100.0).round() / 100.0;
+            return Some(json!({"value":short(least(&alone)),"ratio":short(ratio)}));
         };
-        Some(format!(", not compared with {ALONE}: {why}"))
+        Some(json!({"is":"not_compared","why":why}))
     }
 }
 
-fn other(then: &Under, now: &Under, is_free: impl Fn(&str) -> bool) -> Option<String> {
+// The first condition that was another one: what it was and what it is.
+fn other(then: &Under, now: &Under, is_free: impl Fn(&str) -> bool) -> Option<Value> {
     let keys: BTreeSet<&str> = then.keys().chain(now.keys()).copied().filter(|key| !is_free(key)).collect();
     let key = keys.into_iter().find(|key| then.get(key) != now.get(key))?;
-    let of = |under: &Under| under.get(key).map_or("unknown".to_string(), |value| value.to_string());
-    Some(format!("{key} {}, not {}", of(now), of(then)))
+    Some(json!({key:[then.get(key), now.get(key)]}))
 }
 
 pub(crate) fn payload(line: &str) -> (Option<&str>, &str) {
@@ -197,7 +206,7 @@ pub(crate) fn conditions(payload: &str) -> Option<Under<'_>> {
     payload.strip_prefix("under ")?.split(' ').map(|word| word.split_once('=')).collect()
 }
 
-fn comparison(then: &[String], now: &[String]) -> Result<String> {
+fn comparison(then: &[String], now: &[String]) -> Result<Value> {
     #[derive(Default)]
     struct Entry<'a> {
         baseline: Option<Number<'a>>,
@@ -207,13 +216,13 @@ fn comparison(then: &[String], now: &[String]) -> Result<String> {
     }
     let [olds, news] = [then, now].map(|runs| runs.iter().map(|text| Said(text)).collect::<Vec<_>>());
     let [then, now] = [&olds, &news].map(|runs| runs.first().copied().unwrap_or(Said("")));
-    let (answers, mut doubtful) = answers(then, now);
+    let (mut answers, mut doubtful) = answers(then, now);
     let (mut unstable, mut unsure) = (Vec::new(), BTreeSet::new());
     for (which, runs) in [("before", &olds), ("now", &news)] {
         for run in runs.iter().skip(1) {
             let (_, tests) = self::answers(runs[0], *run);
             if !tests.is_empty() {
-                unstable.push(format!("answers: OTHERS in a repeat of {which}"));
+                unstable.push(which);
                 unsure.extend(tests);
             }
         }
@@ -235,36 +244,46 @@ fn comparison(then: &[String], now: &[String]) -> Result<String> {
         entry.old += 1;
         entry.baseline.get_or_insert(number);
     }
-    let mut lines = Vec::new();
+    let mut rows = Vec::new();
     for number in now.numbers() {
         let entry = metrics.entry(number.name.clone()).or_default();
         entry.new += 1;
         if entry.new == 1 {
-            entry.index = lines.len();
+            entry.index = rows.len();
             let before = entry.baseline.as_ref().map(|before| (least_then(before), before.unit));
             let other = entry.baseline.as_ref().and_then(|before| {
                 let is_doubtful = doubtful.contains(number.test) || doubtful.contains(before.test);
-                other(&before.under, &number.under, |_| false).or(is_doubtful.then(|| "other answers".into()))
+                other(&before.under, &number.under, |_| false).or(is_doubtful.then(|| OTHER_ANSWERS.into()))
             });
-            let line = compare(&number.name, least_now(&number), number.unit, before, other);
-            let sharing = now.sharing(&number, &least_now, unsure.contains(number.test));
-            lines.push(line + &sharing.unwrap_or_default());
+            let mut row = compare(&number.name, least_now(&number), number.unit, before, other);
+            if let Some(sharing) = now.sharing(&number, &least_now, unsure.contains(number.test)) {
+                row[ALONE] = sharing;
+            }
+            rows.push(row);
         }
     }
     for (name, e) in &metrics {
         if e.old > 1 || e.new > 1 {
-            let warning = format!("{name}: duplicate (before {}, now {})", e.old, e.new);
+            let warning = json!({"name":name,"is":"duplicate","count":[e.old, e.new]});
             if e.new == 0 {
-                lines.push(warning);
+                rows.push(warning);
             } else {
-                lines[e.index] = warning;
+                rows[e.index] = warning;
             }
         }
     }
-    lines.extend(missing("metrics", metrics.iter().map(|(name, e)| (&**name, e.old.saturating_sub(e.new)))));
-    lines.extend(answers);
-    lines.extend(unstable);
-    if lines.is_empty() { Err("nothing is measured here by that name".into()) } else { Ok(lines.join("\n")) }
+    let mut said = json!({"metrics":rows});
+    if let Some(gone) = missing(metrics.iter().map(|(name, e)| (&**name, e.old.saturating_sub(e.new)))) {
+        said["missing"] = gone;
+    }
+    if !unstable.is_empty() {
+        // A repeat of the same version answered otherwise.
+        answers["unstable"] = json!(unstable);
+    }
+    if !answers.is_null() {
+        said["answers"] = answers;
+    }
+    if said == json!({"metrics":[]}) { Err(fault!("nothing_measured")) } else { Ok(said) }
 }
 
 fn number(line: &str) -> Option<(&str, f32, &str)> {
@@ -276,7 +295,8 @@ pub(crate) fn metric<T: std::str::FromStr>(line: &str) -> Option<(&str, T, &str)
     Some((words.next()?, words.next()?.parse().ok()?, words.next()?))
 }
 
-fn answers<'a>(then: Said<'a>, now: Said<'a>) -> (Vec<String>, BTreeSet<&'a str>) {
+// Null if nothing is answered.
+fn answers<'a>(then: Said<'a>, now: Said<'a>) -> (Value, BTreeSet<&'a str>) {
     let mut before: BTreeMap<Cow<str>, VecDeque<(&str, &str)>> = BTreeMap::new();
     for a in then.answers() {
         let all = before.entry(a.question).or_insert_with(|| VecDeque::with_capacity(1));
@@ -294,47 +314,58 @@ fn answers<'a>(then: Said<'a>, now: Said<'a>) -> (Vec<String>, BTreeSet<&'a str>
         }
     }
     tests.extend(before.values().flatten().map(|(test, _)| *test));
-    let absent = missing("answers", before.iter().map(|(q, values)| (&**q, values.len())));
-    if same + new + others.len() == 0 {
-        return (absent.into_iter().collect(), tests);
+    let absent = missing(before.iter().map(|(q, values)| (&**q, values.len())));
+    if same + new + others.len() == 0 && absent.is_none() {
+        return (Value::Null, tests);
     }
     let show = |(question, then, now): &(Cow<str>, &str, &str)| {
         let start = then.chars().zip(now.chars()).take_while(|(then, now)| then == now).count().saturating_sub(AROUND);
         let part = |answer: &str| answer.chars().skip(start).take(LONG).collect::<String>();
-        format!("{question}\n  then: {}\n  now:  {}", part(then), part(now))
+        json!({"question":question,"from":start,"then":part(then),"now":part(now)})
     };
-    let count = format!("answers: {same} the same, {} OTHERS, {new} new", others.len());
-    let more: Vec<&str> = others.iter().skip(SHOWN).map(|(question, ..)| &**question).collect();
-    let more = (!more.is_empty()).then(|| format!("and {}", more.join(", ")));
-    let lines = std::iter::once(count).chain(others.iter().take(SHOWN).map(show)).chain(more).chain(absent);
-    (lines.collect(), tests)
+    let mut said = json!({"same":same,"others":others.len(),"new":new});
+    if !others.is_empty() {
+        said["first"] = others.iter().take(SHOWN).map(show).collect();
+    }
+    if others.len() > SHOWN {
+        said["more"] = others.iter().skip(SHOWN).map(|(question, ..)| question.as_ref()).collect();
+    }
+    if let Some(absent) = absent {
+        said["missing"] = absent;
+    }
+    (said, tests)
 }
 
-fn compare(name: &str, value: f32, unit: &str, before: Option<(f32, &str)>, other: Option<String>) -> String {
-    let Some((before, previous_unit)) = before else { return format!("{name}: {value} {unit}, new") };
-    if unit != previous_unit {
-        return format!("{name}: {value} {unit}, unit changed ({before} {previous_unit})");
+fn compare(name: &str, value: f32, unit: &str, before: Option<(f32, &str)>, other: Option<Value>) -> Value {
+    let mut said = json!({"name":name,"value":short(value),"unit":unit,"is":"new"});
+    let Some((before, previous_unit)) = before else { return said };
+    said["before"] = short(before);
+    said["is"] = if unit != previous_unit {
+        said["before_unit"] = previous_unit.into();
+        "unit_changed"
+    } else if let Some(other) = other {
+        said["why"] = other;
+        "not_compared"
+    } else {
+        match value - before {
+            change if change.abs() <= before.abs() * NOISE => "same",
+            change if change < 0.0 => "better",
+            _ => "worse",
+        }
     }
-    if let Some(other) = other {
-        return format!("{name}: {value} {unit}, not compared ({before}): {other}");
-    }
-    let verdict = match value - before {
-        change if change.abs() <= before.abs() * NOISE => "as before",
-        change if change < 0.0 => "better",
-        _ => "WORSE",
-    };
-    format!("{name}: {value} {unit}, {verdict} ({before})")
+    .into();
+    said
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn comparison(then: &str, now: &str) -> Result<String> {
+    fn comparison(then: &str, now: &str) -> Result<Value> {
         super::comparison(&[then.into()], &[now.into()])
     }
 
-    fn answers(then: &str, now: &str) -> Vec<String> {
+    fn answers(then: &str, now: &str) -> Value {
         super::answers(Said(then), Said(now)).0
     }
 
@@ -348,43 +379,51 @@ mod tests {
             "test a ... answered audit = {same}6\nanswered next = a = b\nanswered more = 1\nanswered most = 1\nanswered next = c\n"
         );
         let end = &same[..AROUND];
-        let shown = [
-            "answers: 2 the same, 1 OTHERS, 2 new".into(),
-            format!("audit\n  then: {end}5\n  now:  {end}6"),
-            "answers: 1 missing [gone (1)]".into(),
-        ];
-        assert_eq!(
-            (answers(&then, &now), answers(&then, "measured a 5 ms")),
-            (shown.to_vec(), vec!["answers: 4 missing [audit (1), gone (1), next (2)]".into()])
-        );
+        let first = json!([{"question":"audit","from":250,"then":format!("{end}5"),"now":format!("{end}6")}]);
+        let gone = json!({"count":1,"first":{"gone":1}});
+        assert_eq!(answers(&then, &now), json!({"same":2,"others":1,"new":2,"first":first,"missing":gone}));
+        let gone = json!({"count":4,"first":{"audit":1,"gone":1,"next":2}});
+        assert_eq!(answers(&then, "measured a 5 ms"), json!({"same":0,"others":0,"new":0,"missing":gone}));
         let many = |answer| (0..SHOWN + 2).map(|n| format!("answered q{n} = {answer}\n")).collect::<String>();
-        assert_eq!(answers(&many(1), &many(2)).pop(), Some(format!("and q{}, q{}", SHOWN, SHOWN + 1)));
+        let said = answers(&many(1), &many(2));
+        assert_eq!((said["first"].as_array().unwrap().len(), &said["more"]), (SHOWN, &json!(["q3", "q4"])));
+    }
+
+    // Name, value and verdict of each metric.
+    fn rows(said: &Value) -> Vec<String> {
+        let row = |row: &Value| {
+            let text = |name: &str| row[name].as_str().map_or(row[name].to_string(), str::to_string);
+            ["name", "value", "is", "before"].map(text).join(" ")
+        };
+        said["metrics"].as_array().unwrap().iter().map(row).collect()
     }
 
     #[test]
     fn missing_and_ambiguous_measurements_have_no_verdict() {
         let then = "measured time 2 ms\nmeasured rss 40 bytes\nanswered q = yes\nanswered q = yes";
         let now = "measured time 1500 us\nanswered q = yes";
-        assert_eq!(
-            comparison(then, now).unwrap(),
-            "time: 1500 us, unit changed (2 ms)\nmetrics: 1 missing [rss (1)]\nanswers: 1 the same, 0 OTHERS, 0 new\nanswers: 1 missing [q (1)]"
-        );
-        assert_eq!(comparison(then, "").unwrap(), "metrics: 2 missing [rss (1), time (1)]\nanswers: 2 missing [q (2)]");
-        assert_eq!(comparison("", now).unwrap(), "time: 1500 us, new\nanswers: 0 the same, 0 OTHERS, 1 new");
+        let time =
+            json!({"name":"time","value":1500.0,"unit":"us","is":"unit_changed","before":2.0,"before_unit":"ms"});
+        let gone = |name: &str, n: usize| json!({"count":n,"first":{name:n}});
+        let wanted = json!({"metrics":[time],"missing":gone("rss", 1),
+            "answers":{"same":1,"others":0,"new":0,"missing":gone("q", 1)}});
+        assert_eq!(comparison(then, now).unwrap(), wanted);
+        let nothing = comparison(then, "").unwrap();
+        assert_eq!(nothing["missing"], json!({"count":2,"first":{"rss":1,"time":1}}));
+        assert_eq!((&nothing["metrics"], &nothing["answers"]["missing"]), (&json!([]), &gone("q", 2)));
+        let new = comparison("", now).unwrap();
+        assert_eq!((rows(&new), &new["answers"]["new"]), (vec!["time 1500.0 new null".into()], &json!(1)));
         let duplicate = "measured time 2 ms\nmeasured time 3 ms";
+        let twice = |old: usize, new: usize| json!([{"name":"time","is":"duplicate","count":[old, new]}]);
         assert_eq!(
             comparison(duplicate, "measured time 3 ms").unwrap(),
-            "time: duplicate (before 2, now 1)\nmetrics: 1 missing [time (1)]"
+            json!({"metrics":twice(2, 1),"missing":gone("time", 1)})
         );
-        assert_eq!(
-            comparison(duplicate, "").unwrap(),
-            "time: duplicate (before 2, now 0)\nmetrics: 2 missing [time (2)]"
-        );
-        assert_eq!(comparison("", duplicate).unwrap(), "time: duplicate (before 0, now 2)");
-        assert_eq!(
-            comparison("measured a 4 ms\nmeasured b 4 ms", "measured b 3 ms\nmeasured a 5 ms").unwrap(),
-            "b: 3 ms, as before (4)\na: 5 ms, as before (4)"
-        );
+        assert_eq!(comparison(duplicate, "").unwrap(), json!({"metrics":twice(2, 0),"missing":gone("time", 2)}));
+        assert_eq!(comparison("", duplicate).unwrap(), json!({"metrics":twice(0, 2)}));
+        let swapped = comparison("measured a 4 ms\nmeasured b 4 ms", "measured b 3 ms\nmeasured a 5 ms").unwrap();
+        assert_eq!(rows(&swapped), ["b 3.0 same 4.0", "a 5.0 same 4.0"]);
+        assert!(comparison("", "").unwrap_err().is("nothing_measured"));
     }
 
     const ALONE_RUN: &str = "test rss ... under mode=alone processes=4 sessions=4 at_once=1 span=start-to-answer\nmeasured rss 400 KiB/group\nmeasured time 8 ms/request\nanswered q = yes\n";
@@ -394,47 +433,55 @@ mod tests {
     fn a_new_version_and_shared_processes_are_told_apart() {
         let now = format!("{ALONE_RUN}{SHARED_RUN}");
         let then = ALONE_RUN.replace("rss 400", "rss 800");
-        let shown = "rss: 400 KiB/group, better (800)\ntime: 8 ms/request, as before (8)\nrss shared: 100 KiB/group, new, 0.25 of alone (400)\ntime shared: 4 ms/request, new, 0.50 of alone (8)\nanswers: 1 the same, 0 OTHERS, 1 new";
-        assert_eq!(comparison(&then, &now).unwrap(), shown);
+        let said = comparison(&then, &now).unwrap();
+        let wanted =
+            ["rss 400.0 better 800.0", "time 8.0 same 8.0", "rss shared 100.0 new null", "time shared 4.0 new null"];
+        assert_eq!(rows(&said), wanted);
+        assert_eq!(said["metrics"][2]["alone"], json!({"value":400.0,"ratio":0.25}));
+        assert_eq!(said["metrics"][3]["alone"], json!({"value":8.0,"ratio":0.5}));
+        assert_eq!(said["answers"], json!({"same":1,"others":0,"new":1}));
     }
 
     #[test]
     fn what_was_measured_in_another_way_is_not_compared() {
         let shown = |then: &str, now: &str, name: &str| {
             let all = comparison(then, now).unwrap();
-            let line = all.lines().find(|line| line.starts_with(&format!("{name}: "))).unwrap();
-            line.split_once(": ").unwrap().1.to_string()
+            all["metrics"].as_array().unwrap().iter().find(|row| row["name"] == name).unwrap().clone()
         };
         let both = |shared: String| format!("{ALONE_RUN}{shared}");
         for (from, to, name, why) in [
-            ("rss 100 KiB/group", "rss 100 KiB/process", "rss shared", "KiB/group there"),
-            ("time 4 ms/request", "time 250 requests/s", "time shared", "ms/request there"),
-            ("at_once=1", "at_once=4", "time shared", "at_once 4, not 1"),
-            ("sessions=4", "sessions=1", "rss shared", "sessions 1, not 4"),
-            ("span=start-to-answer", "span=answer", "time shared", "span answer, not start-to-answer"),
-            ("q = yes", "q = no", "rss shared", "other answers"),
-            ("answered q = yes\n", "", "rss shared", "no answers"),
+            ("rss 100 KiB/group", "rss 100 KiB/process", "rss shared", json!({"unit":"KiB/group"})),
+            ("time 4 ms/request", "time 250 requests/s", "time shared", json!({"unit":"ms/request"})),
+            ("at_once=1", "at_once=4", "time shared", json!({"at_once":["1", "4"]})),
+            ("sessions=4", "sessions=1", "rss shared", json!({"sessions":["4", "1"]})),
+            ("span=start-to-answer", "span=answer", "time shared", json!({"span":["start-to-answer", "answer"]})),
+            ("q = yes", "q = no", "rss shared", json!(OTHER_ANSWERS)),
+            ("answered q = yes\n", "", "rss shared", json!("no_answers")),
         ] {
-            let now = both(SHARED_RUN.replace(from, to));
-            let line = shown(ALONE_RUN, &now, name);
-            assert!(line.ends_with(&format!("new, not compared with alone: {why}")), "{line}");
+            let row = shown(ALONE_RUN, &both(SHARED_RUN.replace(from, to)), name);
+            assert_eq!((&row["is"], &row["alone"]), (&json!("new"), &json!({"is":"not_compared","why":why})));
         }
         let plain = both(SHARED_RUN.into()).replace("KiB/group", "KiB");
-        assert!(shown("", &plain, "rss shared").ends_with("KiB of what? say KiB/process or KiB/group"));
-        for (from, to, name, why) in [
-            ("rss 400 KiB/group", "rss 100 KiB/process", "rss", "unit changed (400 KiB/group)"),
-            ("time 8 ms/request", "time 125 requests/s", "time", "unit changed (8 ms/request)"),
-            ("at_once=1", "at_once=4", "time", "not compared (8): at_once 4, not 1"),
-            ("processes=4", "processes=1", "rss", "not compared (400): processes 1, not 4"),
-            ("q = yes", "q = no", "rss", "not compared (400): other answers"),
-            ("answered q = yes\n", "", "time", "not compared (8): other answers"),
+        assert_eq!(shown("", &plain, "rss shared")["alone"]["why"], "unit_without_per");
+        for (from, to, name, before, why) in [
+            ("at_once=1", "at_once=4", "time", 8.0, json!({"at_once":["1", "4"]})),
+            ("processes=4", "processes=1", "rss", 400.0, json!({"processes":["4", "1"]})),
+            ("q = yes", "q = no", "rss", 400.0, json!(OTHER_ANSWERS)),
+            ("answered q = yes\n", "", "time", 8.0, json!(OTHER_ANSWERS)),
         ] {
-            let line = shown(ALONE_RUN, &ALONE_RUN.replace(from, to), name);
-            assert!(line.ends_with(why), "{line}");
+            let row = shown(ALONE_RUN, &ALONE_RUN.replace(from, to), name);
+            assert_eq!((&row["is"], &row["before"], &row["why"]), (&json!("not_compared"), &json!(before), &why));
+        }
+        for (from, to, name, unit) in [
+            ("rss 400 KiB/group", "rss 100 KiB/process", "rss", "KiB/group"),
+            ("time 8 ms/request", "time 125 requests/s", "time", "ms/request"),
+        ] {
+            let row = shown(ALONE_RUN, &ALONE_RUN.replace(from, to), name);
+            assert_eq!((&row["is"], &row["before_unit"]), (&json!("unit_changed"), &json!(unit)));
         }
         let elsewhere = "test other ... measured cost 5 ms\nanswered other = 1\nok\n";
         let now = format!("{}{elsewhere}", ALONE_RUN.replace("yes", "no"));
-        assert_eq!(shown(&format!("{ALONE_RUN}{elsewhere}"), &now, "cost"), "5 ms, as before (5)");
+        assert_eq!(shown(&format!("{ALONE_RUN}{elsewhere}"), &now, "cost")["is"], "same");
     }
 
     #[test]
@@ -446,24 +493,21 @@ mod tests {
             ]
         };
         let shown = |then: [String; 2], now: [String; 2]| super::comparison(&then, &now).unwrap();
-        assert_eq!(
-            shown(runs([90, 10], "yes"), runs([11, 80], "yes")),
-            "a: 11 ms, as before (10)\nanswers: 1 the same, 0 OTHERS, 0 new"
-        );
+        let same = shown(runs([90, 10], "yes"), runs([11, 80], "yes"));
+        assert_eq!(rows(&same), ["a 11.0 same 10.0"]);
+        assert_eq!(same["answers"], json!({"same":1,"others":0,"new":0}));
         let unstable = shown(runs([90, 10], "yes"), runs([5, 80], "no"));
-        assert_eq!(
-            unstable,
-            "a: 5 ms, not compared (10): other answers\nanswers: 1 the same, 0 OTHERS, 0 new\nanswers: OTHERS in a repeat of now"
-        );
+        assert_eq!(rows(&unstable), ["a 5.0 not_compared 10.0"]);
+        assert_eq!(unstable["answers"], json!({"same":1,"others":0,"new":0,"unstable":["now"]}));
     }
 
     #[test]
     fn numbers_are_found_and_compared() {
         assert_eq!(number("test tests::speed ... measured next.ms 5.5 ms"), Some(("next.ms", 5.5, "ms")));
         assert_eq!((number("measured next.ms fast ms"), number("test tests::speed ... ok")), (None, None));
-        let verdict = |value| compare("a", value, "ms", Some((10.0, "ms")), None);
-        assert_eq!((verdict(5.0).as_str(), verdict(13.0).as_str()), ("a: 5 ms, better (10)", "a: 13 ms, WORSE (10)"));
-        assert!(verdict(12.0).contains("as before") && compare("a", 1.0, "ms", None, None).ends_with("new"));
+        let verdict = |value| compare("a", value, "ms", Some((10.0, "ms")), None)["is"].clone();
+        assert_eq!([verdict(5.0), verdict(13.0), verdict(12.0)], ["better", "worse", "same"]);
+        assert_eq!(compare("a", 0.1, "ms", None, None), json!({"name":"a","value":0.1,"unit":"ms","is":"new"}));
     }
 
     // The most memory that this process ever took, in KiB.
@@ -490,22 +534,22 @@ mod tests {
         };
         let (then, now) = (said(0, "ms"), said(gone, "us"));
         let mut times = Vec::new();
-        let mut shown = String::new();
+        let mut shown = Value::Null;
         for _ in 0..ROUNDS {
             let start = std::time::Instant::now();
             shown = comparison(&then, &now).unwrap();
             times.push(start.elapsed().as_micros());
         }
         times.sort_unstable();
-        let count = |text: &str| shown.lines().filter(|line| line.contains(text)).count();
+        let count = |is: &str| shown["metrics"].as_array().unwrap().iter().filter(|row| row["is"] == is).count();
         let changed = (gone..half).filter(|n| n % 20 == 19).count();
-        let missing = |kind| usize::from(gone == 0 || shown.contains(&format!("{kind}: {gone} missing [")));
-        let is_wrong = [count("unit changed") != changed, count("as before") != half - gone - changed];
-        let wrong = is_wrong.iter().filter(|wrong| **wrong).count() + 2 - missing("metrics") - missing("answers");
+        let missing = |of: &Value| usize::from(gone == 0 || of["missing"]["count"] == gone);
+        let is_wrong = [count("unit_changed") != changed, count("same") != half - gone - changed];
+        let wrong = is_wrong.iter().filter(|wrong| **wrong).count() + 2 - missing(&shown) - missing(&shown["answers"]);
         let name = format!("compare.{lines}.{percent}");
         println!("measured {name}.median {} us", (times[ROUNDS / 2 - 1] + times[ROUNDS / 2]) / 2);
         println!("measured {name}.peak {} KiB/process", peak());
-        println!("measured {name}.said {} bytes", shown.len());
+        println!("measured {name}.said {} bytes", shown.to_string().len());
         println!("measured {name}.wrong {wrong} verdicts");
         assert_eq!(wrong, 0);
     }

@@ -1,11 +1,13 @@
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::{Answer, CommandLine, Map, Plan, SHOWN};
+use serde_json::{Value, json};
+
+use super::{Answer, CommandLine, Map, Plan, few, no_name};
+use crate::fault::{At, Fault, fault};
 use crate::{Result, digest, rules};
 
 const NAME: usize = 4;
@@ -85,20 +87,19 @@ impl Map {
         format!("{}/{}:{}~{}", node.repo, node.file, node.lines.start(), self.mark(at))
     }
 
-    pub(super) fn identified_line(&self, at: usize) -> String {
-        self.line_as(at, self.id(at))
+    pub(super) fn identified_row(&self, at: usize) -> Value {
+        self.row_as(at, self.id(at))
     }
 
-    fn ids(&self, all: &[usize]) -> String {
-        let shown = all.iter().take(SHOWN).map(|at| self.id(*at)).collect::<Vec<_>>().join(" ");
-        if all.len() > SHOWN { format!("{shown} and {} more", all.len() - SHOWN) } else { shown }
+    fn ids(&self, all: &[usize]) -> Value {
+        few(&all.iter().map(|at| self.id(*at)).collect::<Vec<_>>())
     }
 
     // Lines above may shift; the file, the name and the text may not.
     pub(super) fn identified(&self, id: &str) -> Result<usize> {
         let parts = id.rsplit_once('~').and_then(|(place, mark)| Some((place.rsplit_once(':')?, mark)));
         let Some(((file, line), mark)) = parts.filter(|(_, mark)| mark.len() == NAME + TEXT && mark.is_ascii()) else {
-            return Err(format!("no ID {id}\nnext: find-ids WORDS").into());
+            return Err(fault!("bad_id", "id": id).next(&["query", "-"]).with("ask", "find-ids WORDS"));
         };
         let all = |fits: &dyn Fn(usize) -> bool| (0..self.nodes.len()).filter(|at| fits(*at)).collect::<Vec<_>>();
         let is_here = |at: usize| {
@@ -114,7 +115,7 @@ impl Map {
                 let exact: Vec<_> = same.iter().filter(on_line).collect();
                 return match exact.as_slice() {
                     [at] => Ok(**at),
-                    _ => Err(format!("ambiguous {id}: {}", self.ids(&same)).into()),
+                    _ => Err(fault!("ambiguous", "name": id, "ids": self.ids(&same))),
                 };
             }
         }
@@ -122,11 +123,10 @@ impl Map {
         let changed = all(&|at| self.mark(at).starts_with(name) && is_here(at));
         let moved = all(&|at| self.mark(at).ends_with(text));
         Err(match (changed.as_slice(), moved.as_slice()) {
-            ([], []) => format!("deleted {id}\nnext: find-ids WORDS"),
-            ([], moved) => format!("moved {id}: {}", self.ids(moved)),
-            (changed, _) => format!("changed {id}: {}", self.ids(changed)),
-        }
-        .into())
+            ([], []) => fault!("deleted", "id": id),
+            ([], moved) => fault!("moved", "id": id, "ids": self.ids(moved)),
+            (changed, _) => fault!("changed", "id": id, "ids": self.ids(changed)),
+        })
     }
 
     fn definitions(&self, found: Vec<Vec<usize>>, have: &BTreeSet<usize>) -> Definitions<'_> {
@@ -149,7 +149,7 @@ impl Map {
     // As `show` where that takes no more bytes: always when nothing repeats.
     pub(super) fn show_each(&self, names: &[&str]) -> Result<Answer<'_>> {
         let found = names.iter().map(|name| self.called(name)).collect::<Result<Vec<_>>>()?;
-        let plain = Answer::Text(self.shown(found.iter().flatten()));
+        let plain = Answer::Rows(self.shown(found.iter().flatten()));
         let count = found.iter().flatten().count();
         if found.iter().flatten().collect::<BTreeSet<_>>().len() == count {
             return Ok(plain);
@@ -158,9 +158,9 @@ impl Map {
         Ok(if serde_json::to_vec(&each)?.len() < serde_json::to_vec(&plain)?.len() { each } else { plain })
     }
 
-    pub(super) fn ids_of(&self, names: &[&str]) -> Result<String> {
+    pub(super) fn ids_of(&self, names: &[&str]) -> Result<Value> {
         let found = names.iter().map(|name| self.called(name)).collect::<Result<Vec<_>>>()?;
-        Ok(found.into_iter().flatten().map(|at| self.id(at)).collect::<Vec<_>>().join("\n"))
+        Ok(found.into_iter().flatten().map(|at| self.id(at)).collect())
     }
 
     fn one(&self, name: &str) -> Result<usize> {
@@ -171,10 +171,9 @@ impl Map {
             [at] => Ok(*at),
             [] => {
                 let near = self.search(name);
-                let near = self.ids(&near[..near.len().min(NEAR)]);
-                Err(format!("no {name}{}{near}", if near.is_empty() { "" } else { "; near: " }).into())
+                Err(no_name([name]).with("near", self.ids(&near[..near.len().min(NEAR)])))
             }
-            several => Err(format!("ambiguous {name}: {}", self.ids(several)).into()),
+            several => Err(fault!("ambiguous", "name": name, "ids": self.ids(several))),
         }
     }
 
@@ -183,21 +182,24 @@ impl Map {
         let (mut have, mut names) = (BTreeSet::new(), Vec::new());
         for arg in args {
             match arg.split_once('=') {
-                Some(("rows", n)) => rows = n.parse().map_err(|_| format!("{arg}: expected a number"))?,
-                Some(("bytes", n)) => bytes = n.parse().map_err(|_| format!("{arg}: expected a number"))?,
+                Some(("rows", n)) => rows = n.parse().at("arg", arg)?,
+                Some(("bytes", n)) => bytes = n.parse().at("arg", arg)?,
                 Some(("have", id)) => have.extend(self.identified(id)),
                 _ => names.push(*arg),
             }
         }
-        let (mut from, mut wrong) = (Vec::new(), String::new());
+        let (mut from, mut wrong) = (Vec::new(), Vec::new());
         for name in &names {
             match self.one(name) {
                 Ok(at) => from.push(at),
-                Err(error) => writeln!(wrong, "{error}")?,
+                Err(fault) => wrong.push(fault),
             }
         }
-        if !wrong.is_empty() || names.is_empty() {
-            return Err(if names.is_empty() { "expected bundle NAME.." } else { wrong.trim_end() }.into());
+        if names.is_empty() {
+            return Err(fault!("bad_request", "forms": [super::FORMS[5]]));
+        }
+        if !wrong.is_empty() {
+            return Err(Fault::all(wrong));
         }
         let whole = self.bundle_of(&from, &have);
         let needs = whole.size()?;
@@ -214,15 +216,9 @@ impl Map {
         while fits(self.bundle_of(&from[..=first], &have).size()?) {
             first += 1;
         }
-        Err(format!(
-            "too small: needs rows={} bytes={}, one by one rows={} bytes={}; missing: {}",
-            needs.0,
-            needs.1,
-            alone.0,
-            alone.1,
-            names[first..].join(" ")
-        )
-        .into())
+        let size = |(rows, bytes): (usize, usize)| json!({"rows":rows,"bytes":bytes});
+        let (needs, alone) = (size(needs), size(alone));
+        Err(fault!("too_small", "needs": needs, "one_by_one": alone, "missing": names[first..]))
     }
 
     fn bundle_of(&self, from: &[usize], have: &BTreeSet<usize>) -> Bundle<'_> {

@@ -46,7 +46,7 @@ impl Reader {
             *calls += 1;
             asked.push(format!("{question}\n"));
             let reply = session.ask(question);
-            if reply.failed() { Err(reply.error().to_string()) } else { Ok(reply) }
+            if reply.failed() { Err(reply.fault().0.to_string()) } else { Ok(reply) }
         };
         if self.layout == Layout::Separate {
             if changed {
@@ -56,7 +56,7 @@ impl Reader {
             let show = ask(&format!("show {names}"))?;
             let checks = ask(&format!("checks {names}"))?;
             let plan = checks.answer()["checks"].clone();
-            let bodies = show.answer().as_str().unwrap().split("\n\n").map(body).collect();
+            let bodies = show.answer().as_array().unwrap().iter().map(body).collect();
             let answers = [found.text, show.text, checks.text];
             let round: Vec<String> =
                 asked.into_iter().zip(answers).map(|(question, answer)| question + &answer).collect();
@@ -64,7 +64,7 @@ impl Reader {
                 self.input.truncate(1);
             }
             self.input.extend(round);
-            return if self.input.concat().len() > self.limit { Err("too small".into()) } else { Ok((bodies, plan)) };
+            return if self.input.concat().len() > self.limit { Err("too_small".into()) } else { Ok((bodies, plan)) };
         }
         let have = match self.layout {
             Layout::References => self.bodies.keys().map(|id| format!("have={id} ")).collect(),
@@ -92,8 +92,8 @@ impl Reader {
     }
 }
 
-fn body(shown: &str) -> String {
-    shown.split_once('\n').unwrap().1.into()
+fn body(shown: &Value) -> String {
+    shown[1].as_str().unwrap().into()
 }
 
 // Six rounds of the same question; before the fourth a file changes, before the fifth a dependency.
@@ -150,7 +150,7 @@ fn repeated_questions_end_right_in_every_layout() {
 fn every_layout_ends_under_a_small_budget() {
     for layout in ALL {
         let (totals, error) = replay(layout, 700, SHORT);
-        assert!(error.unwrap().starts_with("too small"), "{layout:?}");
+        assert_eq!(error.unwrap(), "too_small", "{layout:?}");
         assert_eq!((totals.calls <= 3, totals.complete), (true, 0), "{layout:?} {}", totals.calls);
     }
 }

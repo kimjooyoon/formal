@@ -6,8 +6,9 @@ use std::{env, fs};
 
 use serde_json::{Value, json};
 
+use crate::fault::{Fault, fault, text_of};
 use crate::ship::{Ci, TOOL, Uses, package, side_by_side, sources, uncommitted, waves, with_origin};
-use crate::{Result, Verdict, git, pin, rules, setup, worktree, write};
+use crate::{Result, git, pin, rules, setup, worktree, write};
 
 const POLL: Duration = Duration::from_secs(15);
 // In polls. A run that a push has started is there by then,
@@ -53,17 +54,18 @@ struct Run {
 
 // Hands the commits of this worktree, and of those with its name beside it, to the CI and says how all runs ended.
 // To weaken takes as many machines again, so only a commit that says so gets it: one on top of this, with the same files.
-pub fn hand(is_weakened: bool) -> Result<String> {
+pub fn hand(is_weakened: bool) -> Result<Value> {
     let here = Path::new(".").canonicalize()?;
     let branch = git(&here, &["branch", "--show-current"])?;
     let Some(name) = branch.strip_prefix(rules::BRANCH_PREFIX) else {
-        return Err(format!("{branch}: only a branch {}NAME is handed over", rules::BRANCH_PREFIX).into());
+        let form = format!("{}NAME", rules::BRANCH_PREFIX);
+        return Err(fault!("not_a_work_branch", "branch": branch, "form": form).next(&["worktree", "new", "NAME"]));
     };
     let folders = beside(&here, name, &branch)?;
     for folder in &folders {
         let changed = uncommitted(folder)?;
         if !changed.is_empty() {
-            return Err(format!("{}: uncommitted: {}", folder.display(), changed.join(" ")).into());
+            return Err(fault!("uncommitted", "folder": folder, "files": changed));
         }
         with_origin(folder, &["fetch", "-q", "origin", rules::BASE_BRANCH])?;
     }
@@ -78,8 +80,8 @@ pub fn hand(is_weakened: bool) -> Result<String> {
         if is_handed(&folder, &seen)? {
             // They were made elsewhere, and a push over them would lose them.
             if !seen.is_empty() && git(&folder, &["cat-file", "-e", &format!("{seen}^{{commit}}")]).is_err() {
-                let next = format!("next: git fetch origin {branch}, and take over what is new there");
-                return Err(format!("{}: {}\n{next}", folder.display(), unknown(&branch, &seen)).into());
+                let next = ["git", "fetch", "origin", &branch];
+                return Err(unknown(&branch, &seen).with("folder", folder).then(&next));
             }
             there.insert(package(&folder)?, seen);
             handed.insert(package(&folder)?, folder);
@@ -100,7 +102,7 @@ pub fn hand(is_weakened: bool) -> Result<String> {
         let near = expected(folder, &heads)?;
         let workflows = started(folder, &heads[name])?;
         if workflows.is_empty() {
-            return Err(format!("{name}: no workflow of {} starts for {branch}", heads[name]).into());
+            return Err(fault!("no_workflow", "repo": name, "commit": heads[name], "branch": branch));
         }
         let mut ci = Ci::new(folder)?;
         ci.head.clone_from(&heads[name]);
@@ -111,13 +113,13 @@ pub fn hand(is_weakened: bool) -> Result<String> {
     let passed = repos.iter().all(|repo| repo["passed"] == true);
     let ship = json!({"argv":["cargo","formal","ship","--ci","MESSAGE","[FOLDER..]"]});
     let next = if passed { json!({"ship":ship}) } else { json!({"again":{"argv":["cargo","formal","ci","--work"]}}) };
-    let said = json!({"branch":branch,"passed":passed,"repos":repos,"_links":next}).to_string();
-    if passed { Ok(said) } else { Err(Verdict(said).into()) }
+    let said = json!({"branch":branch,"passed":passed,"repos":repos,"_links":next});
+    if passed { Ok(said) } else { Err(Fault::new(said).with("error", "not_passed").answer()) }
 }
 
 fn beside(here: &Path, name: &str, branch: &str) -> Result<BTreeSet<PathBuf>> {
     let main = worktree::main_checkout()?;
-    let around = main.parent().ok_or("no folder around this one")?;
+    let around = main.parent().ok_or(fault!("no_folder"))?;
     let mut found = BTreeSet::from([here.to_path_buf()]);
     for entry in fs::read_dir(around)? {
         let folder = entry?.path().join(rules::WORKTREE_FOLDER).join(name);
@@ -134,8 +136,9 @@ fn published(folder: &Path, branch: &str) -> Result<String> {
     Ok(said.split_whitespace().next().unwrap_or_default().to_string())
 }
 
-fn unknown(branch: &str, seen: &str) -> String {
-    format!("origin has {branch} at {}, which isn't here", &seen[..seen.len().min(7)])
+// Origin has the branch at a commit that isn't here.
+fn unknown(branch: &str, seen: &str) -> Fault {
+    fault!("unknown_commit", "branch": branch, "commit": seen)
 }
 
 fn heads(folders: &BTreeMap<String, PathBuf>) -> Result<Near> {
@@ -231,11 +234,15 @@ impl Asked {
         Ok(runs)
     }
 
-    fn missing(&self, runs: &[Run]) -> Option<String> {
+    fn missing(&self, runs: &[Run]) -> Option<Fault> {
         let is_missing = |(name, _): &(&String, &Started)| !runs.iter().any(|run| run.workflow == **name);
         let (name, started) = self.workflows.iter().find(is_missing)?;
-        let next = "\nnext: delete the branch on origin and hand it over again: a push starts it only for files that it changes";
-        Some(format!("no run of {name} has started{}", if started.is_filtered { next } else { "" }))
+        let fault = fault!("no_run", "workflow": name);
+        // A push starts it only for files that it changes, so the branch has to go there anew.
+        Some(match &self.branch {
+            Some(branch) if started.is_filtered => fault.then(&["git", "push", "origin", "--delete", branch]),
+            _ => fault,
+        })
     }
 
     fn jobs(&self, run: &Run) -> Result<Vec<Value>> {
@@ -245,7 +252,7 @@ impl Asked {
             seconds:(try ((.completed_at|fromdate)-(.started_at|fromdate)) catch 0)}]";
         let mut jobs: Vec<Value> = serde_json::from_str(&self.ci.gh(&["api", &path, "--jq", ROW])?)?;
         for job in &mut jobs {
-            let id = job["id"].as_u64().ok_or("a job without a number")?;
+            let id = job["id"].as_u64().ok_or(fault!("job_without_id", "run": run.url))?;
             const SAID: &str = "[.[]|select(.title==\"tested\")|.message][0]";
             let said = self.ci.gh(&["api", &format!("repos/{repo}/check-runs/{id}/annotations"), "--jq", SAID])?;
             job["tested"] = tested(&said, &run.head).unwrap_or_default();
@@ -255,7 +262,7 @@ impl Asked {
                 let log = self.ci.gh(&["api", "--allow-escape-sequences", &path]);
                 job["why"] = match log.or_else(|_| self.ci.gh(&["api", &path])) {
                     Ok(log) => why(&log).into(),
-                    Err(error) => json!([format!("no log: {}", error.to_string().lines().next().unwrap_or_default())]),
+                    Err(fault) => json!({"error":"no_log","why":fault.said}),
                 };
             }
         }
@@ -341,9 +348,10 @@ fn followed(name: &str, asked: &Asked) -> Result<Value> {
             }
             again += 1;
         } else if is_past(LONGEST) || missing.is_some() && is_past(SOON * 3) {
-            let why = missing.unwrap_or_else(|| "not over".into());
+            let why = missing.unwrap_or_else(|| fault!("not_over"));
             let runs: Vec<Value> = runs.iter().map(|run| json!({"url":run.url,"status":run.status})).collect();
-            return Ok(json!({"repo":name,"commit":asked.ci.head,"passed":false,"error":why,"runs":runs}));
+            let why = why.with("repo", name).with("commit", &asked.ci.head);
+            return Ok(why.with("passed", false).with("runs", runs).said);
         }
         sleep(poll);
     }
@@ -371,7 +379,8 @@ fn answer(name: &str, asked: &Asked, judged: &[(&Run, Vec<Value>)], is_with_thes
     let mut said = json!({"repo":name,"commit":asked.ci.head,"with":asked.near,"passed":is_good && is_with_these,
         "runs":runs,"jobs":jobs});
     if !is_with_these {
-        said["error"] = "judged with other commits of its neighbours, or cancelled".into();
+        // Or cancelled.
+        said["error"] = "other_neighbours".into();
     }
     said
 }
@@ -402,6 +411,8 @@ fn why(log: &str) -> Vec<String> {
     let is_reason = |line: &String| {
         ["error", "##[error]", "fatal: "].iter().any(|word| line.starts_with(word))
             || ["panicked at", "FAILED"].iter().any(|word| line.contains(word))
+            // What this tool itself says.
+            || line.starts_with('{') && line.contains("\"error\":\"")
     };
     let all: Vec<String> = log.lines().filter(|line| !line.contains("\u{1b}[36;1m")).map(clean).collect();
     let end = all.iter().position(|line| line.starts_with("##[error]Process completed")).unwrap_or(all.len());
@@ -479,57 +490,56 @@ pub fn judged(all: &[PathBuf]) -> Result<Judged> {
     }
     let heads = heads(&folders)?;
     let judge = |name: &String, folder: &PathBuf| -> Result<(PathBuf, String)> {
-        let refused = |why: String| {
-            format!("{name}: the CI doesn't speak for {}: {why}\nnext: cargo formal ci --work", &heads[name][..7])
+        // The CI doesn't speak for this commit.
+        let refused = |fault: Fault| {
+            Err(fault.next(&["ci", "--work"]).with("repo", name).with("commit", &heads[name]).with("by", "ci"))
         };
         let changed: Vec<String> = uncommitted(folder)?.into_iter().filter(|path| !is_moved(path)).collect();
         if !changed.is_empty() {
-            return Err(refused(format!("not as committed: {}", changed.join(" "))).into());
+            return refused(fault!("not_as_committed", "files": changed));
         }
         // A changed workflow would be its own judge.
         let base = format!("origin/{}", rules::BASE_BRANCH);
         let unpinned = |commit: &str| -> Result<Vec<String>> {
             Ok(workflows(folder, commit)?.into_iter().map(|(name, text)| name + "\n" + &pin::unpinned(&text)).collect())
         };
+        let other = |code: Fault| {
+            let without_ci = code.next(&["ship", "MESSAGE"]).with("repo", name).with("commit", &heads[name]);
+            Err(without_ci.with("base", &base).with("by", "ci"))
+        };
         if unpinned("HEAD")? != unpinned(&base)? {
-            return Err(refused(format!("its workflows aren't those of {base}; ship without --ci")).into());
+            return other(fault!("other_workflows"));
         }
         if !git(folder, &["diff", "--name-only", &base, "HEAD", "--", "action.yml"])?.is_empty() {
-            return Err(refused(format!("its action isn't that of {base}; ship without --ci")).into());
+            return other(fault!("other_action"));
         }
         for pin in workflows(folder, "HEAD")?.values().flat_map(|text| pin::pins(text)) {
             if !is_published(&pin, folders.get(TOOL), &|| is_on_main(&pin))? {
-                let why =
-                    format!("its workflows run formal@{pin}, which isn't on main of {ACTION} nor shipped with this");
-                return Err(refused(why).into());
+                return refused(fault!("unpublished_action", "action": format!("{ACTION}@{pin}")));
             }
         }
         let near = expected(folder, &heads)?;
         let asked = Asked { ci: Ci::new(folder)?, branch: None, workflows: started(folder, &heads[name])?, near };
         let runs = asked.runs()?;
         if let Some(missing) = asked.missing(&runs) {
-            return Err(refused(missing).into());
+            return refused(missing);
         }
         let mut packages = BTreeSet::new();
         for run in &runs {
             if run.status != "completed" || run.conclusion != "success" {
-                return Err(refused(format!("{} {} {}", run.url, run.status, run.conclusion)).into());
+                let ended = [&run.status, &run.conclusion];
+                return refused(fault!("run_not_passed", "run": run.url, "status": ended[0], "conclusion": ended[1]));
             }
             for job in asked.jobs(run)? {
                 if job["conclusion"] == "skipped" {
                     continue;
                 }
                 if job["tested"].is_null() && !asked.near.is_empty() {
-                    let near = asked.near.keys().cloned().collect::<Vec<_>>().join(" ");
-                    let why = format!(
-                        "{} doesn't say which commits of {near} it ran with",
-                        job["name"].as_str().unwrap_or("a job")
-                    );
-                    return Err(refused(why).into());
+                    return refused(fault!("unknown_neighbours", "job": job["name"], "wanted": asked.near));
                 }
                 if !asked.is_with_its_neighbours(&job) {
                     let with = &job["tested"]["with"];
-                    return Err(refused(format!("{} ran with {with}, not {}", job["name"], json!(asked.near))).into());
+                    return refused(fault!("other_neighbours", "job": job["name"], "with": with, "wanted": asked.near));
                 }
                 packages.extend(job["tested"]["packages"].as_str().map(str::to_string));
             }
@@ -537,8 +547,8 @@ pub fn judged(all: &[PathBuf]) -> Result<Judged> {
         let mut packages = packages.into_iter();
         match (packages.next(), packages.next()) {
             (Some(one), None) => Ok((folder.clone(), one)),
-            (None, _) => Err(refused("no job says what it has tested".into()).into()),
-            _ => Err(refused("its jobs saw different packages of others".into()).into()),
+            (None, _) => refused(fault!("silent_jobs")),
+            _ => refused(fault!("different_packages")),
         }
     };
     let works = folders.iter().map(|(name, folder)| || judge(name, folder)).collect();
@@ -548,12 +558,11 @@ pub fn judged(all: &[PathBuf]) -> Result<Judged> {
 impl Judged {
     // Once the lock is the one that is published.
     pub fn holds(&self, folder: &Path) -> Result<()> {
-        let now = packages(&fs::read_to_string(folder.join("Cargo.lock"))?)?;
+        let now = packages(&text_of(folder.join("Cargo.lock"))?)?;
         if self.0.get(folder) != Some(&now) {
-            let why = "its lock now has other packages of others than the CI judged";
-            return Err(
-                format!("{}: {why}\nnext: commit the lock, then cargo formal ci --work", folder.display()).into()
-            );
+            // Once it is committed, the CI can judge it.
+            let next = ["git", "commit", "-m", "MESSAGE", "Cargo.lock"];
+            return Err(fault!("other_packages", "folder": folder, "file": "Cargo.lock").then(&next));
         }
         Ok(())
     }
@@ -566,7 +575,7 @@ pub fn forget(root: &Path, branch: &str, known: &str) -> Result<bool> {
         return Ok(false);
     }
     if there != known && git(root, &["merge-base", "--is-ancestor", &there, known]).is_err() {
-        return Err(unknown(branch, &there).into());
+        return Err(unknown(branch, &there));
     }
     with_origin(root, &["push", "-q", "origin", "--delete", branch])?;
     if let Ok(ci) = Ci::new(root) {
@@ -636,6 +645,8 @@ mod tests {
         assert_eq!((said.len(), said[0].as_str(), said[LINES - 1].as_str()), (LINES, "error 0", "error 99"));
         assert_eq!(why(&log(&["a", "b"])), ["a", "b"], "without a reason the end is told");
         assert!(why("").is_empty());
+        let own = r#"{"_links":{},"error":"cargo","said":"error[E1]: x"}"#;
+        assert_eq!(why(&log(&["Run cargo formal test", own, "##[error]Process completed with exit code 1."])), [own]);
     }
 
     #[test]

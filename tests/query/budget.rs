@@ -43,12 +43,8 @@ fn one_by_one(session: &mut Session, names: &[String], budget: usize) -> Run {
 // Asks for all at once; an answer that can't fit ends the work with what is missing and what is needed.
 fn at_once(session: &mut Session, names: &[String], budget: usize) -> Run {
     let reply = session.ask(&format!("bundle bytes={budget} {}", names.join(" ")));
-    let end = if reply.failed() { Err(reply.error().to_string()) } else { Ok(reply.text.clone()) };
+    let end = if reply.failed() { Err(reply.text.clone()) } else { Ok(reply.text.clone()) };
     Run { calls: 1, rereads: 0, most: reply.text.len(), end }
-}
-
-fn needed(error: &str) -> usize {
-    error.split_once(" bytes=").unwrap().1.split(',').next().unwrap().parse().unwrap()
 }
 
 #[test]
@@ -64,18 +60,19 @@ fn a_small_budget_ends_with_what_is_missing_instead_of_rereading() {
                     let answer: Value = serde_json::from_str(&answer).unwrap();
                     assert!(new.most <= budget);
                     let show = session.ask(&format!("show {}", names.join(" ")));
-                    assert_eq!(shown(&answer["answer"]), show.answer().as_str().unwrap());
+                    assert_eq!(&shown(&answer["answer"]), show.answer());
                     let checks = session.ask(&format!("checks {}", names.join(" ")));
                     assert_eq!(answer["answer"]["checks"], checks.answer()["checks"], "the same conclusion");
                 }
                 Err(error) => {
                     assert_eq!(at_once(&mut session, &names, budget).end.unwrap_err(), error, "asked again: the same");
-                    assert!(error.starts_with("too small: needs rows="), "{error}");
-                    let missing: Vec<&str> = error.rsplit_once("missing: ").unwrap().1.split(' ').collect();
-                    assert!(names.ends_with(&missing.iter().map(|name| name.to_string()).collect::<Vec<_>>()));
+                    let fault: Value = serde_json::from_str(&error).unwrap();
+                    assert_eq!(fault["error"], "too_small", "{error}");
+                    let missing: Vec<String> = serde_json::from_value(fault["missing"].clone()).unwrap();
+                    assert!(names.ends_with(&missing));
                     let fitting = &names[..files - missing.len()];
                     assert!(fitting.is_empty() || at_once(&mut session, fitting, budget).end.is_ok());
-                    let needs = needed(&error);
+                    let needs = fault["needs"]["bytes"].as_u64().unwrap() as usize;
                     assert!(at_once(&mut session, &names, needs - 1).end.is_err());
                     assert_eq!(at_once(&mut session, &names, needs).most, needs, "exactly what it needs");
                 }
@@ -126,7 +123,7 @@ fn rereads_under_a_budget() {
                     "answered {name} ends = {}",
                     match run.end {
                         Ok(_) => "complete".to_string(),
-                        Err(error) => error.split("; missing").next().unwrap().to_string(),
+                        Err(error) => error,
                     }
                 );
             }

@@ -2,6 +2,9 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use serde_json::{Value, json};
+
+use crate::fault::{At, fault};
 use crate::{Result, rules, setup};
 
 fn list() -> Result<PathBuf> {
@@ -14,9 +17,9 @@ pub fn known() -> Result<Vec<PathBuf>> {
 }
 
 pub fn manage(folder: &Path) -> Result<()> {
-    let folder = folder.canonicalize().map_err(|e| format!("{}: {e}", folder.display()))?;
+    let folder = folder.canonicalize().at("folder", folder)?;
     if !folder.join("Cargo.toml").exists() {
-        return Err(format!("{}: no Cargo project", folder.display()).into());
+        return Err(fault!("no_cargo_project", "folder": folder));
     }
     if !known()?.contains(&folder) {
         fs::create_dir_all(setup::cache()?)?;
@@ -26,14 +29,14 @@ pub fn manage(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn clean() -> Result<Vec<String>> {
+pub fn clean() -> Result<Vec<Value>> {
     let mut said = Vec::new();
     for target in known()?.into_iter().map(|folder| folder.join("target")) {
         let mib = size(&target) >> 20;
         if mib > rules::MAX_TARGET_MIB {
             said.push(match delete(&target) {
-                Ok(()) => format!("deleted {} ({mib} MiB)", target.display()),
-                Err(why) => format!("kept {} ({mib} MiB): {why}", target.display()),
+                Ok(()) => json!({"deleted":target,"mib":mib}),
+                Err(why) => json!({"kept":target,"mib":mib,"why":why.said}),
             });
         }
     }
@@ -42,12 +45,12 @@ pub fn clean() -> Result<Vec<String>> {
 
 fn delete(target: &Path) -> Result<()> {
     if target.is_symlink() || !fs::read_to_string(target.join("CACHEDIR.TAG")).is_ok_and(|tag| tag.contains("cargo")) {
-        return Err("Cargo didn't make it".into());
+        return Err(fault!("not_from_cargo"));
     }
     let mut held = Vec::new();
     for path in locks(target, 2)? {
         let lock = File::open(path)?;
-        lock.try_lock().map_err(|_| "a build is using it")?;
+        lock.try_lock().map_err(|_| fault!("in_use"))?;
         held.push(lock);
     }
     Ok(fs::remove_dir_all(target)?)

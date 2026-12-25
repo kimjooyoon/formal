@@ -139,7 +139,7 @@ impl Workspace {
 fn id(session: &mut Session, one: &Function) -> Option<String> {
     let reply = session.ask(&format!("ids {}", one.name));
     let prefix = format!("{}/{}:", one.repo, one.file);
-    let ids = reply.value["answer"].as_str()?.lines();
+    let ids = reply.value["answer"].as_array()?.iter().filter_map(Value::as_str);
     let line = |id: &str| id.strip_prefix(&prefix)?.split_once('~')?.0.parse::<usize>().ok();
     let near = ids.filter_map(|id| Some((line(id).filter(|line| *line <= one.line)?, id)));
     near.max().map(|(_, id)| id.to_string())
@@ -185,7 +185,7 @@ fn show_each_against_show() {
             }
             if call == "show-each" {
                 let show = session.ask(&format!("show {}", names.join(" ")));
-                assert_eq!(shown(replies[0].answer()), show.answer().as_str().unwrap());
+                assert_eq!(&shown(replies[0].answer()), show.answer());
                 assert!(replies[0].text.len() <= show.text.len(), "{what}: more bytes than show");
             }
             let name = format!("symbols.{what}.{call}");
@@ -218,7 +218,7 @@ fn bundles_of_real_changes() {
     for one in &cases {
         let Some(id) = id(&mut session, one) else { continue };
         let bundle = session.ask(&format!("bundle {limits} {id}")).answer().clone();
-        assert_eq!(shown(&bundle), session.ask(&format!("show {id}")).answer().as_str().unwrap());
+        assert_eq!(&shown(&bundle), session.ask(&format!("show {id}")).answer());
         let linked = session.ask(&format!("tests {id}")).answer()["linked"].as_array().unwrap().len();
         assert_eq!(rows(&bundle["tests"]).len(), linked, "{id}");
         let all: Vec<Row> = [rows(&bundle["users"]), rows(&bundle["tests"])].concat();

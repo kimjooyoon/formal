@@ -394,7 +394,8 @@ fn scopes_of_pinned_commits() {
             let place = format!("{}/{file}:", one.repo);
             let start = |id: &&str| id.strip_prefix(&place)?.split('~').next()?.parse::<usize>().ok();
             let above = |id: &&str| start(id).is_some_and(|start| start <= line);
-            let id = reply.value["answer"].as_str().and_then(|all| all.lines().filter(above).max_by_key(start));
+            let ids_there = reply.value["answer"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            let id = ids_there.filter(above).max_by_key(start);
             assert!(id.is_some(), "{place}{line} {name}: {}", reply.text);
             let text = planted.entry(file.clone()).or_insert_with(|| fs::read_to_string(folder.join(&file)).unwrap());
             let (Some(id), Some(next)) = (id, plant(text, line)) else {

@@ -3,16 +3,19 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use serde_json::{Value, json};
+
+use crate::fault::{At, fault, text_of};
 use crate::steady::{Versions, steady};
 use crate::{Result, digest, docs, files, is_kept, setup, ship, write};
 
 const PASSED: &str = "target/passed";
 const TRIES: usize = 3;
 
-pub fn check(fresh: bool) -> Result<String> {
+pub fn check(fresh: bool) -> Result<Value> {
     setup::installed()?;
     if !fresh && is_kept(Path::new(PASSED), || Ok(digest(versions()?))) {
-        return Ok("ok".into());
+        return Ok(json!({"ok":true}));
     }
     let work = || {
         let models = files(Path::new("spec"), "smt2")?;
@@ -23,7 +26,7 @@ pub fn check(fresh: bool) -> Result<String> {
     };
     let (seen, _) = steady(TRIES, versions, work)?;
     write(Path::new(PASSED), digest(seen))?;
-    Ok("ok".into())
+    Ok(json!({"ok":true}))
 }
 
 fn versions() -> Result<Versions> {
@@ -51,7 +54,7 @@ fn prove(fresh: bool) -> Result<()> {
     if antt.status.success() && findings.is_empty() {
         return Ok(());
     }
-    Err(format!("{}: {}\n{}", docs::SPECS, antt.status, findings.join("\n")).into())
+    Err(fault!("not_proven", "folder": docs::SPECS, "exit": antt.status.code(), "said": findings.join("\n")))
 }
 
 fn query(model: &str) -> Result<(&str, String, String)> {
@@ -78,13 +81,13 @@ fn query(model: &str) -> Result<(&str, String, String)> {
             '(' => {
                 if depth == 0 {
                     if checked {
-                        return Err(format!("byte {pos}: command after check-sat").into());
+                        return Err(fault!("after_check_sat", "byte": pos));
                     }
                     start = pos;
                 }
                 depth += 1;
             }
-            _ if depth == 0 => return Err(format!("byte {pos}: expected command").into()),
+            _ if depth == 0 => return Err(fault!("no_command", "byte": pos)),
             '"' | '|' => quote = Some(c),
             ')' => {
                 depth -= 1;
@@ -98,7 +101,7 @@ fn query(model: &str) -> Result<(&str, String, String)> {
                     "set-info" if status.is_none() && words.next() == Some(":status") => {
                         let value = words.next();
                         if !matches!(value, Some("sat" | "unsat")) || words.next().is_some() {
-                            return Err(format!("byte {start}: expected sat or unsat").into());
+                            return Err(fault!("bad_status", "byte": start, "forms": ["sat", "unsat"]));
                         }
                         status = value;
                         continue;
@@ -106,7 +109,7 @@ fn query(model: &str) -> Result<(&str, String, String)> {
                     "set-logic" | "declare-const" | "declare-fun" | "define-fun" | "declare-sort" | "define-sort" => {}
                     "assert" => last = Some(full.len()..full.len() + command.len() + 1),
                     "check-sat" if words.next().is_none() && last.is_some() => checked = true,
-                    _ => return Err(format!("byte {start}: unsupported or misplaced command {op}").into()),
+                    _ => return Err(fault!("bad_command", "byte": start, "command": op)),
                 }
                 full.push_str(command);
                 full.push('\n');
@@ -115,26 +118,26 @@ fn query(model: &str) -> Result<(&str, String, String)> {
         }
     }
     if depth != 0 {
-        return Err(format!("byte {start}: unfinished command").into());
+        return Err(fault!("unfinished_command", "byte": start));
     }
     if !checked {
-        return Err(format!("byte {}: missing final check-sat", model.len()).into());
+        return Err(fault!("no_check_sat", "byte": model.len()));
     }
     let mut premises = full.clone();
-    premises.replace_range(last.ok_or("missing assertion")?, "");
-    Ok((status.ok_or("byte 0: missing :status")?, full, premises))
+    premises.replace_range(last.ok_or(fault!("no_assertion", "byte": 0))?, "");
+    Ok((status.ok_or(fault!("no_status", "byte": 0))?, full, premises))
 }
 
 fn ask(path: &str) -> Result<()> {
-    let source = fs::read_to_string(path)?;
-    let (expected, model, premises) = query(&source).map_err(|e| format!("{path}: {e}"))?;
+    let source = text_of(path)?;
+    let (expected, model, premises) = query(&source).at("file", path)?;
     let found = z3(&model)?;
     if found != expected {
-        return Err(format!("{path}: expected {expected}, got {found}").into());
+        return Err(fault!("other_model_answer", "file": path, "wanted": expected, "found": found));
     }
     let premises = z3(&premises)?;
     if premises != "sat" {
-        return Err(format!("{path}: the premises alone are {premises}, so the answer says nothing").into());
+        return Err(fault!("premises_contradict", "file": path, "found": premises));
     }
     Ok(())
 }
@@ -150,11 +153,11 @@ fn z3(model: &str) -> Result<String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("z3: {e}"))?;
-    z3.stdin.take().ok_or("z3: no input")?.write_all(model.as_bytes())?;
+        .at("program", "z3")?;
+    z3.stdin.take().ok_or(fault!("no_pipe", "program": "z3"))?.write_all(model.as_bytes())?;
     let output = z3.wait_with_output()?;
     if !output.status.success() {
-        return Err(format!("z3: {}", output.status).into());
+        return Err(fault!("command", "program": "z3", "exit": output.status.code()));
     }
     Ok(String::from_utf8(output.stdout)?.trim().to_string())
 }
@@ -163,14 +166,12 @@ pub fn compare() -> Result<()> {
     let outputs = docs::outputs()?;
     for (path, text) in &outputs {
         if fs::read_to_string(path).ok().as_ref() != Some(text) {
-            return Err(format!("{path} is out of date\nnext: cargo formal gen").into());
+            return Err(fault!("out_of_date", "file": path).next(&["gen"]));
         }
     }
     for path in files(Path::new("."), "md")? {
         if !outputs.contains_key(&path) {
-            return Err(
-                format!("{path} isn't generated\nnext: write it as `@doc` blocks (see src/docs.rs of formal)").into()
-            );
+            return Err(fault!("not_generated", "file": path, "write": "@doc blocks"));
         }
     }
     Ok(())
@@ -207,7 +208,7 @@ fn unsupported_or_ambiguous_models_are_rejected() {
         "(assert |oops)",
     ] {
         let error = query(&format!("(set-info :status sat){commands}")).unwrap_err();
-        assert!(error.to_string().contains("byte"), "{commands}: {error}");
+        assert!(error.said["byte"].is_number(), "{commands}: {error}");
     }
     assert!(query("(assert true)(check-sat)").is_err());
 }
@@ -221,7 +222,7 @@ fn contradictory_premises_are_rejected_however_they_are_written() {
     let path = folder.join("model.smt2").display().to_string();
     let asked = |text: String| {
         fs::write(&path, text).unwrap();
-        ask(&path).map_err(|e| e.to_string())
+        ask(&path)
     };
     for gap in ["", "\n", "\n  ", "\n\t", "\r\n", "\r\n\t", "\n; (assert true) (check-sat)\n"] {
         for end in [" ", "\n    ", "\r\n\t"] {
@@ -232,7 +233,8 @@ fn contradictory_premises_are_rejected_however_they_are_written() {
             };
             assert_eq!(asked(model("(< people 4000)")), Ok(()), "{gap:?} {end:?}");
             let error = asked(model("(< people 0)")).unwrap_err();
-            assert!(error.contains("the premises alone are unsat"), "{gap:?} {end:?}: {error}");
+            let wanted = fault!("premises_contradict", "file": path, "found": "unsat");
+            assert_eq!(error, wanted, "{gap:?} {end:?}");
         }
     }
     fs::remove_dir_all(folder).unwrap();

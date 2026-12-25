@@ -1,6 +1,7 @@
 use crate::Result;
+use crate::fault::{At, fault, text_of};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path};
@@ -57,15 +58,15 @@ impl Graph {
                 })
                 || [&n.uses, &n.inputs, &n.out, &n.guard, &n.src, &n.test].iter().any(|xs| !unique(xs))
             {
-                return Err(format!("{FILE}: invalid node {}", n.id).into());
+                return Err(fault!("invalid_node", "file": FILE, "node": n.id));
             }
             for i in &n.inputs {
                 if !ids.contains(i) {
-                    return Err(format!("{FILE}: {} requires earlier {i}", n.id).into());
+                    return Err(fault!("no_earlier_node", "file": FILE, "node": n.id, "in": i));
                 }
             }
             if !ids.insert(&n.id) {
-                return Err(format!("{FILE}: duplicate {}", n.id).into());
+                return Err(fault!("duplicate_node", "file": FILE, "node": n.id));
             }
         }
         if !valid(&graph.repo)
@@ -73,7 +74,7 @@ impl Graph {
             || !unique(&graph.roots)
             || graph.roots.iter().any(|id| !ids.contains(id))
         {
-            return Err(format!("{FILE}: invalid repo or roots").into());
+            return Err(fault!("invalid_graph", "file": FILE, "fields": ["repo", "roots"]));
         }
         Ok(graph)
     }
@@ -88,7 +89,7 @@ impl Graph {
             }
         }
         if let Some(missing) = need.first() {
-            return Err(format!("unknown graph node {missing}").into());
+            return Err(unknown(missing));
         }
         selected.reverse();
         Ok(selected)
@@ -104,21 +105,25 @@ impl Graph {
                     || !matches!(path.extension().and_then(|x| x.to_str()), Some("rs" | "antt" | "smt2" | "rt" | "txt"))
                     || reference.ends_with('#')
                 {
-                    return Err(format!("{FILE}: {} invalid {reference}", n.id).into());
+                    return Err(fault!("invalid_reference", "file": FILE, "node": n.id, "reference": reference));
                 }
                 let text = match files.entry(file) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(e) => e.insert(
-                        fs::read_to_string(root.join(path)).map_err(|err| format!("{FILE}: {} {file}: {err}", n.id))?,
-                    ),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(fs::read_to_string(root.join(path)).at("node", &n.id).at("reference", reference)?)
+                    }
                 };
                 if !text.contains(anchor) {
-                    return Err(format!("{FILE}: {} missing {reference}", n.id).into());
+                    return Err(fault!("missing_reference", "file": FILE, "node": n.id, "reference": reference));
                 }
             }
         }
         Ok(())
     }
+}
+
+fn unknown(node: &str) -> crate::Fault {
+    fault!("unknown_node", "node": node).next(&["graph", "--list"])
 }
 
 struct Session {
@@ -137,11 +142,11 @@ impl Session {
 
     fn load(&mut self, repo: &str) -> Result<&Graph> {
         if !self.graphs.contains_key(repo) {
-            let folder = self.siblings.get(repo).ok_or_else(|| format!("unknown graph repository {repo}"))?;
-            let graph =
-                Graph::read(&fs::read_to_string(folder.join(FILE)).map_err(|e| format!("{repo}/{FILE}: {e}"))?)?;
+            let folder = self.siblings.get(repo).ok_or_else(|| fault!("unknown_repository", "repo": repo))?;
+            let text = text_of(folder.join(FILE)).at("repo", repo)?;
+            let graph = Graph::read(&text).at("repo", repo)?;
             if graph.repo != repo {
-                return Err(format!("expected {repo}, found {}", graph.repo).into());
+                return Err(fault!("other_repository", "repo": repo, "found": graph.repo));
             }
             self.graphs.insert(repo.to_owned(), graph);
         }
@@ -157,7 +162,7 @@ impl Session {
             work.entry(repo.to_owned()).or_default().insert(id.to_owned());
         }
         if work.is_empty() {
-            return Err("expected [--linked] [REPO/]ID...".into());
+            return Err(fault!("no_ids", "form": "[--linked] [REPO/]ID..."));
         }
         let mut chosen = BTreeMap::<String, BTreeSet<String>>::new();
         while let Some((repo, ids)) = work.pop_first() {
@@ -167,7 +172,7 @@ impl Session {
                 continue;
             }
             let g = self.load(&repo)?;
-            let nodes = g.select(&pending).map_err(|e| format!("{repo}: {e}"))?;
+            let nodes = g.select(&pending).at("repo", &repo)?;
             for node in nodes {
                 if names.insert(node.id.clone()) && linked {
                     for use_id in &node.uses {
@@ -185,15 +190,15 @@ impl Session {
         Ok(serde_json::to_string(&result)?)
     }
 
-    fn stream(&mut self, input: impl std::io::BufRead, mut output: impl std::io::Write) -> Result<String> {
+    fn stream(&mut self, input: impl std::io::BufRead, mut output: impl std::io::Write) -> Result<Value> {
         for line in input.lines() {
             match self.answer(&line?) {
                 Ok(data) => writeln!(output, "{{\"answer\":{data}}}")?,
-                Err(e) => writeln!(output, "{{\"error\":{}}}", serde_json::to_string(&e.to_string())?)?,
+                Err(fault) => writeln!(output, "{fault}")?,
             }
             output.flush()?;
         }
-        Ok(String::new())
+        Ok(Value::Null)
     }
 }
 
@@ -208,25 +213,25 @@ struct Edit {
     roots: Option<Vec<String>>,
 }
 
-fn edit(root: &Path, change: Edit) -> Result<String> {
+fn edit(root: &Path, change: Edit) -> Result<Value> {
     use std::io::Write;
     let file = root.join(FILE);
     let lock = fs::OpenOptions::new().create(true).append(true).open(root.join("target/graph.lock"))?;
     lock.lock()?;
-    let old = fs::read_to_string(&file)?;
+    let old = text_of(&file)?;
     if change.base != crate::digest(&old) {
-        return Err("stale graph base: refresh --state".into());
+        return Err(fault!("stale_base", "base": change.base).next(&["graph", "--state"]));
     }
     let mut graph = Graph::read(&old)?;
     let mut touched = BTreeSet::new();
     for id in change.remove {
-        let at = graph.nodes.iter().position(|n| n.id == id).ok_or_else(|| format!("unknown node {id}"))?;
+        let at = graph.nodes.iter().position(|n| n.id == id).ok_or_else(|| unknown(&id))?;
         graph.nodes.remove(at);
         touched.insert(id);
     }
     for node in change.put {
         if !touched.insert(node.id.clone()) {
-            return Err(format!("conflicting edit {}", node.id).into());
+            return Err(fault!("edited_twice", "node": node.id));
         }
         match graph.nodes.iter_mut().find(|n| n.id == node.id) {
             Some(place) => *place = node,
@@ -254,14 +259,16 @@ fn edit(root: &Path, change: Edit) -> Result<String> {
         }
         result?;
     }
-    Ok(json!({"base":crate::digest(&next),"changed":old!=next,"_links":{"next":{"href":"formal:gen","argv":["cargo","formal","gen"]}}}).to_string())
+    Ok(
+        json!({"base":crate::digest(&next),"changed":old!=next,"_links":{"next":{"href":"formal:gen","argv":["cargo","formal","gen"]}}}),
+    )
 }
 
 fn link(id: &str) -> serde_json::Value {
     json!({"href":format!("formal:graph/{id}"),"argv":["cargo","formal","graph","--nav",id]})
 }
 
-fn navigate(g: &Graph, id: Option<&str>) -> Result<String> {
+fn navigate(g: &Graph, id: Option<&str>) -> Result<Value> {
     let mut links = json!({"home":{"href":"formal:graph","argv":["cargo","formal","graph","--nav"]},"tools":link("@tools"),"tasks":link("@tasks")});
     let mut data = json!({"repo":g.repo});
     match id {
@@ -281,10 +288,10 @@ fn navigate(g: &Graph, id: Option<&str>) -> Result<String> {
         Some("@tasks") => links["item"] = g.nodes.iter().map(|n| link(&n.id)).collect(),
         Some(key) if key.starts_with("@:") => {
             let name = &key[2..];
-            data["help"] = crate::help(name)?.into();
+            data["calls"] = crate::help(name)?;
         }
         Some(key) => {
-            let n = g.nodes.iter().find(|n| n.id == key).ok_or_else(|| format!("unknown graph node {key}"))?;
+            let n = g.nodes.iter().find(|n| n.id == key).ok_or_else(|| unknown(key))?;
             data["task"] = serde_json::to_value(n)?;
             links["edit-state"] =
                 json!({"href":format!("formal:graph/state/{key}"),"argv":["cargo","formal","graph","--state",key]});
@@ -300,7 +307,7 @@ fn navigate(g: &Graph, id: Option<&str>) -> Result<String> {
     }
     links["self"] = id.map(link).unwrap_or_else(|| links["home"].clone());
     data["_links"] = links;
-    Ok(data.to_string())
+    Ok(data)
 }
 
 pub fn affected(folders: &BTreeMap<String, std::path::PathBuf>, files: &BTreeSet<String>) -> Vec<String> {
@@ -321,21 +328,23 @@ pub fn affected(folders: &BTreeMap<String, std::path::PathBuf>, files: &BTreeSet
     ids
 }
 
-pub fn query(ids: &[&str]) -> Result<String> {
+pub fn query(ids: &[&str]) -> Result<Value> {
     if ids == ["--edit"] {
         fs::create_dir_all("target")?;
         return edit(Path::new("."), serde_json::from_reader(std::io::stdin().lock())?);
     }
-    let text = fs::read_to_string(FILE)?;
+    let text = text_of(FILE)?;
     let graph = Graph::read(&text)?;
     match ids {
-        ["--nav"]=>navigate(&graph,None),
-        ["--nav",id]=>navigate(&graph,Some(id)),
-        ["--state", names @ ..]=>Ok(json!({"repo":graph.repo,"base":crate::digest(&text),"roots":graph.roots,"nodes":graph.select(names)?,"_links":{"edit":{"href":"formal:graph/edit","argv":["cargo","formal","graph","--edit"],"stdin":{"base":crate::digest(&text),"put":[],"remove":[]},"node":{"required":["id","out","src"],"optional":["in","uses","guard","op","test","example"]},"semantics":"replace entire nodes or append new ones in prerequisite order, optional roots replacement"}}}).to_string()),
+        ["--nav"] => navigate(&graph, None),
+        ["--nav", id] => navigate(&graph, Some(id)),
+        ["--state", names @ ..] => Ok(
+            json!({"repo":graph.repo,"base":crate::digest(&text),"roots":graph.roots,"nodes":graph.select(names)?,"_links":{"edit":{"href":"formal:graph/edit","argv":["cargo","formal","graph","--edit"],"stdin":{"base":crate::digest(&text),"put":[],"remove":[]},"node":{"required":["id","out","src"],"optional":["in","uses","guard","op","test","example"]},"semantics":"replace entire nodes or append new ones in prerequisite order, optional roots replacement"}}}),
+        ),
         ["-"] => Session::new(graph, crate::ship::around()?).stream(std::io::stdin().lock(), std::io::stdout().lock()),
-        [] => Ok(serde_json::to_string(&graph.roots)?),
-        ["--list"] => Ok(serde_json::to_string(&graph.nodes.iter().map(|n| &n.id).collect::<Vec<_>>())?),
-        _ => Ok(serde_json::to_string(&graph.select(ids)?)?),
+        [] => Ok(json!(graph.roots)),
+        ["--list"] => Ok(graph.nodes.iter().map(|n| n.id.as_str()).collect()),
+        _ => Ok(json!(graph.select(ids)?)),
     }
 }
 
@@ -343,7 +352,7 @@ pub fn generate(outputs: &mut BTreeMap<String, String>) -> Result<()> {
     if !Path::new(FILE).try_exists()? {
         return Ok(());
     }
-    let g = Graph::read(&fs::read_to_string(FILE)?)?;
+    let g = Graph::read(&text_of(FILE)?)?;
     g.evidence(Path::new("."))?;
     let boot = json!({"_links":{"entry":{"href":"formal:graph","argv":["cargo","formal"]}}});
     // Only the README says where it comes from: agents read the others whole in every session.
@@ -353,7 +362,7 @@ pub fn generate(outputs: &mut BTreeMap<String, String>) -> Result<()> {
     for (file, body) in [("README.md", readme.as_str()), ("AGENTS.md", agents), ("CLAUDE.md", "@AGENTS.md")] {
         let text = format!("{body}\n");
         if outputs.insert(file.into(), text).is_some() {
-            return Err(format!("{file}: graph conflicts with @doc").into());
+            return Err(fault!("generated_twice", "file": file, "by": [FILE, "@doc"]));
         }
     }
     Ok(())
@@ -444,13 +453,13 @@ mod tests {
     #[test]
     fn navigation_exposes_every_registered_tool_and_both_directions() {
         let g = Graph::read(SAMPLE).unwrap();
-        let nav = |id: &str| serde_json::from_str::<serde_json::Value>(&navigate(&g, Some(id)).unwrap()).unwrap();
+        let nav = |id: &str| navigate(&g, Some(id)).unwrap();
         let tools = nav("@tools");
         for (group, name) in crate::names() {
             let target = format!("@:{name}");
             assert!(tools["_links"][group].as_array().unwrap().contains(&link(&target)));
-            let said = nav(&target)["help"].as_str().unwrap().to_string();
-            assert!(said.lines().all(|line| crate::first(line).trim_end_matches(':') == name), "{said}");
+            let calls = nav(&target)["calls"].as_array().unwrap().clone();
+            assert!(calls.iter().all(|call| crate::first(call[0].as_str().unwrap()) == name), "{calls:?}");
         }
         assert_eq!(
             tools["_links"]["keep"].as_array().unwrap().iter().filter(|one| **one == link("@:worktree")).count(),

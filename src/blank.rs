@@ -4,7 +4,10 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::subject::{Subject, Verdict, apply, bench, commit, copy, counted, flaky, run};
+use serde_json::{Value, json};
+
+use crate::fault::fault;
+use crate::subject::{Subject, Verdict, apply, bench, commit, copy, counted, run};
 use crate::{Result, git, ship, write};
 
 const HIDDEN: [(&str, &str); 2] =
@@ -42,8 +45,8 @@ fn sets() -> Result<Vec<Set>> {
 
 fn case<'a>(sets: &'a [Set], name: &str) -> Result<(&'a Set, &'a Case)> {
     let all = || sets.iter().flat_map(|set| set.cases.iter().map(move |case| (set, case)));
-    let names = || all().map(|(_, case)| case.name.as_str()).collect::<Vec<_>>().join(" ");
-    all().find(|(_, case)| case.name == name).ok_or_else(|| format!("no case {name}: {}", names()).into())
+    let names = || all().map(|(_, case)| case.name.as_str()).collect::<Vec<_>>();
+    all().find(|(_, case)| case.name == name).ok_or_else(|| fault!("no_case", "case": name, "cases": names()))
 }
 
 impl Set {
@@ -81,7 +84,7 @@ impl Set {
     }
 
     fn verdict(&self, case: &Case, patch: &str, place: &Path, is_whole: bool) -> Result<Verdict> {
-        let verdict = |is_solved, said: String| Ok(Verdict { is_solved, said, of: patch.into() });
+        let verdict = |is_solved, said: Value| Ok(Verdict { is_solved, said, of: patch.into() });
         self.put(case, place)?;
         let file = place.join(&self.file);
         let blanked = fs::read_to_string(&file)?;
@@ -91,36 +94,39 @@ impl Set {
         let changed = git(place, &["status", "--porcelain", "--untracked-files=all"])?;
         let mut others = changed.lines().filter_map(|line| line.trim_start().split_once(' '));
         if let Some((_, other)) = others.find(|(_, file)| file.trim() != self.file) {
-            return verdict(false, format!("rejected: changes {}", other.trim()));
+            return verdict(false, json!({"rejected":"changes_others","file":other.trim()}));
         }
         let text = fs::read_to_string(&file)?;
         // The tests stand in the same file.
         if !blank(&text, &case.blank).is_ok_and(|text| text == blanked) {
-            return verdict(false, "rejected: changes more than the blanks".into());
+            return verdict(false, json!({"rejected":"changes_more"}));
         }
         for other in self.changed(case)?.keys() {
             write(&place.join(other), self.original(other)?)?;
         }
         let text = filled(&self.original(&self.file)?, &text, &case.blank)?;
-        let hidden = HIDDEN.iter().find(|(name, _)| *name == self.hidden).ok_or("no hidden tests")?.1;
+        let hidden = HIDDEN.iter().find(|(name, _)| *name == self.hidden).ok_or(fault!("no_hidden_tests"))?.1;
         write(&file, text.clone() + hidden)?;
         let Some(hidden) = run(place, &["test", "--lib"], &["hidden::"])? else {
-            return verdict(false, "rejected: doesn't compile".into());
+            return verdict(false, json!({"rejected":"not_compiled"}));
         };
         let is_open = |name: &str| name.contains("hidden::unspecified_");
         let known = hidden.tests.iter().filter(|(name, _)| !is_open(name));
         let mut is_solved = known.clone().all(|(_, passed)| *passed);
-        let mut said = format!("hidden {}", counted(known));
+        let mut said = json!({"hidden":counted(known),"depth":case.blank.len()});
         let mut unsteady = hidden.flaky;
         if is_whole {
             write(&file, text)?;
-            let all = run(place, &["test", "--no-fail-fast"], &[])?.ok_or("it compiled before")?;
+            let all = run(place, &["test", "--no-fail-fast"], &[])?.ok_or(fault!("not_compiled"))?;
             is_solved &= all.tests.values().all(|passed| *passed);
-            said += &format!(", tests {}", counted(all.tests.iter()));
+            said["tests"] = counted(all.tests.iter());
             unsteady.extend(all.flaky);
         }
         let open = hidden.tests.iter().filter(|(name, _)| is_open(name));
-        said += &format!(", unspecified {}, depth {}{}", counted(open), case.blank.len(), flaky(&unsteady));
+        said["unspecified"] = counted(open);
+        if !unsteady.is_empty() {
+            said["flaky"] = json!(unsteady);
+        }
         verdict(is_solved, said)
     }
 }
@@ -134,11 +140,11 @@ fn function(lines: &[&str], start: &str) -> Result<(usize, usize, usize)> {
             .any(|seen| line.strip_prefix(seen).is_some_and(|line| line.starts_with(start)))
     };
     let all: Vec<usize> = (0..lines.len()).filter(|at| is_start(&lines[*at])).collect();
-    let [first] = all[..] else { return Err(format!("{start}: {} places", all.len()).into()) };
+    let [first] = all[..] else { return Err(fault!("not_one_place", "start": start, "places": all.len())) };
     let indent = &lines[first][..lines[first].len() - lines[first].trim_start().len()];
-    let open = (first..lines.len()).find(|at| lines[*at].ends_with('{')).ok_or("no body")?;
+    let open = (first..lines.len()).find(|at| lines[*at].ends_with('{')).ok_or(fault!("no_body", "start": start))?;
     let end = format!("{indent}}}");
-    let close = (open..lines.len()).find(|at| lines[*at] == end).ok_or("no end")?;
+    let close = (open..lines.len()).find(|at| lines[*at] == end).ok_or(fault!("no_end", "start": start))?;
     Ok((first, open, close))
 }
 
@@ -180,35 +186,31 @@ fn without(text: &str, start: &str) -> Result<String> {
     Ok(lines.join("\n") + "\n")
 }
 
-pub fn list() -> Result<String> {
-    let mut lines = Vec::new();
-    for set in sets()? {
-        for case in &set.cases {
-            lines.push(format!("{} depth {} in {}", case.name, case.blank.len(), set.file));
-        }
+pub fn list() -> Result<Value> {
+    let of = |set: Set| {
+        let case = |case: &Case| json!({"case":case.name,"depth":case.blank.len(),"withheld":case.withheld});
         let tests = set.restating.iter().map(|(file, tests)| {
             let names = tests.iter().map(|test| test.trim_start_matches("fn ").trim_end_matches('('));
-            format!("{file} {}", names.collect::<Vec<_>>().join(" "))
+            (file, names.collect::<Vec<_>>())
         });
-        let names: Vec<&str> = set.cases.iter().filter(|case| case.withheld).map(|case| &*case.name).collect();
-        lines.push(format!("withheld from {}: {}", names.join(" "), tests.collect::<Vec<_>>().join("; ")));
-    }
-    Ok(lines.join("\n"))
+        let (cases, tests): (Vec<_>, BTreeMap<_, _>) = (set.cases.iter().map(case).collect(), tests.collect());
+        json!({"file":set.file,"cases":cases,"withheld":tests})
+    };
+    Ok(sets()?.into_iter().map(of).collect())
 }
 
-pub fn start(name: &str, subject: Option<&str>) -> Result<String> {
+pub fn start(name: &str, subject: Option<&str>) -> Result<Value> {
     let sets = sets()?;
     let (set, case) = case(&sets, name)?;
     let subject = Subject::new(&format!("blank/{name}"), subject, &[], |repo| set.put(case, repo))?;
-    Ok(format!(
-        "Work only in {}, keep files of your own only in {}, run what you build there only with XDG_CACHE_HOME={}, and read nothing of any other copy of {}. {}\n{}",
+    Ok(subject.brief(format!(
+        "Work only in {}, keep files of your own only in {}, run what you build there only with XDG_CACHE_HOME={}, and read nothing of any other copy of {}. {}",
         subject.repo().display(),
         subject.file("own").display(),
         subject.file("cache").display(),
         ship::TOOL,
-        set.request.replace("FILE", &set.file),
-        subject.judge()
-    ))
+        set.request.replace("FILE", &set.file)
+    )))
 }
 
 pub fn judge(name: &str, subject: &Subject) -> Result<Verdict> {
@@ -265,7 +267,7 @@ mod tests {
             let deepest = set.cases.iter().max_by_key(|case| case.blank.len()).unwrap();
             for case in &set.cases {
                 let Verdict { is_solved, said, .. } = judge(case, "", false);
-                assert!(!is_solved && said.starts_with("hidden "), "{}: {said}", case.name);
+                assert!(!is_solved && said["hidden"].is_object(), "{}: {said}", case.name);
                 println!("answered blank.{} = {said}", case.name);
                 let Verdict { is_solved, said, .. } = judge(case, &patch(case, &original), std::ptr::eq(case, deepest));
                 assert!(is_solved, "{}: {said}", case.name);
@@ -275,7 +277,7 @@ mod tests {
                 assert_eq!(original.matches(right).count(), 1, "{name}");
                 let Verdict { is_solved, said, .. } =
                     judge(deepest, &patch(deepest, &original.replace(right, wrong)), false);
-                assert!(!is_solved && said.starts_with("hidden "), "{name}: {said}");
+                assert!(!is_solved && said["hidden"].is_object(), "{name}: {said}");
                 println!("answered mistake.{name} = {said}");
             }
             let first = deepest.blank[0].trim_end_matches('(');
@@ -286,11 +288,11 @@ mod tests {
                 diff(&place, &[]).unwrap()
             };
             for (name, patch, why) in [
-                ("more", renamed(first, &format!("// More.\n    {first}")), "changes more"),
-                ("syntax", renamed("todo!()", "let"), "doesn't compile"),
+                ("more", renamed(first, &format!("// More.\n    {first}")), "changes_more"),
+                ("syntax", renamed("todo!()", "let"), "not_compiled"),
             ] {
                 let said = judge(deepest, &patch, false).said;
-                assert!(said.starts_with(&format!("rejected: {why}")), "{name}: {said}");
+                assert_eq!(said["rejected"], why, "{name}: {said}");
                 println!("answered rejected.{}.{name} = {said}", set.hidden);
             }
         }

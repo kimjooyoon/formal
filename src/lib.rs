@@ -4,6 +4,7 @@ mod builds;
 mod check;
 mod docs;
 mod fast;
+mod fault;
 mod graph;
 mod hook;
 mod map;
@@ -25,24 +26,14 @@ mod switch;
 mod tasks;
 mod worktree;
 
-use std::error::Error;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+use fault::{At, Fault, fault, text_of};
+use serde_json::{Value, json};
 
-// The tool worked, and the answer is no: not a failed call.
-#[derive(Debug)]
-struct Verdict(String);
-
-impl std::fmt::Display for Verdict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl Error for Verdict {}
+type Result<T> = std::result::Result<T, Fault>;
 
 const MISTAKES: usize = 160;
 
@@ -170,35 +161,27 @@ pub fn main() -> ExitCode {
         return code;
     }
     if let Err(error) = hook::renew() {
-        eprintln!("the hooks stay as they are: {error}");
+        eprintln!("{}", json!({"warning":"hooks_kept","why":error.said}));
     }
     match dispatch(&args) {
+        // It has answered line by line, or has nothing to say to Claude Code.
+        Ok(Value::Null) => ExitCode::SUCCESS,
         Ok(done) => {
-            if !done.is_empty() {
-                println!("{done}");
-            }
+            println!("{done}");
             ExitCode::SUCCESS
-        }
-        Err(error) if error.is::<Verdict>() && args.starts_with(&["ci", "--work"]) => {
-            println!("{error}");
-            ExitCode::FAILURE
-        }
-        Err(error) if args.first() == Some(&"verify") || args.starts_with(&["ci", "--work"]) => {
-            println!("{}", serde_json::json!({"error":error.to_string()}));
-            ExitCode::FAILURE
         }
         Err(error) if args == ["hook"] => {
             eprintln!("{error}");
             ExitCode::from(2)
         }
         Err(error) => {
-            println!("error: {error}");
+            println!("{error}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn dispatch(args: &[&str]) -> Result<String> {
+fn dispatch(args: &[&str]) -> Result<Value> {
     let args: &[&str] = if args.is_empty() { &["graph", "--nav"] } else { args };
     if args == ["hook"] {
         return hook::hook();
@@ -212,10 +195,13 @@ fn dispatch(args: &[&str]) -> Result<String> {
     if std::env::var_os("FORMAL_ROOT").is_some() { work() } else { record::timed(args[0], Path::new("."), work) }
 }
 
-fn help(name: &str) -> Result<String> {
-    let about = |(call, does): &(&str, &str)| (first(call) == name).then(|| format!("{call}: {does}"));
-    let lines: Vec<String> = TOOLS.iter().flat_map(|(_, tools)| tools.iter().filter_map(about)).collect();
-    if lines.is_empty() { Err(format!("no tool {name}").into()) } else { Ok(lines.join("\n")) }
+fn help(name: &str) -> Result<Value> {
+    let calls: Vec<_> = TOOLS.iter().flat_map(|(_, tools)| *tools).filter(|(call, _)| first(call) == name).collect();
+    if calls.is_empty() { Err(no_tool(&[name])) } else { Ok(json!(calls)) }
+}
+
+fn no_tool(args: &[&str]) -> Fault {
+    fault!("no_tool", "args": args).next(&["graph", "--nav", "@tools"])
 }
 
 fn first(call: &str) -> &str {
@@ -234,12 +220,12 @@ fn enter(folder: &Path) -> Result<()> {
         return Ok(std::env::set_current_dir(root)?);
     }
     let is_root = |folder: &&Path| folder.join(".git").exists();
-    let root = folder.ancestors().find(is_root).ok_or_else(|| format!("{}: no repository", folder.display()))?;
+    let root = folder.ancestors().find(is_root).ok_or_else(|| fault!("no_repository", "folder": folder))?;
     std::env::set_current_dir(root)?;
     builds::manage(Path::new("."))
 }
 
-fn run_tool(args: &[&str], here: &Path) -> Result<String> {
+fn run_tool(args: &[&str], here: &Path) -> Result<Value> {
     let published = format!("origin/{}", rules::BASE_BRANCH);
     match args {
         ["graph", ids @ ..] => graph::query(ids),
@@ -281,12 +267,15 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
             };
             let mut folders = Vec::new();
             for name in with {
-                folders.push(here.join(name).canonicalize().map_err(|e| format!("{name}: {e}"))?);
+                folders.push(here.join(name).canonicalize().at("folder", name)?);
             }
             // The map takes a compiler's work, which a ship by the CI spares this machine.
-            let reached = if is_by_ci { Ok(String::new()) } else { map::Map::load().and_then(|map| map.impact(None)) };
-            let reached = reached.unwrap_or_default();
-            Ok(format!("{}\n{reached}", ship::ship(message, &folders, is_by_ci)?).trim_end().into())
+            let reached = if is_by_ci { None } else { map::Map::load().and_then(|map| map.impact(None)).ok() };
+            let mut done = ship::ship(message, &folders, is_by_ci)?;
+            if let Some(reached) = reached.filter(|reached| *reached != json!({})) {
+                done["impact"] = reached;
+            }
+            Ok(done)
         }
         ["ci"] => ship::ci(),
         ["ci", "--once"] => ship::ci_once(),
@@ -305,7 +294,7 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["weaken", "calibrate", commit] => attack::calibrate(&mutants::since(Path::new("."), commit, MISTAKES)?),
         ["weaken", "-"] => attack::weaken_as("-", &std::io::read_to_string(std::io::stdin())?),
         ["weaken", file] => {
-            let text = std::fs::read_to_string(here.join(file)).map_err(|e| format!("{file}: {e}"))?;
+            let text = text_of(here.join(file))?;
             attack::weaken_as(file, &text)
         }
         ["new", name, description] => ship::new(name, description),
@@ -317,33 +306,40 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["worktree", "new", name] => worktree::new(name),
         ["worktree", "list"] => worktree::list(),
         ["worktree", "remove", name] => worktree::remove(name),
-        _ => Err(format!("no tool {}\nnext: cargo formal graph --nav @tools", args.join(" ")).into()),
+        _ => Err(no_tool(args)),
     }
 }
 
-fn status() -> Result<String> {
+// Only what isn't as usual: {} if all is.
+fn status() -> Result<Value> {
     let git = |args: &[&str]| git(Path::new("."), args);
-    let mut lines = Vec::new();
+    let mut said = json!({});
     if setup::installed().is_err() {
-        lines.push("the provers are missing: cargo formal setup".to_string());
+        said["provers"] = "missing".into();
+        said["_links"]["setup"] = json!({"argv":["cargo","formal","setup"]});
     }
     let branch = git(&["branch", "--show-current"])?;
     if branch != rules::BASE_BRANCH {
-        lines.push(format!("on branch {branch}"));
+        said["branch"] = branch.into();
     }
     let changed = git(&["status", "--short"])?;
     if !changed.is_empty() {
-        lines.push(format!("uncommitted:\n{changed}"));
+        said["uncommitted"] = changed.lines().collect();
     }
-    if setup::free_mib()? < rules::MIN_FREE_MIB {
-        lines.push("the disk fills up: cargo formal clean".to_string());
+    let free = setup::free_mib()?;
+    if free < rules::MIN_FREE_MIB {
+        said["free_mib"] = free.into();
+        said["_links"]["clean"] = json!({"argv":["cargo","formal","clean"]});
     }
-    lines.extend(record::slower()?);
-    Ok(lines.join("\n"))
+    let slower = record::slower()?;
+    if !slower.is_empty() {
+        said["slower"] = slower.into();
+    }
+    Ok(said)
 }
 
-fn command_error(command: &Command, error: impl std::fmt::Display) -> String {
-    let mut message = format!("{:?}: {error}", command.get_program());
+fn command_error(command: &Command, said: impl std::fmt::Display) -> Fault {
+    let mut message = said.to_string();
     for (key, value) in command.get_envs() {
         if key == "GH_TOKEN"
             && let Some(token) = value.and_then(|s| s.to_str()).filter(|s| !s.is_empty())
@@ -351,24 +347,24 @@ fn command_error(command: &Command, error: impl std::fmt::Display) -> String {
             message = message.replace(token, "[redacted]");
         }
     }
-    message
+    fault!("command", "program": command.get_program().to_string_lossy(), "said": message)
 }
 
 fn run(command: &mut Command) -> Result<()> {
     let status = command.status().map_err(|e| command_error(command, e))?;
-    if status.success() { Ok(()) } else { Err(command_error(command, status).into()) }
+    if status.success() { Ok(()) } else { Err(command_error(command, status)) }
 }
 
 fn output(command: &mut Command) -> Result<String> {
     let output = command.output().map_err(|e| command_error(command, e))?;
     if !output.status.success() {
-        return Err(command_error(command, String::from_utf8_lossy(&output.stderr).trim()).into());
+        return Err(command_error(command, String::from_utf8_lossy(&output.stderr).trim()));
     }
     Ok(String::from_utf8(output.stdout)?.trim_end().to_string())
 }
 
 fn write(path: &Path, text: impl AsRef<[u8]>) -> Result<()> {
-    std::fs::create_dir_all(path.parent().ok_or("no folder")?)?;
+    std::fs::create_dir_all(path.parent().ok_or(fault!("no_folder"))?)?;
     Ok(std::fs::write(path, text)?)
 }
 
