@@ -84,7 +84,7 @@ impl Place {
         bash.args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &script(of)]).current_dir(self.0.join("here"));
         bash.env("RUNNER_TEMP", &self.0).env("RUNNER_OS", "Linux").env("RUNNER_ARCH", "X64").env("PATH", path);
         // This test itself may run in the action.
-        for name in ["RUN", "NEAR", "IS_KEPT", "SHA256", "ImageOS"] {
+        for name in ["RUN", "PART", "NEAR", "IS_KEPT", "SHA256", "ImageOS"] {
             bash.env_remove(name);
         }
         let done = bash.envs(env.iter().copied()).output().unwrap();
@@ -141,6 +141,28 @@ fn no_kept_verdict_reaches_the_tool() {
             "{line}"
         );
     }
+}
+
+#[test]
+fn a_part_leaves_the_rest_to_the_other_jobs() {
+    let place = Place::new("parts");
+    let asked = |part: &str| {
+        place.run("", &[]);
+        fs::remove_file(place.0.join("said")).unwrap();
+        let said = place.step(MAIN, &[("PART", part)]);
+        let calls = fs::read_to_string(place.0.join("said")).unwrap();
+        let tools = ["attack", "check", "setup", "test"];
+        let mut all: Vec<String> = calls.lines().map(|line| line.split_once(' ').unwrap().1.to_string()).collect();
+        all.sort();
+        assert!(all.iter().all(|call| tools.iter().any(|tool| call.starts_with(tool))));
+        (said.trim_end().split(' ').nth(2).unwrap().to_string(), all.len(), all.pop().unwrap())
+    };
+    let is = |(by, calls, last): (String, usize, String), wanted: (&str, usize, &str)| {
+        assert!(by == wanted.0 && calls == wanted.1 && last.starts_with(wanted.2), "{by} {calls} {last}");
+    };
+    is(asked(""), ("checks", 4, "test"));
+    is(asked("lint"), ("checks:lint", 4, "test lint"));
+    is(asked("1/3"), ("checks:1/3", 1, "test 1/3"));
 }
 
 #[test]

@@ -83,15 +83,9 @@ pub fn test(folder: &Path, config: &[String]) -> Result<String> {
         }
         cargo(folder, &[], &["fmt", "--check"])?;
     }
-    // What only the other system compiles is checked here too, where clippy already built the rest.
-    let lint = || {
-        let clippy = cargo(folder, config, &CLIPPY)?;
-        let elsewhere = elsewhere(folder, config)?;
-        Ok([clippy, elsewhere].into_iter().filter(|said| !said.is_empty()).collect::<Vec<_>>().join(", "))
-    };
     let work = || {
         let works: [Box<dyn FnOnce() -> Result<String> + Send>; 2] =
-            [Box::new(lint), Box::new(|| cargo(folder, config, &TEST))];
+            [Box::new(|| lint(folder, config)), Box::new(|| cargo(folder, config, &TEST))];
         side_by_side(works.into()).map_err(|errors| once(&errors.to_string()).into())
     };
     let (state, done) = steady(TRIES, || code(folder), work)?;
@@ -99,6 +93,19 @@ pub fn test(folder: &Path, config: &[String]) -> Result<String> {
         fs::write(tested, digest(state))?;
     }
     Ok(format!("ok: {}", done.join(", ")))
+}
+
+// What only the other system compiles is checked here too, where clippy already built the rest.
+fn lint(folder: &Path, config: &[String]) -> Result<String> {
+    let clippy = cargo(folder, config, &CLIPPY)?;
+    let elsewhere = elsewhere(folder, config)?;
+    Ok([clippy, elsewhere].into_iter().filter(|said| !said.is_empty()).collect::<Vec<_>>().join(", "))
+}
+
+// All of `test` but the tests.
+pub fn lint_alone(folder: &Path) -> Result<String> {
+    cargo(folder, &[], &["fmt", "--check"])?;
+    Ok(format!("ok: {}", lint(folder, &[])?))
 }
 
 fn elsewhere(folder: &Path, config: &[String]) -> Result<String> {

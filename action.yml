@@ -6,6 +6,9 @@ inputs:
   sha256:
     description: The SHA-256 of the built tool for the commit in Cargo.lock. Without it the tool is built from its source. `cargo formal ship` writes it.
     default: ""
+  part:
+    description: Not all of it. `lint` is everything but the tests, AT/OF one part of the tests, the first is 0/OF.
+    default: ""
   run:
     description: Commands to run instead of the tests, attacks and checks, with the same cache and the same neighbours.
     default: ""
@@ -102,6 +105,7 @@ runs:
         CARGO_INCREMENTAL: 0
         SHA256: ${{ inputs.sha256 }}
         RUN: ${{ inputs.run }}
+        PART: ${{ inputs.part }}
         NEAR: ${{ steps.state.outputs.near }}
         IS_KEPT: ${{ steps.compiled.outputs.cache-hit }}
       run: |
@@ -120,7 +124,7 @@ runs:
         # What is judged here, for those who ask about this commit: by which commands, with which packages of others and
         # with which neighbours.
         others=$(packages | awk '!/ git\+/' | shasum -a 256 | cut -c1-64)
-        echo "::notice title=tested::$GITHUB_SHA $([ -n "$RUN" ] && echo commands || echo checks) $others $NEAR"
+        echo "::notice title=tested::$GITHUB_SHA $([ -n "$RUN" ] && echo commands || echo "checks${PART:+:$PART}") $others $NEAR"
         if [ -n "$RUN" ]; then
           bash --noprofile --norc -eo pipefail -c "$RUN"
         else
@@ -135,15 +139,17 @@ runs:
             cargo build --config profile.dev.debug=false --bin formal $([ -d tools ] && echo "-p tools") && cp target/debug/formal "$tool"
           fi
           # What only macOS compiles is checked here too.
-          if [ "$RUNNER_OS" = Linux ] && git grep -q 'target_os = "macos"' -- '*.rs'; then
+          if [ "$RUNNER_OS" = Linux ] && { [ -z "$PART" ] || [ "$PART" = lint ]; } && git grep -q 'target_os = "macos"' -- '*.rs'; then
             rustup --quiet target add aarch64-apple-darwin
           fi
           # The Rust code and the specifications have nothing to do with each other.
-          "$tool" test & rust=$!
-          "$tool" setup
-          "$tool" attack & attack=$!
-          "$tool" check --fresh
-          wait $attack
+          "$tool" test $PART & rust=$!
+          case "$PART" in "" | lint)
+            "$tool" setup
+            "$tool" attack & attack=$!
+            "$tool" check --fresh
+            wait $attack
+          esac
           wait $rust
         fi
         # Kept is what was compiled of others: no verdicts, no programs, nothing of this repository or its neighbours, whose

@@ -11,6 +11,7 @@ mod measure;
 mod mutants;
 mod near;
 mod order;
+mod part;
 mod pin;
 mod record;
 mod remote;
@@ -84,10 +85,12 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "run locked tests in all managed sibling workspaces plus named siblings, then exact measurements, returning JSON",
             ),
             ("test", "check the Rust code: format, clippy, tests"),
+            ("test lint", "all of it but the tests"),
+            ("test AT/OF", "one part of the tests, the first is 0/OF; each target is in exactly one"),
             ("local", "`test` for all changed repositories and their users, against each other's working trees"),
             ("local CARGO..", "Cargo against the siblings' working trees, as in `local test`"),
             (
-                "weaken [since COMMIT]",
+                "weaken [since COMMIT [AT/OF]]",
                 "make mistakes in code changed since the push, or COMMIT; show those no test notices",
             ),
             (
@@ -268,6 +271,8 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["attack"] => attack::attack(),
         ["gen"] => docs::generate(),
         ["test"] => ship::test(Path::new("."), &[]),
+        ["test", "lint"] => ship::lint_alone(Path::new(".")),
+        ["test", part] => part::test(Path::new("."), part::Part::read(part)?),
         ["ship", "--push", message] => ship::push(message),
         ["ship", message, with @ ..] => {
             let (is_by_ci, message, with) = match (*message, with) {
@@ -290,6 +295,11 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
         ["weaken"] => attack::weaken(&mutants::since(Path::new("."), &published, MISTAKES)?),
         ["weaken", "since", commit] => attack::weaken(&mutants::since(Path::new("."), commit, MISTAKES)?),
+        ["weaken", "since", commit, part] => {
+            let (part, all) = (part::Part::read(part)?, mutants::since(Path::new("."), commit, MISTAKES)?);
+            let mine = all.into_iter().enumerate().filter(|(at, _)| part.has(*at));
+            attack::weaken(&mine.map(|(_, mistake)| mistake).collect::<Vec<_>>())
+        }
         ["weaken", "calibrate"] => attack::calibrate(&mutants::since(Path::new("."), &published, MISTAKES)?),
         ["weaken", "calibrate", commit] => attack::calibrate(&mutants::since(Path::new("."), commit, MISTAKES)?),
         ["weaken", "-"] => attack::weaken_as("-", &std::io::read_to_string(std::io::stdin())?),
