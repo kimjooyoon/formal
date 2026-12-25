@@ -108,8 +108,10 @@ fn a_mistake_that_no_test_notices_is_no_failed_call() {
     let (done, said) = place.call(&["weaken", &place.attacks("attack src/lib.rs: most\n- a < 2\n+ a < 3\n")]);
     assert_eq!((done, said.as_str()), (false, "error: 1 of 1\nmost: NOT noticed"));
     assert!(place.call(&["weaken"]).0);
-    let tools = place.call(&["tools"]).1;
-    assert!(tools.lines().any(|line| line.starts_with("weaken: 2 times") && line.ends_with(" 0 failed")), "{tools}");
+    // One record of 32 bytes for each tool and repository: its name, then how often it worked and failed.
+    let times = fs::read(place.0.join("cache/formal/times")).unwrap();
+    let weaken = times.chunks(32).find(|record| record.starts_with(b"weaken here\0")).unwrap();
+    assert_eq!((weaken[16], weaken[20]), (2, 0), "worked twice, failed never");
 }
 
 #[test]
@@ -219,15 +221,4 @@ fn ci_calls() {
     let place = Place::new("ci-speed");
     measured("ci.first", || assert!(place.call(&["ci"]).0));
     measured("ci.again", || assert!(place.call(&["ci"]).0));
-}
-
-#[test]
-#[ignore = "a measurement"]
-fn help_calls() {
-    let place = Place::new("help");
-    let names = place.call(&["help"]).1;
-    let names =
-        names.lines().filter_map(|line| line.strip_prefix("to ")?.split_once(": ")).flat_map(|(_, n)| n.split(' '));
-    let bytes: usize = names.map(|name| place.call(&["help", name]).1.len()).sum();
-    println!("measured help.bytes {bytes} bytes");
 }

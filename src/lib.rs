@@ -21,8 +21,6 @@ mod steady;
 mod subject;
 mod switch;
 mod tasks;
-mod time;
-mod trial;
 mod worktree;
 
 use std::error::Error;
@@ -66,9 +64,6 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "read find WORDS, find-ids WORDS (REPO/FILE:LINE~MARK, usable as NAME; refused once changed, moved or deleted), ids NAME.., show NAME.., show-each NAME.. (as show, or each body once where that is shorter), impact NAME, tests NAME.. (test locations), bundle [rows=N] [bytes=N] [have=ID].. NAME.. (definitions, all users, tests and checks, or what is missing; no body for have), checks-each NAME.. (independent plans), checks-map NAME.. (plans and test membership) checks [NAME..] (commands for names or dirty files), handoff [NAME..] (checks and their basis: commit, patch and Cargo.lock of each repository), reuse [BASIS] (whether that plan still stands, else what changed and a new one; a plan is never a pass) and phases (microseconds, bytes and repositories indexed since the last one) from stdin on one repository snapshot. One JSON answer or error per line. Files are read again after an edit",
             ),
             ("unused", "code that no sibling repository uses"),
-            ("time [SESSION]", "where a session's time went"),
-            ("tools", "use, time and failures of each tool, most time first"),
-            ("help [NAME]", "tools, or how to call one"),
         ],
     ),
     (
@@ -102,8 +97,6 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "weaken calibrate [COMMIT]",
                 "let all tests see such mistakes, and keep which to run first while tests and compiler stay the same: target/weaken-order",
             ),
-            ("trial", "calls and wrong guesses of agents new to the program"),
-            ("trial new", "prepare one as spec/trial says; prints the brief"),
             (
                 "trial blank [CASE [SUBJECT]]",
                 "a copy of a fixed commit for one agent whose helpers are todo!(), what to ask of it and how to judge it; without CASE: all cases and the tests they withhold",
@@ -187,12 +180,7 @@ pub fn main() -> ExitCode {
 }
 
 fn dispatch(args: &[&str]) -> Result<String> {
-    if args.is_empty() && Path::new("spec/graph.json").is_file() {
-        return graph::query(&["--nav"]);
-    }
-    if let [] | ["help", ..] = args {
-        return help(args.get(1).copied());
-    }
+    let args: &[&str] = if args.is_empty() { &["graph", "--nav"] } else { args };
     if args == ["hook"] {
         return hook::hook();
     }
@@ -202,19 +190,10 @@ fn dispatch(args: &[&str]) -> Result<String> {
     }
     enter(&here)?;
     let work = || run_tool(args, &here);
-    if matches!(args[0], "time" | "tools") || std::env::var_os("FORMAL_ROOT").is_some() {
-        work()
-    } else {
-        record::timed(args[0], Path::new("."), work)
-    }
+    if std::env::var_os("FORMAL_ROOT").is_some() { work() } else { record::timed(args[0], Path::new("."), work) }
 }
 
-fn help(name: Option<&str>) -> Result<String> {
-    let Some(name) = name else {
-        let names = |of: &str| names().filter(|(purpose, _)| *purpose == of).map(|(_, name)| name).collect::<Vec<_>>();
-        let lines = TOOLS.map(|(purpose, _)| format!("to {purpose}: {}", names(purpose).join(" ")));
-        return Ok(format!("{}\nhelp NAME: how to call one of them, and what it does", lines.join("\n")));
-    };
+fn help(name: &str) -> Result<String> {
     let about = |(call, does): &(&str, &str)| (first(call) == name).then(|| format!("{call}: {does}"));
     let lines: Vec<String> = TOOLS.iter().flat_map(|(_, tools)| tools.iter().filter_map(about)).collect();
     if lines.is_empty() { Err(format!("no tool {name}").into()) } else { Ok(lines.join("\n")) }
@@ -246,8 +225,6 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
     match args {
         ["graph", ids @ ..] => graph::query(ids),
         ["status"] => status(),
-        ["time"] => time::time(None),
-        ["time", file] => time::time(Some(&here.join(file))),
         ["verify"] => map::Map::workspace()?.verify(),
         ["verify", "--all", extra @ ..] => map::Map::workspace()?.verify_all(extra),
         ["query", "-"] => map::Map::workspace()?.query(std::io::stdin().lock(), std::io::stdout().lock()),
@@ -256,9 +233,6 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["impact", name] => map::Map::load()?.impact(Some(name)),
         ["show", names @ ..] if !names.is_empty() => map::Map::load()?.show(names),
         ["unused"] => map::unused(),
-        ["tools"] => record::tools(names()),
-        ["trial"] => trial::show(),
-        ["trial", "new"] => trial::new(),
         ["trial", "blank"] => blank::list(),
         ["trial", "blank", case] => blank::start(case, None),
         ["trial", "blank", case, subject] => blank::start(case, Some(subject)),
@@ -309,7 +283,7 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         ["worktree", "new", name] => worktree::new(name),
         ["worktree", "list"] => worktree::list(),
         ["worktree", "remove", name] => worktree::remove(name),
-        _ => Err(format!("no tool {}\nnext: cargo formal help", args.join(" ")).into()),
+        _ => Err(format!("no tool {}\nnext: cargo formal graph --nav @tools", args.join(" ")).into()),
     }
 }
 
@@ -455,19 +429,5 @@ pub mod tests {
         echo.env("GH_TOKEN", private).args(["-c", r#"echo "failed $GH_TOKEN" >&2; exit 1"#]);
         let error = output(&mut echo).unwrap_err().to_string();
         assert!(error.contains("failed [redacted]") && !error.contains(private));
-    }
-
-    #[test]
-    fn help_names_every_tool_once() {
-        let all = help(None).unwrap();
-        for (purpose, name) in names() {
-            let is_there =
-                |line: &str| line.starts_with(&format!("to {purpose}:")) && line.split(' ').any(|word| word == name);
-            assert_eq!(all.lines().filter(|line| is_there(line)).count(), 1, "{name}");
-            let how = help(Some(name)).unwrap();
-            assert!(how.lines().all(|line| first(line).trim_end_matches(':') == name), "{how}");
-        }
-        assert_eq!(all.matches(" worktree").count(), 1);
-        assert!(help(Some("nothing")).is_err());
     }
 }

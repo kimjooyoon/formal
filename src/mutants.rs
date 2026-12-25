@@ -32,10 +32,7 @@ pub fn since(folder: &Path, commit: &str, most: usize) -> Result<Vec<Attack>> {
             all.extend(mistakes(&file, &fs::read_to_string(folder.join(&file))?, &lines));
         }
     }
-    let (count, step) = (all.len(), all.len().div_ceil(most).max(1));
-    if step > 1 {
-        eprintln!("{count} mistakes are possible, and every {step}. is tried");
-    }
+    let step = all.len().div_ceil(most).max(1);
     Ok(all.into_iter().step_by(step).collect())
 }
 

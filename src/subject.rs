@@ -9,7 +9,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Result, Scratch, blank, digest, git, output, rules, setup, ship, tasks, trial, worktree, write};
+use crate::{Result, Scratch, blank, digest, git, output, rules, setup, ship, tasks, worktree, write};
 
 const LOOK: &str = "look";
 const CALLS: &str = "calls";
@@ -134,7 +134,7 @@ impl Subject {
 
     fn judged(&self, verdict: Verdict) -> Result<String> {
         let said = String::from_utf8_lossy(&fs::read(self.file(CALLS))?).into_owned();
-        let (calls, errors) = trial::read(&said);
+        let (calls, errors) = read(&said);
         let turns = said.lines().filter(|line| *line == TURN).count();
         let of = digest(verdict.of);
         let mut tries = self.tries();
@@ -151,7 +151,7 @@ impl Subject {
             verdict.said,
             tries.len(),
             word(tries[0].solved),
-            errors.values().sum::<usize>(),
+            errors,
             said.len(),
             self.seconds()?
         ))
@@ -161,6 +161,12 @@ impl Subject {
         let kept = fs::read_to_string(self.file(TRIES)).unwrap_or_default();
         kept.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
     }
+}
+
+// How many calls a record holds, and how many error lines came back.
+fn read(said: &str) -> (usize, usize) {
+    let starting = |mark: &str| said.lines().filter(|line| line.starts_with(mark)).count();
+    (starting("> "), starting("error: "))
 }
 
 pub fn judge(runs: &[&str]) -> Result<String> {
@@ -509,7 +515,7 @@ mod tests {
         assert_eq!(kept, "# turn\n> ids a\n{\"answer\":\"a\"}\n> bad\nerror: {\"error\":\"no\"}\n");
         let (to, kept) = ask(echo, "ids end", "show a\nend\nids b\n");
         assert!(to.contains("show: not in this trial, only ids end") && to.lines().count() == 1);
-        assert_eq!((trial::read(&kept).0, kept.ends_with("> end\nerror: no answer\n")), (2, true), "{kept}");
+        assert_eq!((read(&kept), kept.ends_with("> end\nerror: no answer\n")), ((2, 2), true), "{kept}");
         Ok(fs::remove_dir_all(root)?)
     }
 

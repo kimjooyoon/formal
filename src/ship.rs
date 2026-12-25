@@ -253,17 +253,12 @@ pub fn wait_for(path: &Path, what: &str) -> Result<File> {
     fs::create_dir_all(path.parent().ok_or("no folder")?)?;
     let file = File::options().append(true).create(true).open(path)?;
     let start = Instant::now();
-    let mut is_told = false;
     while let Err(error) = file.try_lock() {
         if let fs::TryLockError::Error(error) = error {
             return Err(format!("{}: {error}", path.display()).into());
         }
         if start.elapsed().as_secs() >= rules::WAIT_SECONDS {
             return Err(format!("{what} takes longer than {} s", rules::WAIT_SECONDS).into());
-        }
-        if !is_told && start.elapsed() > LOOK * 10 {
-            eprintln!("waits for {what}");
-            is_told = true;
         }
         sleep(LOOK.min(start.elapsed() / 4 + Duration::from_millis(1)));
     }
@@ -694,12 +689,8 @@ pub fn new(name: &str, description: &str) -> Result<String> {
          [profile.release]\noverflow-checks = true\n"
     );
     let project = fs::read_to_string("spec/antt/antt-project.json")?.replace(&package(Path::new("."))?, name);
-    let lib = format!(
-        "-- {description}.\n\n--@doc README.md 10\n-- # {name}\n--\n-- {description}\n\n--@doc AGENTS.md 10\n\
-         -- `cargo formal find WORDS` finds code, tests, specs and plans, `show NAME` shows it, `impact NAME` what uses it, `help` all tools. Files that say \"Generated\" \
-         come from the sources they name. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.\n\n\
-         --@doc CLAUDE.md 10\n-- @AGENTS.md\n"
-    );
+    let nodes = serde_json::json!([{"id":"lib","out":["library"],"src":["src/lib.rs"]}]);
+    let graph = serde_json::json!({"repo":name,"roots":["lib"],"nodes":nodes});
     let attacks = format!("attack README.md: edit a generated document\n- # {name}\n+ # not {name}\n");
     let alias = "[alias]\nformal = \"run --quiet --release --package tools --\"\n";
     let main = "fn main() -> std::process::ExitCode {\n    formal::main()\n}\n";
@@ -710,7 +701,8 @@ pub fn new(name: &str, description: &str) -> Result<String> {
         ("tools/Cargo.toml", TOOLS),
         ("tools/formal.rs", main),
         ("spec/antt/antt-project.json", &project),
-        ("spec/antt/src/Lib.antt", &lib),
+        ("spec/antt/src/Lib.antt", &format!("-- {description}.\n")),
+        ("spec/graph.json", &graph.to_string()),
         ("spec/attacks.txt", &attacks),
         ("rustfmt.toml", include_str!("../rustfmt.toml")),
         (".gitignore", include_str!("../.gitignore")),
