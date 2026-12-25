@@ -11,6 +11,7 @@ mod measure;
 mod mutants;
 mod near;
 mod order;
+mod pin;
 mod record;
 #[rustfmt::skip]
 mod rules;
@@ -377,6 +378,12 @@ fn digest(what: impl Hash) -> String {
     let mut hasher = DefaultHasher::new();
     what.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+// Whether this state is the one that passed last. In CI target/ may come from elsewhere, so there nothing has passed yet.
+fn is_kept(at: &Path, state: impl FnOnce() -> Result<String>) -> bool {
+    std::env::var_os("CI").is_none()
+        && std::fs::read_to_string(at).is_ok_and(|kept| state().is_ok_and(|now| now == kept))
 }
 
 fn files(folder: &Path, extension: &str) -> Result<Vec<String>> {

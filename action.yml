@@ -1,5 +1,9 @@
 name: formal
 description: Checks and attacks the specifications of a repository that uses the formal tool, and tests its Rust code
+inputs:
+  sha256:
+    description: The SHA-256 of the built tool for the commit in Cargo.lock. Without it the tool is built from its source. `cargo formal ship` writes it.
+    default: ""
 runs:
   using: composite
   steps:
@@ -12,8 +16,10 @@ runs:
         root=$(rustc --print sysroot)
         used=$(ls "$root"/bin/* "$root"/lib/*.so* "$root"/lib/rustlib/*/lib/*.rlib "$root"/lib/rustlib/*/bin/rust-lld 2> /dev/null || true)
         echo "$used" | nohup xargs -n 1 -P 8 cat > /dev/null 2>&1 &
-    # What was compiled, and which code passed its tests. If only the code changed, all else is taken from here.
-    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+    # What was compiled. If only the code changed, all else is taken from here. A pull request compiles everything itself:
+    # GitHub gives it the caches of its own earlier commits before those of the default branch, which has only its own.
+    - if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
         path: |
           target
@@ -27,16 +33,10 @@ runs:
     - shell: bash
       env:
         CARGO_INCREMENTAL: 0
+        SHA256: ${{ inputs.sha256 }}
       run: |
-        # The tool itself, built by its repository for the commit in Cargo.lock; else built here.
-        rev=$(sed -n 's|.*github.com/kimjooyoon/formal#\([0-9a-f]*\)"$|\1|p' Cargo.lock | head -1)
-        tool=$RUNNER_TEMP/formal
-        url=https://github.com/kimjooyoon/formal/releases/download/tools/formal-$rev-$RUNNER_OS-$RUNNER_ARCH
-        if [ -n "$rev" ] && curl -fsSL -o "$tool" "$url"; then
-          chmod +x "$tool"
-        else
-          cargo build --config profile.dev.debug=false --bin formal $([ -d tools ] && echo "-p tools") && cp target/debug/formal "$tool"
-        fi
+        # The code is judged anew each time, also by a tool from before it knew that it runs in CI.
+        rm -f target/tested target/attacked target/passed
         # Our own packages at other commits are of no use. What stays the same isn't compiled again.
         sed -n 's|.*github.com/kimjooyoon/\([a-z]*#[0-9a-f]*\)".*|\1|p' Cargo.lock > "$RUNNER_TEMP/ours"
         if [ -d target/debug ]; then
@@ -48,6 +48,16 @@ runs:
           fi
         fi
         mkdir -p target && cp "$RUNNER_TEMP/ours" target/ours
+        # The tool itself, built by its repository for the commit in Cargo.lock, if it is the one that the caller knows by
+        # its sum; else built here. Whoever can change the release can't change the sum.
+        rev=$(sed -n 's|.*github.com/kimjooyoon/formal#\([0-9a-f]*\)"$|\1|p' Cargo.lock | head -1)
+        tool=$RUNNER_TEMP/formal
+        url=https://github.com/kimjooyoon/formal/releases/download/tools/formal-$rev-$RUNNER_OS-$RUNNER_ARCH
+        if [ -n "$rev" ] && [ -n "$SHA256" ] && curl -fsSL -o "$tool" "$url" && echo "$SHA256  $tool" | shasum -a 256 -c -; then
+          chmod +x "$tool"
+        else
+          cargo build --config profile.dev.debug=false --bin formal $([ -d tools ] && echo "-p tools") && cp target/debug/formal "$tool"
+        fi
         # The Rust code and the specifications have nothing to do with each other.
         "$tool" test & rust=$!
         "$tool" setup

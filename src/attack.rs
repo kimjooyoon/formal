@@ -8,7 +8,7 @@ use std::{fs, thread};
 
 use crate::map::Map;
 use crate::order::{self, Ended};
-use crate::{Result, Scratch, Verdict, cargo, digest, near, ship, switch, tracked, write};
+use crate::{Result, Scratch, Verdict, cargo, digest, is_kept, near, ship, switch, tracked, write};
 
 const ATTACKS: &str = "spec/attacks.txt";
 
@@ -302,7 +302,7 @@ pub fn attack() -> Result<String> {
     let attacks = parse(&fs::read_to_string(ATTACKS).map_err(|e| format!("{ATTACKS}: {e}"))?)?;
     let caught_at = Path::new("target/attacked");
     let state = digest((fs::read(std::env::current_exe()?)?, state(&files, &attacks)));
-    if fs::read_to_string(caught_at).is_ok_and(|caught| caught == state) {
+    if is_kept(caught_at, || Ok(state.clone())) {
         return Ok("ok".into());
     }
 

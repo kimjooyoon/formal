@@ -48,7 +48,7 @@ impl Place {
         for (file, script) in [
             ("bin/gh", format!("[ \"$1\" = run ] && echo '{run}'\nexit 0")),
             ("bin/cargo-played", format!("shift\nexec '{}' \"$@\"", env!("CARGO_BIN_EXE_formal"))),
-            (&format!("{provers}/antt"), "exit 0".into()),
+            (&format!("{provers}/antt"), format!("test ! -e '{}'", root.join("broken").display())),
             (&format!("{provers}/z3"), "exit 1".into()),
         ] {
             let path = root.join(file);
@@ -63,37 +63,46 @@ impl Place {
                 "#[test]\nfn cost() {\n    assert!(low::cost() > 0);\n}\n",
             ),
         ] {
-            let here = root.join(name);
-            let package = format!(
-                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\n{uses}"
-            );
-            write(&here.join("Cargo.toml"), &package);
-            write(&here.join("src/lib.rs"), code);
-            write(&here.join(".gitignore"), "/.tools\n/target/\n");
-            write(&here.join("spec/attacks.txt"), "");
-            write(&here.join("spec/antt/src/Lib.antt"), "-- Nothing.\n");
-            place.good(name, "git", &["init", "-q"]);
-            place.good(name, "git", &["remote", "add", "origin", &format!("{OWNER}/{name}")]);
-            place.good(name, "cargo", &["generate-lockfile"]);
-            place.good(name, "git", &["add", "."]);
-            place.good(name, "git", &["commit", "-q", "-m", "first"]);
-            place.good(".", "git", &["clone", "-q", "--bare", name, &format!("origin/{name}")]);
-            place.good(name, "git", &["fetch", "-q"]);
-            place.good(name, "formal", &["gen"]);
-            place.good(name, "git", &["add", "."]);
-            place.good(name, "git", &["commit", "-q", "-m", "generated"]);
-            place.good(name, "git", &["push", "-q", "origin", "main"]);
+            place.repository(name, &uses, code);
         }
         place
     }
 
+    fn repository(&self, name: &str, uses: &str, code: &str) {
+        let here = self.0.join(name);
+        let package = format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\n{uses}"
+        );
+        write(&here.join("Cargo.toml"), &package);
+        write(&here.join("src/lib.rs"), code);
+        write(&here.join(".gitignore"), "/.tools\n/target/\n");
+        write(&here.join("spec/attacks.txt"), "");
+        write(&here.join("spec/antt/src/Lib.antt"), "-- Nothing.\n");
+        self.good(name, "git", &["init", "-q"]);
+        self.good(name, "git", &["remote", "add", "origin", &format!("{OWNER}/{name}")]);
+        self.good(name, "cargo", &["generate-lockfile"]);
+        self.good(name, "git", &["add", "."]);
+        self.good(name, "git", &["commit", "-q", "-m", "first"]);
+        self.good(".", "git", &["clone", "-q", "--bare", name, &format!("origin/{name}")]);
+        self.good(name, "git", &["fetch", "-q"]);
+        self.good(name, "formal", &["gen"]);
+        self.good(name, "git", &["add", "."]);
+        self.good(name, "git", &["commit", "-q", "-m", "generated"]);
+        self.good(name, "git", &["push", "-q", "origin", "main"]);
+    }
+
     fn call(&self, folder: &str, program: &str, args: &[&str]) -> Output {
+        self.command(folder, program, args).output().unwrap()
+    }
+
+    fn command(&self, folder: &str, program: &str, args: &[&str]) -> Command {
         let program = if program == "formal" { env!("CARGO_BIN_EXE_formal") } else { program };
         let path = format!("{}:{}", self.0.join("bin").display(), std::env::var("PATH").unwrap());
         let mut call = Command::new(program);
         call.current_dir(self.0.join(folder)).args(args).env("PATH", path).env_remove("FORMAL_ROOT");
         call.env("XDG_CACHE_HOME", self.0.join("cache")).env("GIT_CONFIG_GLOBAL", self.0.join("gitconfig"));
-        call.env("CARGO_NET_GIT_FETCH_WITH_CLI", "true").output().unwrap()
+        call.env("CARGO_NET_GIT_FETCH_WITH_CLI", "true").env_remove("CI");
+        call
     }
 
     fn good(&self, folder: &str, program: &str, args: &[&str]) -> String {
@@ -173,4 +182,63 @@ fn what_changes_during_a_ship_is_not_committed_unchecked() {
     fs::write(up.join("src/lib.rs"), &good).unwrap();
     place.good("up", "formal", &["ship", "two"]);
     place.good("up", "git", &["show", "origin/main:other.txt"]);
+}
+
+#[test]
+fn what_passed_before_decides_nothing_in_ci() {
+    let place = Place::new("stamps");
+    let broken = place.0.join("broken");
+    let code = format!(
+        "#[test]\nfn whole() {{\n    assert!(!std::path::Path::new({:?}).exists());\n}}\n",
+        broken.display().to_string()
+    );
+    fs::write(place.0.join("low/src/lib.rs"), code).unwrap();
+    let tools = ["test", "attack", "check"];
+    for tool in tools {
+        place.good("low", "formal", &[tool]);
+    }
+    fs::write(&broken, "").unwrap();
+    for tool in tools {
+        assert_eq!(place.good("low", "formal", &[tool]), "ok", "{tool} knows here that this code has passed");
+        let in_ci = place.command("low", "formal", &[tool]).env("CI", "true").output().unwrap();
+        assert!(!in_ci.status.success(), "{tool} believes in CI what lies in target/: {}", text(&in_ci));
+    }
+}
+
+#[test]
+fn a_shipped_workflow_names_the_commit_and_the_sum_of_the_tool() {
+    let place = Place::new("pins");
+    place.repository("formal", "", "//! The tool.\n");
+    let manifest = fs::read_to_string(place.0.join("up/Cargo.toml")).unwrap();
+    write(&place.0.join("up/Cargo.toml"), &format!("{manifest}formal = {{ git = \"{OWNER}/formal\" }}\n"));
+    place.good("up", "cargo", &["generate-lockfile"]);
+    let workflow = |of_action: &str| format!("steps:\n  - uses: owner/formal@{of_action}\n  - run: true\n");
+    write(&place.0.join("up/.github/workflows/check.yml"), &workflow("main"));
+    let sum = "5".repeat(64);
+    let built = |commit: &str| {
+        let gh = format!(
+            "#!/bin/sh\ncase \"$*\" in\n\"run list --commit {commit} --workflow tool.yml \"*) echo 7 ;;\n\"run view 7 --log\"*) printf 'publish\\tbuild\\t2026Z %s  formal-%s-Linux-X64\\n' {sum} {commit} ;;\nesac\n"
+        );
+        fs::write(place.0.join("bin/gh"), gh).unwrap();
+    };
+    let shipped = |message: &str| {
+        place.good("up", "formal", &["ship", message]);
+        place.good("up", "git", &["show", "origin/main:.github/workflows/check.yml"]) + "\n"
+    };
+    let first = place.good("formal", "git", &["rev-parse", "HEAD"]);
+    built(&first);
+    let with_sum = |commit: &str| workflow(&format!("{commit}\n    with:\n      sha256: {sum}"));
+    assert_eq!(shipped("one"), with_sum(&first));
+
+    fs::write(place.0.join("formal/src/lib.rs"), "//! The newer tool.\n").unwrap();
+    for args in [&["commit", "-q", "-a", "-m", "newer"][..], &["push", "-q", "origin", "main"]] {
+        place.good("formal", "git", args);
+    }
+    let second = place.good("formal", "git", &["rev-parse", "HEAD"]);
+    assert_eq!(shipped("two"), workflow(&second), "the sum of another commit doesn't stay");
+    built(&second);
+    assert_eq!(shipped("three"), with_sum(&second), "built meanwhile");
+    built("none");
+    write(&place.0.join("up/src/more.txt"), "more\n");
+    assert_eq!(shipped("four"), with_sum(&second), "a known sum isn't asked again");
 }
