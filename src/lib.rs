@@ -136,8 +136,8 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "the same without a test here: the CI has passed exactly these commits, with each other and with the same packages, else refused with the reason",
             ),
             (
-                "ci --work",
-                "push the commits of this worktree, and of those with its name in the sibling repositories, as work/NAME; when all runs for exactly them are over, one JSON value: repository, job, conclusion, why. Costs nothing here; wait in the background",
+                "ci --work [--weaken]",
+                "push the commits of this worktree, and of those with its name in the sibling repositories, as work/NAME; when all runs for exactly them are over, one JSON value: repository, job, conclusion, why. Costs nothing here; wait in the background. --weaken: here also `weaken`, on several machines",
             ),
             (
                 "ci",
@@ -179,11 +179,11 @@ pub fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Err(error) if error.is::<Verdict>() && args == ["ci", "--work"] => {
+        Err(error) if error.is::<Verdict>() && args.starts_with(&["ci", "--work"]) => {
             println!("{error}");
             ExitCode::FAILURE
         }
-        Err(error) if args.first() == Some(&"verify") || args == ["ci", "--work"] => {
+        Err(error) if args.first() == Some(&"verify") || args.starts_with(&["ci", "--work"]) => {
             println!("{}", serde_json::json!({"error":error.to_string()}));
             ExitCode::FAILURE
         }
@@ -290,7 +290,8 @@ fn run_tool(args: &[&str], here: &Path) -> Result<String> {
         }
         ["ci"] => ship::ci(),
         ["ci", "--once"] => ship::ci_once(),
-        ["ci", "--work"] => remote::hand(),
+        ["ci", "--work"] => remote::hand(false),
+        ["ci", "--work", "--weaken"] => remote::hand(true),
         ["local"] => ship::local(),
         ["local", cargo @ ..] if !cargo.is_empty() => near::local(cargo),
         ["weaken"] => attack::weaken(&mutants::since(Path::new("."), &published, MISTAKES)?),

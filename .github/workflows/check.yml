@@ -18,3 +18,21 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./
+  # `cargo formal ci --work --weaken` asks for it.
+  weaken:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[weaken]')
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./
+        with:
+          part: ${{ strategy.job-index }}/${{ strategy.job-total }}
+          run: cargo formal weaken since origin/main "$PART"

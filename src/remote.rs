@@ -14,6 +14,7 @@ const POLL: Duration = Duration::from_secs(15);
 const SOON: Duration = Duration::from_secs(60);
 const LONGEST: Duration = Duration::from_secs(45 * 60);
 const AGAIN: usize = 2;
+const WEAKEN: &str = "[weaken]";
 const LINES: usize = 40;
 const BYTES: usize = 4000;
 
@@ -39,7 +40,8 @@ struct Run {
 }
 
 // Hands the commits of this worktree, and of those with its name beside it, to the CI and says how all runs ended.
-pub fn hand() -> Result<String> {
+// To weaken takes as many machines again, so only a commit that says so gets it: one on top of this, with the same files.
+pub fn hand(is_weakened: bool) -> Result<String> {
     let here = Path::new(".").canonicalize()?;
     let branch = git(&here, &["branch", "--show-current"])?;
     let Some(name) = branch.strip_prefix(rules::BRANCH_PREFIX) else {
@@ -64,10 +66,15 @@ pub fn hand() -> Result<String> {
             handed.insert(package(&folder)?, folder);
         }
     }
-    let heads = heads(&handed)?;
+    let mut heads = heads(&handed)?;
+    if is_weakened {
+        let mark = git(&here, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", WEAKEN])?;
+        heads.insert(package(&here)?, mark);
+    }
     // Whoever is used is there before the CI of its users looks for it.
     for name in order(&handed)? {
-        with_origin(&handed[&name], &["push", "-q", "--force", "origin", &format!("HEAD:refs/heads/{branch}")])?;
+        let there = format!("{}:refs/heads/{branch}", heads[&name]);
+        with_origin(&handed[&name], &["push", "-q", "--force", "origin", &there])?;
     }
     let asked = |(name, folder): (&String, &PathBuf)| -> Result<(String, Asked)> {
         let near = expected(folder, &heads)?;
@@ -75,7 +82,9 @@ pub fn hand() -> Result<String> {
         if workflows == 0 {
             return Err(format!("{name}: no workflow of {} starts for {branch}", heads[name]).into());
         }
-        Ok((name.clone(), Asked { ci: Ci::new(folder)?, branch: Some(branch.clone()), workflows, near }))
+        let mut ci = Ci::new(folder)?;
+        ci.head.clone_from(&heads[name]);
+        Ok((name.clone(), Asked { ci, branch: Some(branch.clone()), workflows, near }))
     };
     let asked = handed.iter().map(asked).collect::<Result<BTreeMap<_, _>>>()?;
     let repos = side_by_side(asked.iter().map(|(name, asked)| || followed(name, asked)).collect())?;
@@ -373,6 +382,9 @@ pub fn judged(all: &[PathBuf]) -> Result<Judged> {
                 return Err(refused(format!("{} {} {}", run.url, run.status, run.conclusion)).into());
             }
             for job in asked.jobs(run)? {
+                if job["conclusion"] == "skipped" {
+                    continue;
+                }
                 if job["tested"].is_null() || !asked.is_with_its_neighbours(&job) {
                     let with = &job["tested"]["with"];
                     return Err(refused(format!("{} ran with {with}, not {}", job["name"], json!(asked.near))).into());
