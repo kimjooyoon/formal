@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
@@ -179,12 +180,38 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
     given.push(here.clone());
     let (waves, _held) = held(&given)?;
     let all = waves.concat();
-    for folder in all.iter().filter(|folder| !given.contains(folder)) {
-        if !git(folder, &["status", "--short"])?.is_empty() {
+    let mut changed = BTreeMap::new();
+    for folder in &all {
+        let paths = uncommitted(folder)?;
+        if !paths.is_empty() && !given.contains(folder) {
             let next = "if it belongs to this, add the folder after the message";
             return Err(format!("{}: it has uncommitted work\nnext: {next}", folder.display()).into());
         }
+        changed.insert(folder.clone(), paths);
     }
+    let (written, mut shipped) = (Mutex::default(), BTreeMap::new());
+    let done = ship_all(message, &given, &waves, &written, &mut shipped);
+    let done = done.map_err(|error| {
+        put_back(&changed, &written.lock().expect("no panic"), &shipped);
+        let done: Vec<&String> = shipped.keys().collect();
+        if done.is_empty() { error } else { format!("{error}\nbut these are pushed: {done:?}").into() }
+    });
+    done.map(|()| {
+        let names: Vec<&str> = shipped.keys().map(String::as_str).collect();
+        format!("pushed {}\nnext: cargo formal ci, which waits for the CI", names.join(" "))
+    })
+}
+
+fn ship_all(
+    message: &str,
+    given: &[PathBuf],
+    waves: &[Vec<PathBuf>],
+    written: &Mutex<Written>,
+    shipped: &mut Shipped,
+) -> Result<()> {
+    let all = waves.concat();
+    let tool = Tool::next(&all)?;
+    side_by_side(all.iter().map(|folder| || ready(folder, &tool, written)).collect())?;
     let codes = || all.iter().map(|folder| own_code(folder)).collect::<Result<Vec<_>>>();
     let tested = codes()?;
     let mut works: Vec<Box<dyn FnOnce() -> Result<()> + Send>> = Vec::new();
@@ -197,40 +224,101 @@ pub fn ship(message: &str, with: &[PathBuf]) -> Result<String> {
         }
     }
     side_by_side(works)?;
-    let mut shipped = BTreeMap::new();
-    for wave in &waves {
+    for wave in waves {
         let is_tested = all.len() > 1 && codes()? == tested;
         let push = |folder: &PathBuf| {
-            let (folder, shipped) = (folder.clone(), &shipped);
-            move || {
-                let mut clean = Vec::new();
-                for moved in ["Cargo.lock", pin::WORKFLOWS] {
-                    if git(&folder, &["status", "--short", moved])?.is_empty() {
-                        clean.push(moved);
-                    }
-                }
-                push_there(&folder, shipped, is_tested, message).inspect_err(|_| {
-                    // Nobody else can ship where a failed one leaves a changed file.
-                    for moved in clean {
-                        _ = git(&folder, &["checkout", "-q", "HEAD", "--", moved]);
-                    }
-                })
-            }
+            let (folder, shipped, tool) = (folder.clone(), &*shipped, &tool);
+            move || push_there(&folder, shipped, tool, is_tested, message)
         };
-        if let Err(error) = side_by_side(wave.iter().map(push).collect()) {
-            let done: Vec<&String> = shipped.keys().collect();
-            return Err(if done.is_empty() {
-                error
-            } else {
-                format!("{error}\nbut these are pushed: {done:?}").into()
-            });
-        }
+        side_by_side(wave.iter().map(push).collect())?;
         for folder in wave {
             shipped.insert(package(folder)?, (folder.clone(), git(folder, &["rev-parse", "HEAD"])?));
         }
     }
-    let names: Vec<&str> = shipped.keys().map(String::as_str).collect();
-    Ok(format!("pushed {}\nnext: cargo formal ci, which waits for the CI", names.join(" ")))
+    Ok(())
+}
+
+fn uncommitted(folder: &Path) -> Result<Vec<String>> {
+    let said = git(folder, &["status", "--porcelain", "--no-renames", "--untracked-files=all", "-z"])?;
+    Ok(said.split('\0').filter_map(|line| line.get(3..)).map(str::to_string).collect())
+}
+
+// What a ship has written itself in each folder.
+type Written = BTreeMap<PathBuf, BTreeSet<String>>;
+
+// Nobody else can ship where a failed one leaves a changed file. What was changed before stays as it is.
+fn put_back(before: &BTreeMap<PathBuf, Vec<String>>, written: &Written, shipped: &Shipped) {
+    for (folder, paths) in written {
+        if shipped.values().any(|(pushed, _)| pushed == folder) {
+            continue;
+        }
+        let is_mine = |path: &&String| !before[folder].iter().any(|changed| Path::new(changed).starts_with(path));
+        for path in paths.iter().filter(is_mine) {
+            _ = git(folder, &["checkout", "-q", "HEAD", "--", path]);
+        }
+    }
+}
+
+// The tool that all will use after this ship: the one shipped with them, else the newest that is published.
+struct Tool {
+    built: Option<PathBuf>,
+    commit: Option<String>,
+}
+
+impl Tool {
+    fn next(all: &[PathBuf]) -> Result<Tool> {
+        for folder in all {
+            if package(folder)? == TOOL {
+                output(Command::new("cargo").current_dir(folder).args(["build", "--quiet", "--release"]))?;
+                let built = folder.join("target/release").join(TOOL).canonicalize()?;
+                return Ok(Tool { built: Some(built), commit: None });
+            }
+        }
+        for folder in all {
+            if let Some((address, _)) = sources(&fs::read_to_string(folder.join("Cargo.lock"))?).get(TOOL) {
+                let newest = git(folder, &["ls-remote", address, &format!("refs/heads/{}", rules::BASE_BRANCH)])?;
+                let commit = newest.split_whitespace().next().map(str::to_string);
+                return Ok(Tool { built: None, commit });
+            }
+        }
+        Ok(Tool { built: None, commit: None })
+    }
+
+    fn moved(&self) -> BTreeMap<String, String> {
+        self.commit.iter().map(|commit| (TOOL.to_string(), commit.clone())).collect()
+    }
+
+    fn call(&self, folder: &Path, args: &[&str]) -> Result<String> {
+        // Cargo builds the one that the lock names.
+        let (program, first) = match &self.built {
+            Some(built) => (built.as_path(), None),
+            None => (Path::new("cargo"), Some(TOOL)),
+        };
+        let mut call = Command::new(program);
+        let output = call.current_dir(folder).env_remove("FORMAL_ROOT").args(first).args(args).output()?;
+        let said = String::from_utf8_lossy(&output.stdout);
+        if output.status.success() {
+            return Ok(said.trim().into());
+        }
+        let errors = String::from_utf8_lossy(&output.stderr);
+        Err(format!("{}: {said}{errors}", folder.display()).trim().into())
+    }
+}
+
+// The documents are written and judged by the tool that the lock will name, before anything is pushed.
+fn ready(folder: &Path, tool: &Tool, written: &Mutex<Written>) -> Result<()> {
+    let note = |paths: Vec<String>| {
+        written.lock().expect("no panic").entry(folder.to_path_buf()).or_default().extend(paths);
+    };
+    with_origin(folder, &["pull", "-q", "--ff-only", "origin", rules::BASE_BRANCH])?;
+    note(vec!["Cargo.lock".into(), pin::WORKFLOWS.into()]);
+    update(folder, &tool.moved(), &Shipped::new())?;
+    let said = tool.call(folder, &["gen"]).and_then(|said| {
+        note(said.lines().filter_map(|line| line.strip_prefix("wrote ")).map(str::to_string).collect());
+        tool.call(folder, &["check"])
+    });
+    said.map_err(|error| format!("{error}\nthe {TOOL} that Cargo.lock names from now on refuses this"))?;
+    Ok(())
 }
 
 // Only one at a time changes a folder; the others wait.
@@ -319,9 +407,14 @@ type Shipped = BTreeMap<String, (PathBuf, String)>;
 fn family(given: &[PathBuf]) -> Result<Vec<Vec<PathBuf>>> {
     let known = builds::known()?.into_iter().filter(|folder| folder.join(".git").is_dir());
     let all: BTreeSet<PathBuf> = given.iter().cloned().chain(known).collect();
+    let given_addresses: Vec<String> = given.iter().filter_map(|folder| address(folder).ok()).collect();
     let (mut addresses, mut locks) = (BTreeMap::new(), Vec::new());
     for folder in all {
         let remote = address(&folder).ok();
+        // The main checkout of a worktree that is given has nothing of its own to ship.
+        if !given.contains(&folder) && remote.as_ref().is_some_and(|remote| given_addresses.contains(remote)) {
+            continue;
+        }
         if !given.contains(&folder) && remote.as_deref().and_then(github_name).is_none() {
             continue;
         }
@@ -373,32 +466,17 @@ fn waves(mut left: Uses) -> Result<Vec<Vec<PathBuf>>> {
     Ok(waves)
 }
 
-fn push_there(folder: &Path, shipped: &Shipped, is_tested: bool, message: &str) -> Result<String> {
+fn push_there(folder: &Path, shipped: &Shipped, tool: &Tool, is_tested: bool, message: &str) -> Result<String> {
     with_origin(folder, &["pull", "-q", "--ff-only", "origin", rules::BASE_BRANCH])?;
     let commit = |(name, (_, commit)): (&String, &(PathBuf, String))| (name.clone(), commit.clone());
-    let mut moved: BTreeMap<String, String> = shipped.iter().map(commit).collect();
-    let used = sources(&fs::read_to_string(folder.join("Cargo.lock"))?);
-    if let (Some((address, _)), None) = (used.get(TOOL), moved.get(TOOL)) {
-        let newest = git(folder, &["ls-remote", address, &format!("refs/heads/{}", rules::BASE_BRANCH)])?;
-        moved.extend(newest.split_whitespace().next().map(|commit| (TOOL.to_string(), commit.to_string())));
-    }
+    let mut moved = tool.moved();
+    moved.extend(shipped.iter().map(commit));
     update(folder, &moved, shipped)?;
-    pin::pin(folder)?;
     if is_tested {
         write(&folder.join("target/tested"), digest(code(folder)?))?;
     }
-    let here = sources(&fs::read_to_string("Cargo.lock")?).remove(TOOL).map(|(_, commit)| commit);
-    let is_this = shipped.contains_key(TOOL) || here.is_some() && here.as_ref() == moved.get(TOOL);
-    let (program, first) = if is_this { (std::env::current_exe()?, None) } else { ("cargo".into(), Some("formal")) };
-    let mut push = Command::new(program);
-    push.current_dir(folder).env_remove("FORMAL_ROOT").args(first).args(["ship", "--push", message]);
-    let output = push.output()?;
-    let said = String::from_utf8_lossy(&output.stdout);
-    if output.status.success() {
-        return Ok(said.trim().into());
-    }
-    let errors = String::from_utf8_lossy(&output.stderr);
-    Err(format!("{}: {said}{errors}", folder.display()).trim().into())
+    // From here on only the tool of the lock decides.
+    Tool { built: None, commit: None }.call(folder, &["ship", "--push", message])
 }
 
 fn watched(folder: &Path) -> Result<String> {
@@ -414,6 +492,7 @@ pub fn push(message: &str) -> Result<String> {
         return Err(format!("{base} has commits that aren't here\nnext: git rebase {base}").into());
     }
     docs::generate()?;
+    pin::pin(here)?;
     cargo(here, &[], &["fmt"])?;
     let checked = tree()?;
     let works: [fn() -> Result<String>; 3] = [

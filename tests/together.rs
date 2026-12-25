@@ -28,6 +28,13 @@ fn write(path: &Path, text: &str) {
     fs::write(path, text).unwrap();
 }
 
+// The tool that a lock names: it writes down which one it is and what it is asked. The one in `strict` refuses what the
+// others don't.
+const PLAYED: &str = "shift\ncommit=$(sed -n 's|.*owner/formal#\\([0-9a-f]*\\)\"|\\1|p' Cargo.lock)\n\
+    around=$(dirname \"$PWD\")\necho \"$commit $*\" >> \"$around/tools\"\n\
+    if [ \"$1\" = check ] && [ \"$commit\" = \"$(cat \"$around/strict\" 2> /dev/null)\" ] && [ -n \"$commit\" ]; then\n\
+    echo 'error: AGENTS.md is out of date'\nexit 1\nfi\n";
+
 impl Place {
     // `up` uses `low`. GitHub, its CI and the provers are played by files and scripts here.
     fn new(name: &str) -> Place {
@@ -47,7 +54,7 @@ impl Place {
         let provers = format!("cache/formal/{}", rules::RATTLE_COMMIT);
         for (file, script) in [
             ("bin/gh", format!("[ \"$1\" = run ] && echo '{run}'\nexit 0")),
-            ("bin/cargo-played", format!("shift\nexec '{}' \"$@\"", env!("CARGO_BIN_EXE_formal"))),
+            ("bin/cargo-played", format!("{PLAYED}exec '{}' \"$@\"", env!("CARGO_BIN_EXE_formal"))),
             (&format!("{provers}/antt"), format!("test ! -e '{}'", root.join("broken").display())),
             (&format!("{provers}/z3"), "exit 1".into()),
         ] {
@@ -242,4 +249,41 @@ fn a_shipped_workflow_names_the_commit_and_the_sum_of_the_tool() {
     built("none");
     write(&place.0.join("up/src/more.txt"), "more\n");
     assert_eq!(shipped("four"), with_sum(&second), "a known sum isn't asked again");
+}
+
+#[test]
+fn the_tool_of_the_new_lock_judges_before_anything_is_pushed() {
+    let place = Place::new("judge");
+    place.repository("formal", "", "//! The tool.\n");
+    let manifest = fs::read_to_string(place.0.join("up/Cargo.toml")).unwrap();
+    write(&place.0.join("up/Cargo.toml"), &format!("{manifest}formal = {{ git = \"{OWNER}/formal\" }}\n"));
+    place.good("up", "cargo", &["generate-lockfile"]);
+    place.good("up", "formal", &["ship", "one"]);
+    fs::write(place.0.join("formal/src/lib.rs"), "//! The newer tool.\n").unwrap();
+    for args in [&["commit", "-q", "-a", "-m", "newer"][..], &["push", "-q", "origin", "main"]] {
+        place.good("formal", "git", args);
+    }
+    let newer = place.good("formal", "git", &["rev-parse", "HEAD"]);
+    write(&place.0.join("strict"), &newer);
+    fs::write(place.0.join("low/src/lib.rs"), "pub fn cost() -> u32 {\n    2\n}\n").unwrap();
+    fs::remove_file(place.0.join("tools")).unwrap();
+    let published = || ["low", "up"].map(|name| place.good(name, "git", &["ls-remote", "origin", "refs/heads/main"]));
+    let before = published();
+    let refused = place.call("low", "formal", &["ship", "two"]);
+    let said = text(&refused);
+    assert!(!refused.status.success() && said.contains("AGENTS.md is out of date"), "{said}");
+    assert!(said.contains("the formal that Cargo.lock names from now on refuses this"), "{said}");
+    assert_eq!(published(), before, "`low` alone isn't pushed either");
+    assert_eq!(place.good("up", "git", &["status", "--short"]), "", "the lock is as before");
+    assert_eq!(place.good("low", "git", &["status", "--short"]), "M src/lib.rs", "the change is still there");
+
+    fs::remove_file(place.0.join("strict")).unwrap();
+    place.good("low", "formal", &["ship", "three"]);
+    let tools = fs::read_to_string(place.0.join("tools")).unwrap();
+    // `low` has no tool in its lock.
+    let of_up: Vec<&str> = tools.lines().filter(|line| !line.starts_with(' ')).collect();
+    assert!(of_up.iter().all(|line| line.starts_with(&newer)), "{tools}");
+    for asked in [" gen", " check", " ship --push three"] {
+        assert!(of_up.iter().any(|line| line.ends_with(asked)), "{tools}");
+    }
 }
