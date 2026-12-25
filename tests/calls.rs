@@ -93,7 +93,11 @@ const STALE: &str = "attack src/lib.rs: stale\n- a < 3\n+ a < 4\n";
 #[test]
 fn each_answer_and_each_error_is_one_value() {
     let place = Place::new("data");
-    for args in ["status", "test", "find less", "impact less", "show less", "worktree list", "unused", "ci"] {
+    // Not every machine has one; what it gives is tested in tests/query.
+    let analyzer = place.0.join("rust-analyzer");
+    fs::write(&analyzer, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&analyzer, fs::Permissions::from_mode(0o755)).unwrap();
+    for args in ["status", "test", "worktree list", "ci"] {
         let (done, said) = place.call(&args.split(' ').collect::<Vec<_>>());
         assert!(done && said["error"].is_null(), "{args}: {said}");
     }
@@ -101,7 +105,9 @@ fn each_answer_and_each_error_is_one_value() {
         ("nothing", "no_tool"),
         ("graph --nav @:nothing", "io"),
         ("find", "no_tool"),
-        ("show nothing_there", "no_name"),
+        ("find less", "command"),
+        ("impact less", "command"),
+        ("unused", "command"),
         ("graph nothing", "io"),
         ("ship", "no_tool"),
         ("ci --work", "not_a_work_branch"),
