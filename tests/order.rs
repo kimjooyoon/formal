@@ -289,22 +289,25 @@ fn weaken_order_here() {
 #[test]
 #[ignore = "a measurement"]
 fn weaken_order_crowded() {
-    const AT_ONCE: usize = 16;
-    const ROUNDS: usize = 5;
-    // Behind these the copies wait, and nobody else does.
-    const BUSY: usize = 12;
+    const RUNS: usize = 80;
+    let at_once = match env::var("FORMAL_CROWD") {
+        Err(env::VarError::NotPresent) => 16,
+        Ok(value) if matches!(value.as_str(), "2" | "4" | "8" | "16") => value.parse::<usize>().unwrap(),
+        _ => panic!("FORMAL_CROWD must be 2, 4, 8 or 16"),
+    };
+    let busy = at_once * 3 / 4;
     let (mut failed, mut causes) = (0, BTreeMap::<String, usize>::new());
     let mut margins = Vec::new();
     let is_over = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
-        for _ in 0..BUSY {
+        for _ in 0..busy {
             scope.spawn(|| {
                 while !is_over.load(std::sync::atomic::Ordering::Relaxed) {
                     std::hint::black_box(0);
                 }
             });
         }
-        for _ in 0..ROUNDS {
+        for _ in 0..RUNS / at_once {
             let start = |_| {
                 let mut test = Command::new("nice");
                 test.args(["-n", "19"]).arg(env::current_exe().unwrap());
@@ -313,7 +316,7 @@ fn weaken_order_crowded() {
                     .spawn()
                     .unwrap()
             };
-            let all: Vec<_> = (0..AT_ONCE).map(start).collect();
+            let all: Vec<_> = (0..at_once).map(start).collect();
             for test in all {
                 let done = test.wait_with_output().unwrap();
                 failed += usize::from(!done.status.success());
@@ -329,8 +332,8 @@ fn weaken_order_crowded() {
         is_over.store(true, std::sync::atomic::Ordering::Relaxed);
     });
     causes.iter().for_each(|(cause, count)| println!("{count} {cause}"));
-    println!("under mode=shared processes={AT_ONCE} sessions={AT_ONCE} at_once={AT_ONCE} span=test");
-    println!("measured weaken.crowded.failed {failed} of-{}-runs", AT_ONCE * ROUNDS);
+    println!("under mode=shared processes={at_once} sessions={at_once} at_once={at_once} span=test");
+    println!("measured weaken.crowded.failed {failed} of-{RUNS}-runs");
     margins.sort_unstable();
     let shown = [0, margins.len() / 20, margins.len() / 2].map(|at| margins[at].to_string()).join(" ");
     println!("answered weaken.crowded.margin least, p5 and median = {shown} ms of {} runs", margins.len());

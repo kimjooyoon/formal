@@ -63,6 +63,26 @@ pub fn named(line: &str) -> Option<&str> {
     rest.split(['(', '<']).next().filter(|name| is_start && !name.is_empty())
 }
 
+fn accepts_dot(declaration: &str) -> bool {
+    let Some((head, args)) = declaration.split_once('(') else { return true };
+    if head.contains('<') {
+        return true;
+    }
+    let Some((first, _)) = args.split_once([':', ',', ')']) else { return true };
+    first.split(|c: char| !c.is_alphanumeric() && c != '_').any(|s| s == "self")
+}
+
+#[test]
+fn a_named_function_without_a_receiver_is_not_a_method() {
+    for signature in ["fn status(path: &Path, clock: u64)", "fn status()", "fn status(self_id: u64)"] {
+        assert!(!accepts_dot(signature));
+    }
+    for signature in ["fn status(&mut self)", "fn status(self: &Rc<Self>)", "fn status(&self, at: usize)", "fn status("]
+    {
+        assert!(accepts_dot(signature));
+    }
+}
+
 impl Workspace {
     pub fn open(&self) -> Session {
         Session::open(&self.root.join("wtn"), &[("XDG_CACHE_HOME", self.root.join("cache").display().to_string())])
@@ -105,9 +125,15 @@ impl Workspace {
     }
 
     // Functions around each textual call of a name that only one function has: (repo/file, function).
-    fn callers(&self, name: &str) -> BTreeSet<(String, String)> {
+    fn callers(&self, callee: &Function) -> BTreeSet<(String, String)> {
+        let name = callee.name.as_str();
+        let source = &self.texts[&(callee.repo, callee.file.clone())];
+        let method = accepts_dot(source.lines().nth(callee.line - 1).unwrap());
         let mut found = BTreeSet::new();
         for ((repo, file), text) in &self.texts {
+            if !text.contains(name) {
+                continue;
+            }
             if ["let ", "let mut "].iter().any(|start| text.contains(&format!("{start}{name} = "))) {
                 continue; // a closure or a value of that name
             }
@@ -117,6 +143,7 @@ impl Workspace {
                 let is_call = |(start, _): (usize, &str)| {
                     let (before, after) = (&code[..start], &code[start + name.len()..]);
                     !before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                        && (method || !before.trim_end().ends_with('.') || before.ends_with(".."))
                         && !before.ends_with("fn ")
                         && before.matches('"').count() % 2 == 0
                         && (after.starts_with('(') || after.starts_with("::<"))
@@ -223,7 +250,7 @@ fn bundles_of_real_changes() {
         assert_eq!(rows(&bundle["tests"]).len(), linked, "{id}");
         let all: Vec<Row> = [rows(&bundle["users"]), rows(&bundle["tests"])].concat();
         if functions.iter().filter(|other| other.name == one.name).count() == 1 {
-            for (file, caller) in workspace.callers(&one.name) {
+            for (file, caller) in workspace.callers(one) {
                 compared += 1;
                 let is_it = |row: &Row| row.0 == file && row.1.rsplit("::").next() == Some(&caller);
                 if caller != one.name && !all.iter().any(is_it) {
