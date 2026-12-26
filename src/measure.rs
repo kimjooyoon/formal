@@ -23,15 +23,31 @@ const ALONE: &str = "alone";
 const OTHER_ANSWERS: &str = "other_answers";
 
 pub fn measure(name: &str, commit: &str) -> Result<Value> {
+    let _held = ship::wait_for(Path::new("target/.cargo-measure-lock"), "measure")?;
     let old = Path::new("target/measured");
     fs::create_dir_all(old)?;
     let git = |args: &[&str]| git(Path::new("."), args);
+    if old.canonicalize()? != Path::new(".").canonicalize()?.join(old) {
+        return Err(fault!("measure_checkout"));
+    }
     if fs::read_dir(old)?.next().is_none() {
         git(&["clone", "-q", "--shared", "--no-checkout", ".", "target/measured"])?;
     }
+    if !old.join(".git").is_dir() {
+        return Err(fault!("measure_checkout"));
+    }
     let commit = git(&["rev-parse", commit])?;
     git(&["-C", "target/measured", "checkout", "-q", "--force", &commit])?;
-    let args = ["test", "--release", name, "--", "--ignored", "--nocapture", "--test-threads=1"];
+    let args = [
+        "test",
+        "--release",
+        "--message-format=json-render-diagnostics",
+        name,
+        "--",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ];
     let near: BTreeMap<_, _> = near::sources(&near::near()?)?.into_values().collect();
     let build = |build: &str, folder: &Path, commit: &str| -> Result<Value> {
         let lock = digest(fs::read(folder.join("Cargo.lock"))?);
@@ -44,9 +60,10 @@ pub fn measure(name: &str, commit: &str) -> Result<Value> {
     // Each is first once: what gets slower or faster with time does so for both.
     for at in [0, 1, 1, 0] {
         let start = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
-        let text = near::said((at == 0).then_some(old), &args)?;
+        let (text, artifacts) = near::said((at == 0).then_some(old), &args, said[at].is_empty())?;
         let mut run = [&before, &now][at].clone();
         run["start"] = json!(start);
+        run["artifacts"] = artifacts;
         run["said"] = Said(&text).raw();
         runs.push(run);
         said[at].push(text);

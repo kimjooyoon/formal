@@ -109,3 +109,90 @@ fn what_got_worse_is_seen() {
     assert_eq!(shared["alone"], json!({"is":"not_compared","why":"other_answers"}));
     fs::remove_dir_all(&around).unwrap();
 }
+
+#[test]
+fn each_checkout_runs_its_own_test_even_with_shared_builds() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("formal-pair-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::create_dir(dir.join(".cargo")).unwrap();
+    fs::write(dir.join(".gitignore"), "/target\n").unwrap();
+    fs::write(dir.join("Cargo.toml"), "[package]\nname='pair'\nversion='0.1.0'\nedition='2024'\n[workspace]\n")
+        .unwrap();
+    let target = dir.join("target/shared");
+    let build = dir.join("target/shared-build");
+    let config = format!("[build]\ntarget-dir={:?}\nbuild-dir={:?}\n", target, build);
+    fs::write(dir.join(".cargo/config.toml"), config).unwrap();
+    let source = |answer: &str, n: u32| {
+        let mut file = fs::File::create(dir.join("src/lib.rs")).unwrap();
+        writeln!(
+            file,
+            r#"#[test] #[ignore]
+fn sample() {{
+    println!("under mode=alone processes=1 sessions=1 at_once=1 span=probe");
+    println!("measured work {n} ops");
+    println!("answered marker = {answer}");
+    let exe=std::env::current_exe().unwrap();
+    let mut out=std::fs::OpenOptions::new().append(true).create(true).open(std::env::var_os("TRACE").unwrap()).unwrap();
+    std::io::Write::write_all(&mut out,format!("{{}}\n",exe.display()).as_bytes()).unwrap();
+}}"#
+        )
+        .unwrap();
+    };
+    source("A", 100);
+    run(&dir, "cargo", &["generate-lockfile", "--offline"]);
+    commit(&dir);
+    let base = run(&dir, "git", &["rev-parse", "HEAD"]);
+    let trace = dir.join("target/trace");
+    for (answer, verdict) in [("B", "not_compared"), ("A", "worse")] {
+        source(answer, 200);
+        commit(&dir);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_formal"));
+        cmd.current_dir(&dir)
+            .args(["measure", "sample", base.trim()])
+            .env("FORMAL_ROOT", &dir)
+            .env("TRACE", &trace)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("XDG_CACHE_HOME", dir.join("target/cache"));
+        for key in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+            cmd.env_remove(key);
+        }
+        if answer == "A" {
+            cmd.env("CARGO_TARGET_DIR", &target)
+                .env("CARGO_BUILD_TARGET_DIR", &target)
+                .env("CARGO_BUILD_BUILD_DIR", &build);
+        }
+        let done = cmd.output().unwrap();
+        let reply: Value = serde_json::from_slice(&done.stdout).unwrap();
+        assert!(done.status.success(), "{reply}");
+        let raw = fs::read_to_string(dir.join("target/measures.jsonl")).unwrap();
+        let pair: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+        let runs = pair["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 4);
+        assert_eq!(reply["metrics"][0]["is"], verdict, "{reply}");
+        if answer == "B" {
+            assert_eq!(reply["metrics"][0]["why"], "other_answers");
+        }
+        let actual = fs::read_to_string(&trace).unwrap();
+        let paths: Vec<_> = actual.lines().map(Path::new).collect();
+        assert_eq!(paths.len(), 4);
+        for (i, run) in runs.iter().enumerate() {
+            let now = i == 1 || i == 2;
+            let root = if now { dir.clone() } else { dir.join("target/measured") };
+            assert_eq!(run["said"]["answered"][0][2], if now { answer } else { "A" });
+            assert_eq!(run["said"]["measured"][0][2], if now { 200.0 } else { 100.0 });
+            let file = run["artifacts"]["tests"][0]["executable"].as_str().unwrap();
+            assert_eq!(paths[i], root.join("target/measure-pair/intermediate").join(file));
+        }
+        for key in ["target", "intermediate"] {
+            let id = |i: usize| runs[i]["artifacts"][key].as_str().unwrap();
+            assert_ne!(id(0), id(1));
+            assert_eq!((id(0), id(1)), (id(3), id(2)));
+        }
+        fs::remove_file(&trace).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

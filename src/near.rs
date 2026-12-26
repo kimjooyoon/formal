@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use serde_json::{Value, json};
 
 use crate::fault::fault;
-use crate::{Result, Scratch, cargo, ship, worktree, write};
+use crate::{Result, Scratch, cargo, digest, output, ship, worktree, write};
 
 pub fn near() -> Result<Vec<PathBuf>> {
     let main = worktree::main_checkout()?;
@@ -84,18 +84,73 @@ pub fn local(args: &[&str]) -> Result<Value> {
     Ok(json!({"ok":true,"ran":[done],"with":names}))
 }
 
-pub fn said(folder: Option<&Path>, args: &[&str]) -> Result<String> {
+fn artifacts(stdout: &[u8], folder: &Path, target: &Path, build: &Path) -> Result<(String, Value)> {
+    let mut tests = Vec::new();
+    let mut offset = 0;
+    for line in stdout.split_inclusive(|b| *b == b'\n') {
+        offset += line.len();
+        let Ok(event) = serde_json::from_slice::<Value>(line) else { continue };
+        if event["reason"] == "build-finished" {
+            if event["success"] != true || tests.is_empty() {
+                break;
+            }
+            let origin = json!({"target":digest(target),"intermediate":digest(build),"tests":tests});
+            return Ok((String::from_utf8_lossy(&stdout[offset..]).into_owned(), origin));
+        }
+        if event["reason"] != "compiler-artifact" || event["profile"]["test"] != true {
+            continue;
+        }
+        let Some(path) = event["executable"].as_str() else { continue };
+        let file = Path::new(path).canonicalize()?;
+        let src = Path::new(event["target"]["src_path"].as_str().ok_or(fault!("measure_source"))?).canonicalize()?;
+        let src = src.strip_prefix(folder).map_err(|_| fault!("measure_source"))?;
+        let exe = file.strip_prefix(build).map_err(|_| fault!("measure_executable"))?;
+        if !file.is_file() || src.starts_with("target/measured") {
+            return Err(fault!("measure_executable"));
+        }
+        tests.push(json!({"source":src,"executable":exe}));
+    }
+    Err(fault!("measure_artifacts"))
+}
+
+pub fn said(folder: Option<&Path>, args: &[&str], first: bool) -> Result<(String, Value)> {
     let near = if folder.is_some() { Vec::new() } else { near()? };
-    let folder = folder.unwrap_or(Path::new("."));
+    let root = folder.unwrap_or(Path::new(".")).canonicalize()?;
+    let folder = root.as_path();
+    let pair = folder.join("target/measure-pair");
+    let target = pair.join("output");
+    let build = pair.join("intermediate");
+    for dir in [&target, &build] {
+        fs::create_dir_all(dir)?;
+        if dir.canonicalize()? != *dir {
+            return Err(fault!("measure_path"));
+        }
+    }
     with(folder, &near, |settings| {
-        let mut command = cargo(folder, settings, args);
+        let isolated = |args: &[&str]| {
+            let mut command = cargo(folder, settings, args);
+            command
+                .env("CARGO_TARGET_DIR", &target)
+                .env("CARGO_BUILD_TARGET_DIR", &target)
+                .env("CARGO_BUILD_BUILD_DIR", &build);
+            command
+        };
+        if first {
+            let mut meta = isolated(&["metadata", "--format-version=1", "--no-deps"]);
+            let dirs: Value = serde_json::from_str(&output(&mut meta)?)?;
+            if dirs["target_directory"].as_str() != target.to_str()
+                || dirs["build_directory"].as_str() != build.to_str()
+            {
+                return Err(fault!("measure_path"));
+            }
+        }
+        let mut command = isolated(args);
         let _scratch = Scratch::new(folder, std::process::id(), &mut command)?;
         let done = command.output()?;
-        let said = String::from_utf8_lossy(&done.stdout).into_owned();
         if done.status.success() {
-            return Ok(said);
+            return artifacts(&done.stdout, folder, &target, &build);
         }
-        let all = said + &String::from_utf8_lossy(&done.stderr);
+        let all = String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr);
         let wrong = all.lines().filter(|line| ["error", "panicked", "FAILED"].iter().any(|word| line.contains(word)));
         Err(fault!("cargo", "argv": args, "folder": folder, "said": wrong.take(10).collect::<Vec<_>>().join("\n")))
     })
@@ -109,6 +164,21 @@ pub fn test(folder: &Path, near: &[PathBuf]) -> Result<Value> {
 mod tests {
     use super::*;
     use crate::git;
+
+    #[test]
+    fn measurement_needs_a_local_test_artifact() {
+        let folder = Path::new(".").canonicalize().unwrap();
+        let test = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let build = test.parent().unwrap();
+        let event = json!({"reason":"compiler-artifact","profile":{"test":true},
+            "target":{"src_path":folder.join("src/near.rs")},"executable":test});
+        let end = json!({"reason":"build-finished","success":true});
+        let data = format!("{event}\n{end}\nmeasured n 1 ops\n");
+        let read = |data: &str, dir: &Path| artifacts(data.as_bytes(), &folder, &folder, dir);
+        assert!(read(&end.to_string(), build).unwrap_err().is("measure_artifacts"));
+        assert!(read(&data, &folder.join("src")).unwrap_err().is("measure_executable"));
+        assert_eq!(read(&data, build).unwrap().0, "measured n 1 ops\n");
+    }
 
     #[test]
     fn the_code_that_is_seen_is_that_of_the_neighbours() {
