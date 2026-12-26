@@ -624,3 +624,30 @@ fn what_the_ci_has_judged_is_shipped_without_a_test_here() {
     assert!(said["origin"] == "kept" && !branch("low").is_empty(), "{said}");
     assert_eq!(fs::read_to_string(place.0.join("forgotten")).unwrap(), "up 5\n", "only the caches of a deleted branch");
 }
+
+#[test]
+fn scratch_copy_is_untouched_and_a_second_sibling_requires_a_choice() {
+    let place = Place::new("consumer");
+    let origin = format!("{OWNER}/up");
+    let copy = |name: &str| {
+        place.good(".", "git", &["clone", "-q", &origin, name]);
+        place.good(name, "formal", &["gen"]);
+        place.good(name, "git", &["rev-parse", "HEAD"])
+    };
+    let scratch = copy("scratch/up");
+    let source = place.0.join("scratch/up/src/lib.rs");
+    fs::write(&source, "pending").unwrap();
+    fs::write(place.0.join("low/src/lib.rs"), "pub fn cost() -> u32 {\n    3\n}\n").unwrap();
+    place.good("low", "formal", &["ship", "sibling"]);
+    assert_eq!(place.good("scratch/up", "git", &["rev-parse", "HEAD"]), scratch);
+    assert_eq!(fs::read_to_string(source).unwrap(), "pending");
+    let current = place.good("up", "git", &["rev-parse", "HEAD"]);
+    assert_ne!(current, scratch);
+    assert_eq!(copy("another"), current);
+    fs::write(place.0.join("low/src/lib.rs"), "pub fn cost() -> u32 {\n    4\n}\n").unwrap();
+    let blocked = place.call("low", "formal", &["ship", "ambiguous"]);
+    assert!(!blocked.status.success());
+    assert_eq!(fault(&blocked)["error"], "ambiguous_checkout");
+    assert_eq!(place.good("up", "git", &["rev-parse", "HEAD"]), current);
+    assert_eq!(place.good("another", "git", &["rev-parse", "HEAD"]), current);
+}

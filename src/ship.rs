@@ -446,28 +446,47 @@ fn from_here(command: &mut Command, shipped: &Shipped) -> Result<()> {
 
 type Shipped = BTreeMap<String, (PathBuf, String)>;
 
+fn preferred(given: &[PathBuf], folders: &mut BTreeMap<PathBuf, String>) {
+    let rank = |folder: &PathBuf| {
+        if given.contains(folder) {
+            0
+        } else if given.iter().any(|root| root.parent() == folder.parent()) {
+            1
+        } else {
+            2
+        }
+    };
+    let mut best = BTreeMap::new();
+    for (folder, remote) in &*folders {
+        let here = rank(folder);
+        let found = best.entry(remote.clone()).or_insert(here);
+        *found = here.min(*found);
+    }
+    folders.retain(|folder, remote| rank(folder) == best[remote]);
+}
+
 fn family(given: &[PathBuf]) -> Result<Vec<Vec<PathBuf>>> {
     let known = builds::known()?.into_iter().filter(|folder| folder.join(".git").is_dir());
-    let all: BTreeSet<PathBuf> = given.iter().cloned().chain(known).collect();
-    let given_addresses: Vec<String> = given.iter().filter_map(|folder| address(folder).ok()).collect();
+    let mut folders = BTreeMap::new();
+    for folder in known {
+        if let Ok(remote) = address(&folder)
+            && github_name(&remote).is_some()
+        {
+            folders.insert(folder, remote);
+        }
+    }
+    for folder in given {
+        folders.insert(folder.clone(), address(folder)?);
+    }
+    preferred(given, &mut folders);
     let (mut addresses, mut locks) = (BTreeMap::new(), Vec::new());
-    for folder in all {
-        let remote = address(&folder).ok();
-        // The main checkout of a worktree that is given has nothing of its own to ship.
-        if !given.contains(&folder) && remote.as_ref().is_some_and(|remote| given_addresses.contains(remote)) {
-            continue;
-        }
-        if !given.contains(&folder) && remote.as_deref().and_then(github_name).is_none() {
-            continue;
-        }
-        let lock = git(&folder, &["show", "HEAD:Cargo.lock"]).unwrap_or_default();
-        if let Some(address) = remote {
-            addresses.insert(address, folder.clone());
-        }
-        locks.push((folder, sources(&lock)));
+    for (folder, remote) in &folders {
+        let lock = git(folder, &["show", "HEAD:Cargo.lock"]).unwrap_or_default();
+        addresses.insert(remote.as_str(), folder);
+        locks.push((folder.clone(), sources(&lock)));
     }
     let used = |lock: BTreeMap<String, (String, String)>| {
-        lock.into_values().filter_map(|(address, _)| addresses.get(&address).cloned()).collect()
+        lock.into_values().filter_map(|(address, _)| addresses.get(address.as_str()).copied().cloned()).collect()
     };
     let mut uses: Uses = locks.into_iter().map(|(folder, lock)| (folder, used(lock))).collect();
     let mut changed = Vec::new();
@@ -477,6 +496,12 @@ fn family(given: &[PathBuf]) -> Result<Vec<Vec<PathBuf>>> {
         }
     }
     uses.retain(|folder, used| given.contains(folder) || changed.iter().any(|one| used.contains(*one)));
+    let mut unique = BTreeMap::new();
+    for folder in uses.keys() {
+        if let Some(other) = unique.insert(&folders[folder], folder) {
+            return Err(fault!("ambiguous_checkout", "folders": [other, folder]));
+        }
+    }
     waves(uses)
 }
 
@@ -882,6 +907,38 @@ mod tests {
     use super::{Run, code, failure, own_code, state};
     use crate::fault::{Fault, fault};
     use crate::git;
+
+    #[test]
+    fn a_sibling_consumer_beats_scratch_copies_unless_explicit() {
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let inputs = [
+            ("live/lines", "a/lines"),
+            ("live/needs", "a/needs"),
+            ("early/needs", "a/needs"),
+            ("live/copy/deals", "a/deals"),
+            ("live/deals", "a/deals"),
+            ("z/needs", "a/needs"),
+            ("z/deals", "b/deals"),
+            ("outside/other", "a/other"),
+        ];
+        let selected = |extra: &[&str]| {
+            let mut folders: BTreeMap<_, _> = inputs.iter().map(|(p, r)| (PathBuf::from(p), r.to_string())).collect();
+            let given =
+                std::iter::once("live/lines").chain(extra.iter().copied()).map(PathBuf::from).collect::<Vec<_>>();
+            super::preferred(&given, &mut folders);
+            folders.into_keys().collect::<Vec<_>>()
+        };
+        assert_eq!(
+            selected(&[]),
+            ["live/deals", "live/lines", "live/needs", "outside/other", "z/deals"].map(PathBuf::from)
+        );
+        assert_eq!(
+            selected(&["early/needs"]),
+            ["early/needs", "live/deals", "live/lines", "outside/other", "z/deals"].map(PathBuf::from)
+        );
+    }
 
     #[test]
     fn generated_checks_pin_external_actions_and_drop_checkout_credentials() {
