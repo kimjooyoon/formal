@@ -782,7 +782,7 @@ impl Map {
                     .filter(|name| !name.contains('/')),
             };
             let mut aliases = HashMap::new();
-            if ["tests/", "examples/", "src/bin/"]
+            if ["tests/", "examples/"]
                 .iter()
                 .any(|prefix| file.strip_prefix(prefix).is_some_and(|path| !path.contains('/')))
             {
@@ -794,13 +794,19 @@ impl Map {
                     }
                 }
             }
-            // The modules of tests/NAME/main.rs are a crate of their own; what it lacks is the library's.
             let mut parts = file.split('/');
             let target = match (parts.next(), parts.next(), parts.next()) {
                 (Some("tests"), Some(name), Some(_)) => Some(format!("tests/{name}")),
+                (Some("src"), Some("bin"), Some(entry)) => match parts.next() {
+                    Some(_) => Some(format!("src/bin/{entry}")),
+                    None => entry.strip_suffix(".rs").map(|name| format!("src/bin/{name}")),
+                },
                 _ => None,
             };
-            let target = target.filter(|target| folder.join(target).join("main.rs").is_file());
+            let target = target.filter(|root| {
+                folder.join(root).join("main.rs").is_file()
+                    || root.starts_with("src/bin/") && folder.join(format!("{root}.rs")).is_file()
+            });
             let local = |symbol| match (&target, aliases.get(&symbol)) {
                 (Some(target), _) => Cow::Owned(format!("{target}\0{symbol}")),
                 (_, Some(alias)) => Cow::Borrowed(alias.as_str()),
@@ -2005,6 +2011,47 @@ it_is_small = omega
         assert_eq!(users("tests/deep/main.rs", "page"), ["deep", "more::more"]);
         assert_eq!(users("src/lib.rs", "page"), ["a_page_shows_the_fee"]);
         assert_eq!(users("src/lib.rs", "Shop"), ["more::more"]);
+        fs::remove_dir_all(around).unwrap();
+    }
+
+    #[test]
+    fn binary_modules_link_to_their_root_without_crossing_targets() {
+        let (around, _) = example("binary-modules");
+        let folder = around.join("upper");
+        let mut index = fs::read(folder.join(INDEX)).unwrap();
+        let [page, child, shop] = ["page().", "nested/use_it().", "Shop#"].map(|item| format!("upper 0.1.0 {item}"));
+        for (name, root) in [("first", "src/bin/first.rs"), ("second", "src/bin/second/main.rs")] {
+            let child_file = format!("src/bin/{name}/nested.rs");
+            fs::create_dir_all(folder.join(&child_file).parent().unwrap()).unwrap();
+            let a = "fn use_it() { page(Shop) }";
+            let b = "fn page() {}\nfn call() { use_it(); }";
+            fs::write(folder.join(&child_file), a).unwrap();
+            fs::write(folder.join(root), b).unwrap();
+            index.extend(indexed(
+                &child_file,
+                a,
+                &[(&child, "fn use_it", true), (&page, "page(", false), (&shop, "Shop", false)],
+            ));
+            index.extend(indexed(
+                root,
+                b,
+                &[(&page, "fn page", true), ("upper 0.1.0 call().", "fn call", true), (&child, "use_it(", false)],
+            ));
+        }
+        fs::write(folder.join(INDEX), index).unwrap();
+        let file = fs::File::open(folder.join(INDEX)).unwrap();
+        let map = Map::read(&folder, std::slice::from_ref(&folder), vec![file], false).unwrap();
+        let users = |file: &str, name: &str| {
+            let at = map.nodes.iter().position(|n| n.file == file && n.name == name).unwrap();
+            map.users[at].iter().map(|&i| map.nodes[i].file.as_str()).collect::<Vec<_>>()
+        };
+        for (file, child) in
+            [("src/bin/first.rs", "src/bin/first/nested.rs"), ("src/bin/second/main.rs", "src/bin/second/nested.rs")]
+        {
+            assert_eq!(users(file, "page"), [child]);
+            assert_eq!(users(child, "nested::use_it"), [file]);
+            assert!(users("src/lib.rs", "Shop").contains(&child));
+        }
         fs::remove_dir_all(around).unwrap();
     }
 

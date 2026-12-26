@@ -83,6 +83,25 @@ fn a_named_function_without_a_receiver_is_not_a_method() {
     }
 }
 
+fn locally_bound(lines: &[&str], name: &str) -> bool {
+    lines.iter().rev().take_while(|line| named(line).is_none()).any(|line| {
+        let Some((binding, _)) = line.trim_start().strip_prefix("let ").and_then(|s| s.split_once('=')) else {
+            return false;
+        };
+        binding.strip_prefix("mut ").unwrap_or(binding).trim() == name
+    })
+}
+
+#[test]
+fn a_local_callable_shadows_only_the_unqualified_name_in_that_function() {
+    let mut lines = vec!["fn first() {", "    let find =", "        |at| true;"];
+    assert!(locally_bound(&lines, "find"));
+    assert!(!locally_bound(&lines, "fin"));
+    lines.extend(["}", "fn second() {", "    let mut find_next=|x| x;"]);
+    assert!(!locally_bound(&lines, "find"));
+    assert!(locally_bound(&lines, "find_next"));
+}
+
 impl Workspace {
     pub fn open(&self) -> Session {
         Session::open(&self.root.join("wtn"), &[("XDG_CACHE_HOME", self.root.join("cache").display().to_string())])
@@ -134,9 +153,6 @@ impl Workspace {
             if !text.contains(name) {
                 continue;
             }
-            if ["let ", "let mut "].iter().any(|start| text.contains(&format!("{start}{name} = "))) {
-                continue; // a closure or a value of that name
-            }
             let lines: Vec<&str> = text.lines().collect();
             for (at, line) in lines.iter().enumerate() {
                 let code = line.split("//").next().unwrap();
@@ -144,6 +160,7 @@ impl Workspace {
                     let (before, after) = (&code[..start], &code[start + name.len()..]);
                     !before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
                         && (method || !before.trim_end().ends_with('.') || before.ends_with(".."))
+                        && (before.trim_end().ends_with(['.', ':']) || !locally_bound(&lines[..at], name))
                         && !before.ends_with("fn ")
                         && before.matches('"').count() % 2 == 0
                         && (after.starts_with('(') || after.starts_with("::<"))

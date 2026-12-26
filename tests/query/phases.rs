@@ -180,7 +180,9 @@ fn next_bottleneck() {
     // Every row is kept, also those that are no baseline.
     let home = || Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache"));
     let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(home).unwrap();
-    let kept = cache.join("formal/phases.jsonl");
+    let folder = cache.join("formal");
+    fs::create_dir_all(&folder).unwrap();
+    let kept = folder.join("phases.jsonl");
     let rows = fs::read_to_string(&kept).unwrap_or_default();
     let mut rows = rows.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
     let baseline = rows.rfind(|row| row["rejected"] == json!([]));
