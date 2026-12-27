@@ -239,7 +239,7 @@ fn a_shipped_workflow_names_the_commit_and_the_sum_of_the_tool() {
     let sum = "5".repeat(64);
     let built = |commit: &str| {
         let gh = format!(
-            "#!/bin/sh\ncase \"$*\" in\n\"run list --commit {commit} --workflow tool.yml \"*) echo 7 ;;\n\"run view 7 --log\"*) printf 'publish\\tbuild\\t2026Z %s  formal-%s-Linux-X64\\n' {sum} {commit} ;;\nesac\n"
+            "#!/bin/sh\ncase \"$*\" in\n\"run list --commit {commit} --workflow tool.yml \"*) echo '[{{\"databaseId\":7}}]' ;;\n\"run list \"*) echo '[]' ;;\n\"run view 7 --log\"*) printf 'publish\\tbuild\\t2026Z %s  formal-%s-Linux-X64\\n' {sum} {commit} ;;\nesac\n"
         );
         fs::write(place.0.join("bin/gh"), gh).unwrap();
     };
@@ -320,15 +320,20 @@ end_lean=$(cat "$here/end-lean" 2> /dev/null || echo success)
 lean=$(cat "$here/lean-$name" 2> /dev/null)
 head=$(git -C "$here/origin/$name" rev-parse -q --verify refs/heads/work/x)
 row() {
-  echo "{\"id\":$1,\"run_attempt\":$2,\"path\":\".github/workflows/$3\",\"status\":\"$4\",\"conclusion\":\"$5\",\"html_url\":\"https://x/$name\",\"head_sha\":\"$6\",\"head_branch\":\"work/x\"}"
+  conclusion=null
+  [ "$4" != completed ] || conclusion="\"$5\""
+  echo "{\"id\":$1,\"run_attempt\":$2,\"path\":\".github/workflows/$3\",\"status\":\"$4\",\"conclusion\":$conclusion,\"html_url\":\"https://x/$name\",\"head_sha\":\"$6\",\"head_branch\":\"work/x\"}"
+}
+job() {
+  printf '{"jobs":[{"id":%s,"name":"%s","conclusion":"%s","started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:00:09Z"}]}\n' "$1" "$2" "$3"
 }
 case "$path" in
-*/actions/caches\?*) echo 5 ;;
+*/actions/caches\?*) echo '{"actions_caches":[{"id":5}]}' ;;
 */actions/caches/*) echo "$name ${path##*/}" >> "$here/forgotten" ;;
 */actions/runs\?*)
-  [ -e "$here/none" ] && { echo '[]'; exit; }
+  [ -e "$here/none" ] && { echo '{"workflow_runs":[]}'; exit; }
   [ "$name" = up ] && [ -e "$here/meanwhile" ] && { echo '// meanwhile' >> "$(cat "$here/meanwhile")"; rm "$here/meanwhile"; }
-  [ "${path##*head_sha=}" = "$head" ] || { echo '[]'; exit; }
+  [ "${path##*head_sha=}" = "$head" ] || { echo '{"workflow_runs":[]}'; exit; }
   status=$(cat "$here/status" 2> /dev/null || echo completed)
   if [ -e "$here/slow" ]; then
     echo >> "$here/asked-$name"
@@ -340,21 +345,23 @@ case "$path" in
   fi
   row 1 $attempt check.yml "$status" "$end" "$head" > "$here/rows-$name"
   [ "$lean" != "$head" ] || row 2 1 lean.yml completed "$end_lean" "$lean" >> "$here/rows-$name"
-  echo "[$(paste -s -d , "$here/rows-$name")]" ;;
-*/workflows/lean.yml/runs\?*) [ -n "$lean" ] && echo "[$(row 2 1 lean.yml completed "$end_lean" "$lean")]" || echo '[]' ;;
+  printf '{"workflow_runs":[%s]}\n' "$(paste -s -d , "$here/rows-$name")" ;;
+*/workflows/lean.yml/runs\?*)
+  [ -n "$lean" ] && printf '{"workflow_runs":[%s]}\n' "$(row 2 1 lean.yml completed "$end_lean" "$lean")" || echo '{"workflow_runs":[]}' ;;
 */compare/*)
   pin=${path##*/}
-  grep -qx "${pin%...main}" "$here/published" 2> /dev/null && echo ahead || echo diverged ;;
+  grep -qx "${pin%...main}" "$here/published" 2> /dev/null && echo '{"status":"ahead"}' || echo '{"status":"diverged"}' ;;
 */rerun)
   echo "$name $(cat "$here/asked-$name" 2> /dev/null | wc -l | tr -d ' ')" >> "$here/reruns"
   if [ -e "$here/slow" ]; then echo >> "$here/rerun-$name"; else echo $((attempt + 1)) > "$here/attempt-$name"; fi ;;
-*/runs/2/jobs\?*) echo "[{\"id\":8,\"name\":\"proofs\",\"conclusion\":\"$end_lean\",\"seconds\":9}]" ;;
-*/check-runs/8/*) echo null ;;
-*/jobs\?*) echo "[{\"id\":7,\"name\":\"check\",\"conclusion\":\"$end\",\"seconds\":9}]" ;;
+*/runs/2/jobs\?*) job 8 proofs "$end_lean" ;;
+*/check-runs/8/*) echo '[]' ;;
+*/jobs\?*) job 7 check "$end" ;;
 */annotations)
   low=$(git -C "$here/origin/low" rev-parse -q --verify refs/heads/work/x)
   [ -z "$low" ] || { [ "$attempt" != 1 ] && [ ! -e "$here/other" ]; } || low=01d
-  echo "$head checks $(cat "$here/packages" 2> /dev/null || echo e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) $([ "$name" = up ] && echo "${low:+low:$low}")" ;;
+  packages=$(cat "$here/packages" 2> /dev/null || echo e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855)
+  printf '[{"title":"tested","message":"%s checks %s %s"}]\n' "$head" "$packages" "$([ "$name" = up ] && echo "${low:+low:$low}")" ;;
 */logs)
   case "$*" in *--allow-escape-sequences*) ;; *) echo "the response contains terminal escape sequences" >&2; exit 1 ;; esac
   printf 'all is well\nerror: it broke\n##[error]Process completed with exit code 1.\nmore\n' ;;

@@ -1,3 +1,10 @@
+mod clock;
+pub(crate) mod diagnostic;
+mod feed;
+mod notes;
+#[cfg(test)]
+mod transport;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
@@ -226,9 +233,7 @@ impl Asked {
     fn runs(&self) -> Result<Vec<Run>> {
         let Ci { repo, head, .. } = &self.ci;
         let path = format!("repos/{repo}/actions/runs?event=push&per_page=100&head_sha={head}");
-        const ROW: &str = "[.workflow_runs[]|{id,run_attempt,path,status,conclusion,html_url,head_sha,head_branch}]";
-        let ask =
-            |path: &str| -> Result<Vec<Value>> { Ok(serde_json::from_str(&self.ci.gh(&["api", path, "--jq", ROW])?)?) };
+        let ask = |path: &str| feed::runs(&self.ci.gh(&["api", path])?);
         let branch = self.branch.as_deref();
         let mut runs = newest(&ask(&path)?, &BTreeSet::from([head.clone()]), branch);
         for (name, Started { holding, .. }) in self.workflows.iter().filter(|(_, started)| started.is_filtered) {
@@ -255,13 +260,11 @@ impl Asked {
     fn jobs(&self, run: &Run) -> Result<Vec<Value>> {
         let repo = &self.ci.repo;
         let path = format!("repos/{repo}/actions/runs/{}/jobs?filter=latest&per_page=100", run.id);
-        const ROW: &str = "[.jobs[]|{id,name,conclusion,
-            seconds:(try ((.completed_at|fromdate)-(.started_at|fromdate)) catch 0)}]";
-        let mut jobs: Vec<Value> = serde_json::from_str(&self.ci.gh(&["api", &path, "--jq", ROW])?)?;
+        let mut jobs = feed::jobs(&self.ci.gh(&["api", &path])?)?;
         for job in &mut jobs {
             let id = job["id"].as_u64().ok_or(fault!("job_without_id", "run": run.url))?;
-            const SAID: &str = "[.[]|select(.title==\"tested\")|.message][0]";
-            let said = self.ci.gh(&["api", &format!("repos/{repo}/check-runs/{id}/annotations"), "--jq", SAID])?;
+            let annotations = self.ci.gh(&["api", &format!("repos/{repo}/check-runs/{id}/annotations")])?;
+            let said = notes::tested(&annotations)?;
             job["tested"] = tested(&said, &run.head).unwrap_or_default();
             if !is_good(&job["conclusion"]) {
                 let path = format!("repos/{repo}/actions/jobs/{id}/logs");
@@ -485,8 +488,7 @@ fn is_published(pin: &str, shipped: Option<&PathBuf>, is_on_main: &dyn Fn() -> R
 
 fn is_on_main(pin: &str) -> Result<bool> {
     let path = format!("repos/{ACTION}/compare/{pin}...{}", rules::BASE_BRANCH);
-    let said = Ci::at(ACTION, pin.into()).gh(&["api", &path, "--jq", ".status"])?;
-    Ok(["ahead", "identical"].contains(&said.trim()))
+    notes::published(&Ci::at(ACTION, pin.into()).gh(&["api", &path])?)
 }
 
 // The verdict of the CI holds for a commit if nothing it depends on is another one now.
@@ -587,8 +589,8 @@ pub fn forget(root: &Path, branch: &str, known: &str) -> Result<bool> {
     with_origin(root, &["push", "-q", "origin", "--delete", branch])?;
     if let Ok(ci) = Ci::new(root) {
         let path = format!("repos/{}/actions/caches?per_page=100&ref=refs/heads/{branch}", ci.repo);
-        let kept = ci.gh(&["api", &path, "--jq", ".actions_caches[].id"]).unwrap_or_default();
-        for id in kept.lines().filter(|id| id.parse::<u64>().is_ok()) {
+        let kept = ci.gh(&["api", &path]).unwrap_or_default();
+        for id in notes::caches(&kept) {
             _ = ci.gh(&["api", "-X", "DELETE", &format!("repos/{}/actions/caches/{id}", ci.repo)]);
         }
     }

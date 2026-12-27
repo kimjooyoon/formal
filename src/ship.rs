@@ -690,11 +690,9 @@ impl Ci {
     }
 
     fn runs(&self) -> Result<Vec<Run>> {
-        const ROW: &str = r#"map({id:.databaseId,workflow:.workflowName,status,conclusion,
-            seconds:(try ((.updatedAt|fromdate)-(.startedAt|fromdate)) catch 0)})"#;
         const FIELDS: &str = "status,conclusion,databaseId,workflowName,startedAt,updatedAt";
-        let json = self.gh(&["run", "list", "--commit", &self.head, "--json", FIELDS, "--jq", ROW])?;
-        Ok(serde_json::from_str(&json)?)
+        let raw = self.gh(&["run", "list", "--commit", &self.head, "--json", FIELDS])?;
+        Ok(serde_json::from_value(Value::Array(remote::diagnostic::runs(&raw)?))?)
     }
 
     fn failure(&self, run: &Run) -> serde_json::Value {
@@ -711,27 +709,14 @@ impl Ci {
 fn failure(repo: &str, run: &Run, gh: &dyn Fn(&[&str]) -> Result<String>) -> serde_json::Value {
     let url = format!("https://github.com/{repo}/actions/runs/{}", run.id);
     let mut detail = serde_json::json!({"workflow":run.workflow,"conclusion":run.conclusion,"url":url});
-    let jobs = gh(&[
-        "run",
-        "view",
-        &run.id.to_string(),
-        "--json",
-        "jobs",
-        "--jq",
-        r#"[.jobs[]|select(.conclusion!="success" and .conclusion!="skipped")|{id:.databaseId,name,conclusion,url}]"#,
-    ]);
-    if let Some(mut jobs) = jobs.ok().and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok()) {
+    let jobs = gh(&["run", "view", &run.id.to_string(), "--json", "jobs"]);
+    if let Some(mut jobs) = jobs.ok().and_then(|s| remote::diagnostic::jobs(&s)) {
         for job in jobs.iter_mut().take(3) {
             if let Some(id) = job["id"].as_u64()
-                && let Ok(notes) = gh(&[
-                    "api",
-                    &format!("repos/{repo}/check-runs/{id}/annotations"),
-                    "--jq",
-                    r#"[.[:3][]|.message[:300]]"#,
-                ])
-                && let Ok(messages) = serde_json::from_str(&notes)
+                && let Ok(notes) = gh(&["api", &format!("repos/{repo}/check-runs/{id}/annotations")])
+                && let Some(messages) = remote::diagnostic::annotations(&notes)
             {
-                job["annotations"] = messages;
+                job["annotations"] = Value::Array(messages);
             }
         }
         detail["jobs"] = jobs.into();
@@ -1101,8 +1086,12 @@ mod tests {
             seconds: 0,
         };
         let detail = failure("owner/repo", &run, &|args| match args {
-            ["run", "view", "42", ..] => Ok(r#"[{"id":123,"name":"managed-mac","conclusion":"cancelled"}]"#.into()),
-            ["api", "repos/owner/repo/check-runs/123/annotations", ..] => Ok(r#"["no runner available"]"#.into()),
+            ["run", "view", "42", ..] => {
+                Ok(r#"{"jobs":[{"databaseId":123,"name":"managed-mac","conclusion":"cancelled"}]}"#.into())
+            }
+            ["api", "repos/owner/repo/check-runs/123/annotations", ..] => {
+                Ok(r#"[{"message":"no runner available"}]"#.into())
+            }
             _ => panic!("{args:?}"),
         });
         assert_eq!(detail["jobs"][0]["annotations"][0], "no runner available");

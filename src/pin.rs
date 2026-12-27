@@ -74,11 +74,15 @@ fn pinned(text: &str, action: &str, commit: &str, sum: &mut dyn FnMut() -> Optio
 }
 
 // As the workflow that built the tool said it. A release can be changed later, the log of a run can't.
+fn first_run(raw: &str) -> Option<u64> {
+    let runs: serde_json::Value = serde_json::from_str(raw).ok()?;
+    runs.as_array()?.first()?.get("databaseId")?.as_u64().filter(|id| *id != 0)
+}
+
 fn sum(ci: &Ci) -> Option<String> {
     let of_main = ["--workflow", "tool.yml", "--event", "push", "--branch", rules::BASE_BRANCH, "--status", "success"];
-    let list =
-        [&["run", "list", "--commit", &ci.head], &of_main[..], &["--json", "databaseId", "--jq", ".[0].databaseId"]];
-    let run: u64 = ci.gh(&list.concat()).ok()?.parse().ok()?;
+    let list = [&["run", "list", "--commit", &ci.head], &of_main[..], &["--json", "databaseId"]];
+    let run = first_run(&ci.gh(&list.concat()).ok()?)?;
     let log = ci.gh(&["run", "view", &run.to_string(), "--log"]).ok()?;
     let name = format!("{TOOL}-{}-Linux-X64", ci.head);
     log.lines().find_map(|line| {
@@ -86,6 +90,37 @@ fn sum(ci: &Ci) -> Option<String> {
         let sum = words.next().filter(|word| *word == name).and_then(|_| words.next())?;
         (sum.len() == 64 && sum.bytes().all(|c| c.is_ascii_hexdigit())).then(|| sum.to_string())
     })
+}
+
+#[test]
+fn only_the_first_run_can_supply_the_build_log() {
+    use serde_json::json;
+    let id = 9_007_199_254_740_993_u64;
+    let later = json!({"databaseId": 42});
+    assert_eq!(first_run(&json!([{"databaseId": id}, later]).to_string()), Some(id));
+    assert_eq!(first_run(&json!([later, null]).to_string()), Some(42));
+    for row in [json!(null), json!({}), json!({"id": 41}), json!([]), json!("41")] {
+        assert_eq!(first_run(&json!([row, later]).to_string()), None);
+    }
+    for bad in [json!(null), json!(false), json!("41"), json!(0), json!(-1), json!(1.5), json!([41])] {
+        assert_eq!(first_run(&json!([{"databaseId": bad}, later]).to_string()), None);
+    }
+}
+
+#[test]
+fn missing_or_malformed_run_lists_have_no_id() {
+    for raw in [
+        "",
+        "null",
+        "[]",
+        "{}",
+        r#"{"databaseId":41}"#,
+        r#"[{"databaseId":41}"#,
+        r#"[{"databaseId":41}] []"#,
+        r#"[{"databaseId":18446744073709551616},{"databaseId":42}]"#,
+    ] {
+        assert_eq!(first_run(raw), None, "{raw}");
+    }
 }
 
 #[test]
