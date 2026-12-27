@@ -72,7 +72,7 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
         &[
             ("verify", "run the current workspace checks and exact measurements, returning JSON"),
             (
-                "verify --all [SIBLING...]",
+                "verify --all [--answer-u64 REPO TEST KEY] [SIBLING...]",
                 "run locked tests in all managed sibling workspaces plus named siblings, then exact measurements, returning JSON",
             ),
             ("test", "check the Rust code: format, clippy, tests"),

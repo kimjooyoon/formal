@@ -6,10 +6,16 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
+mod answer;
+#[cfg(test)]
+mod negatives;
+mod select;
+
 pub(super) const TESTS: [&str; 5] = ["cargo", "test", "--locked", "--workspace", "--all-targets"];
 
 impl Map {
     pub(crate) fn verify_all(mut self, extra: &[&str]) -> Result<Value> {
+        let (pick, extra) = select::parse(extra)?;
         let parent = Path::new("..").canonicalize()?;
         for &name in extra {
             let folder = parent.join(name).canonicalize()?;
@@ -22,6 +28,11 @@ impl Map {
             }
             self.folders.insert(name.to_string(), folder);
         }
+        if let Some(target) = pick
+            && !self.folders.contains_key(target.repo)
+        {
+            return Err(fault!("unknown_answer_repo", "repo": target.repo));
+        }
         let repos: Vec<_> = self.folders.keys().collect();
         let mut args = TESTS.to_vec();
         args.extend(["--", "--format", "pretty", "--color", "never"]);
@@ -29,9 +40,17 @@ impl Map {
             let repo = repos[i];
             let job = CommandLine { repo, argv: args.to_vec(), exact: 0 };
             let mut names = Vec::new();
-            let report = execute(&self.folders[repo], &job, Some(&mut names))?;
+            let report = execute(&self.folders[repo], &job, Some(&mut names), None)?;
             Ok((report, names))
         })?;
+        if let Some(target) = pick
+            && !repos
+                .iter()
+                .zip(&checked)
+                .any(|(repo, (_, names))| repo.as_str() == target.repo && names.iter().any(|name| name == target.test))
+        {
+            return Err(fault!("unknown_answer_test", "repo": target.repo, "test": target.test));
+        }
         let mut measurements = Vec::new();
         let mut checks = Vec::new();
         for (repo, (report, names)) in repos.into_iter().zip(checked) {
@@ -40,7 +59,9 @@ impl Map {
                 let mut argv = args.to_vec();
                 argv.extend(["--ignored", "--exact", "--nocapture", "--test-threads=1"]);
                 argv.extend(names.iter().map(String::as_str));
-                measurements.push(execute(&self.folders[repo], &CommandLine { repo, argv, exact: names.len() }, None)?);
+                let selected = pick.filter(|target| target.repo == repo.as_str());
+                let job = CommandLine { repo, argv, exact: names.len() };
+                measurements.push(execute(&self.folders[repo], &job, None, selected)?);
             }
         }
         Ok(json!({"scope":"all","checks":checks,"measurements":measurements}))
@@ -54,7 +75,7 @@ impl Map {
         let checks = ship::in_turns(plan.checks.len(), plan.checks.len().min(4), &|i| {
             let check = &plan.checks[i];
             let mut found = Vec::new();
-            let report = execute(&folders[check.repo], check, full.then_some(&mut found))?;
+            let report = execute(&folders[check.repo], check, full.then_some(&mut found), None)?;
             if full {
                 let expected =
                     jobs.iter().find(|j| j.repo == check.repo).map_or(&[][..], |j| &j.argv[j.argv.len() - j.exact..]);
@@ -65,12 +86,18 @@ impl Map {
             }
             Ok(report)
         })?;
-        let measurements = jobs.iter().map(|job| execute(&folders[job.repo], job, None)).collect::<Result<Vec<_>>>()?;
+        let measurements =
+            jobs.iter().map(|job| execute(&folders[job.repo], job, None, None)).collect::<Result<Vec<_>>>()?;
         Ok(json!({"files":plan.files,"checks":checks,"measurements":measurements}))
     }
 }
 
-fn execute(folder: &Path, job: &CommandLine<'_>, discover: Option<&mut Vec<String>>) -> Result<Value> {
+fn execute(
+    folder: &Path,
+    job: &CommandLine<'_>,
+    discover: Option<&mut Vec<String>>,
+    pick: Option<select::Pick<'_>>,
+) -> Result<Value> {
     let (program, args) = job.argv.split_first().ok_or(fault!("empty_check"))?;
     let exact = &args[args.len() - job.exact..];
     if exact.iter().any(|name| name.starts_with('-')) {
@@ -86,7 +113,7 @@ fn execute(folder: &Path, job: &CommandLine<'_>, discover: Option<&mut Vec<Strin
         return Err(fault!("cargo", "repo": job.repo, "argv": job.argv, "exit": output.status.code(),
             "failed": failed, "said": tail));
     }
-    let mut report = summarize(&stdout, exact).at("repo", job.repo)?;
+    let mut report = summarize(&stdout, exact, pick).at("repo", job.repo)?;
     if let Some(names) = discover {
         let (found, count) = measurement_names(&stdout).at("repo", job.repo)?;
         *names = found;
@@ -121,7 +148,8 @@ fn measurement_names(out: &str) -> Result<(Vec<String>, usize)> {
     Ok((ignored.into_iter().filter(|(_, marked)| *marked).map(|(name, _)| name.into()).collect(), count))
 }
 
-fn summarize(out: &str, exact: &[&str]) -> Result<Value> {
+fn summarize(out: &str, exact: &[&str], selector: Option<select::Pick<'_>>) -> Result<Value> {
+    let mut selected = selector.map(answer::Answer::new);
     let mut passed = 0usize;
     let mut answers = 0usize;
     let mut measured = Vec::new();
@@ -138,6 +166,9 @@ fn summarize(out: &str, exact: &[&str]) -> Result<Value> {
                 under = None;
             }
             under = measure::conditions(payload).or(under);
+            if let Some(answer) = &mut selected {
+                answer.visit(test, payload, under.as_ref())?;
+            }
             if payload.starts_with("measured ") {
                 let metric = measure::metric::<f64>(payload).filter(|m| m.1.is_finite());
                 let metric = metric.ok_or(fault!("bad_measurement", "line": payload))?;
@@ -161,6 +192,9 @@ fn summarize(out: &str, exact: &[&str]) -> Result<Value> {
         report["exact"] = json!(exact);
         report["measured"] = json!(measured);
         report["answers"] = json!(answers);
+        if let Some(answer) = selected {
+            report["answer_u64"] = answer.finish();
+        }
     }
     Ok(report)
 }
@@ -185,23 +219,25 @@ mod tests {
     fn exact_tests_must_run_even_when_cargo_succeeds() {
         let zero = "test result: ok. 0 passed; 0 failed";
         let one = "test a ... measured latency 12 ms\nok\ntest result: ok. 1 passed; 0 failed";
-        assert!(summarize(zero, &["a"]).is_err());
-        assert!(summarize(one, &["ab"]).is_err());
-        assert!(summarize(one, &["a", "b"]).is_err());
-        assert!(summarize("test a ... ignored\ntest result: ok. 0 passed; 0 failed", &["a"]).is_err());
-        assert!(summarize("test a ... ignored\ntest result: ok. 1 passed; 1 ignored", &["a"]).is_err());
-        assert!(summarize("test a ... measured time NaN ms\ntest result: ok. 1 passed; 0 failed", &["a"]).is_err());
+        assert!(summarize(zero, &["a"], None).is_err());
+        assert!(summarize(one, &["ab"], None).is_err());
+        assert!(summarize(one, &["a", "b"], None).is_err());
+        assert!(summarize("test a ... ignored\ntest result: ok. 0 passed; 0 failed", &["a"], None).is_err());
+        assert!(summarize("test a ... ignored\ntest result: ok. 1 passed; 1 ignored", &["a"], None).is_err());
+        assert!(
+            summarize("test a ... measured time NaN ms\ntest result: ok. 1 passed; 0 failed", &["a"], None).is_err()
+        );
         let both = format!(
             "{zero}\n{one}\ntest b ... answered q = answered measured time 10 ms\nok\ntest result: ok. 1 passed; 0 failed"
         );
         assert_eq!(
-            summarize(&both, &["a", "b"]).unwrap(),
+            summarize(&both, &["a", "b"], None).unwrap(),
             json!({"passed":2,"exact":["a","b"],"answers":1,"measured":[["latency",12.0,"ms"]]})
         );
-        assert_eq!(summarize(&both, &[]).unwrap(), json!({"passed":2}));
+        assert_eq!(summarize(&both, &[], None).unwrap(), json!({"passed":2}));
         let under = "test a ... under mode=shared processes=1\nmeasured rss 3 KiB/group\nok\ntest b ... measured time 1 ms\nok\ntest result: ok. 2 passed; 0 failed";
         assert_eq!(
-            summarize(under, &["a", "b"]).unwrap()["measured"],
+            summarize(under, &["a", "b"], None).unwrap()["measured"],
             json!([["rss", 3.0, "KiB/group", {"mode":"shared","processes":"1"}], ["time", 1.0, "ms"]])
         );
     }
