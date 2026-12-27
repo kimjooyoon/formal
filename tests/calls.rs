@@ -6,6 +6,8 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
+mod support;
+
 struct Place(PathBuf);
 
 impl Drop for Place {
@@ -32,10 +34,7 @@ impl Place {
             fs::write(here.join(file), text).unwrap();
         }
         let gh = root.join("gh");
-        let runs = json!([{
-            "databaseId":1,"workflowName":"check","status":"completed","conclusion":"success",
-            "startedAt":"2025-01-01T00:00:00Z","updatedAt":"2025-01-01T00:00:07Z"
-        }]);
+        let runs = support::completed_run();
         let said = format!(
             "#!/bin/sh\necho \"$1\" >> '{}'\n[ \"$1\" = run ] && echo '{runs}'\n",
             root.join("asked").display()

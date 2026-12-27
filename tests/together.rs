@@ -8,6 +8,7 @@ use std::{fs, thread};
 #[allow(dead_code)]
 #[path = "../src/rules.rs"]
 mod rules;
+mod support;
 
 const OWNER: &str = "https://github.com/owner";
 
@@ -55,7 +56,7 @@ impl Place {
         write(&root.join("gitconfig"), &git);
         // The folder may be within this repository, whose alias would be asked.
         write(&root.join(".cargo/config.toml"), "[alias]\nformal = \"played\"\n");
-        let run = r#"[{"id":1,"workflow":"check","status":"completed","conclusion":"success","seconds":7}]"#;
+        let run = support::completed_run();
         let provers = format!("cache/formal/{}", rules::RATTLE_COMMIT);
         for (file, script) in [
             ("bin/gh", format!("[ \"$1\" = run ] && echo '{run}'\nexit 0")),
