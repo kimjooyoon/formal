@@ -1,29 +1,22 @@
-# Puts the built tool where the CI of the repositories that use it finds it.
 name: tool
 on:
   push:
     branches: [main]
 permissions:
-  contents: write
+  contents: read
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - run: |
-          cargo build --release
+          set -euo pipefail
+          cargo build --locked --release
           name=formal-$GITHUB_SHA-$RUNNER_OS-$RUNNER_ARCH
-          mv target/release/formal "$name"
-          # `cargo formal ship` reads the sum from this log, not from the release.
-          sha256sum "$name"
-          gh release view tools > /dev/null 2>&1 ||
-            gh release create tools --title tools --notes "The built tool, for each commit on main."
-          gh release upload tools "$name"
-          # only the newest 20 stay
-          gh release view tools --json assets --jq '.assets | sort_by(.createdAt) | reverse | .[20:][].name' |
-            while read -r old; do gh release delete-asset tools "$old" --yes; done
+          mkdir target/tool
+          cp target/release/formal "target/tool/$name"
+          (cd target/tool && sha256sum "$name" > "$name.sha256")
+          target/release/formal pack --tool target/tool "$GITHUB_SHA"

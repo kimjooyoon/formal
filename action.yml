@@ -132,8 +132,13 @@ runs:
           # by its sum; else built here. Whoever can change the release can't change the sum.
           rev=$(sed -n 's|.*github.com/kimjooyoon/formal#\([0-9a-f]*\)"$|\1|p' Cargo.lock | head -1)
           tool=$RUNNER_TEMP/formal
-          url=https://github.com/kimjooyoon/formal/releases/download/tools/formal-$rev-$RUNNER_OS-$RUNNER_ARCH
-          if [ -n "$rev" ] && [ -n "$SHA256" ] && curl -fsSL -o "$tool" "$url" && echo "$SHA256  $tool" | shasum -a 256 -c -; then
+          download_formal() {
+            local base=https://github.com/kimjooyoon/formal/releases/download
+            local name=formal-$rev-$RUNNER_OS-$RUNNER_ARCH
+            curl --proto '=https' --proto-redir '=https' -fsSL -o "$tool" "$base/tool-$rev/$name" ||
+              curl --proto '=https' --proto-redir '=https' -fsSL -o "$tool" "$base/tools/$name"
+          }
+          if [[ "$rev" =~ ^[0-9a-f]{40}$ && "$SHA256" =~ ^[0-9a-f]{64}$ ]] && download_formal && echo "$SHA256  $tool" | shasum -a 256 -c -; then
             chmod +x "$tool"
           else
             # What was refused is no program, and a copy over it would be none either.
@@ -157,7 +162,7 @@ runs:
         # Kept is what was compiled of others: no verdicts, no programs, nothing of this repository or its neighbours, whose
         # files are newer in each run, so that Cargo compiles them anyway.
         [ "$IS_KEPT" != true ] || exit 0
-        ours=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name')
+        ours=$(cargo tree --workspace --depth 0 --prefix none --format '{p}' | awk 'NF {print $1}')
         forget $ours formal $(echo "$NEAR" | sed 's/:[0-9a-f]*//g')
         rm -rf target/attack target/weaken
         kept=$(mktemp -d "$PWD/kept.XXXXXX") && mkdir "$kept/target"

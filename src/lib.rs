@@ -135,7 +135,7 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "wait for the CI of HEAD here and in all siblings, in the background; a passed HEAD answers at once",
             ),
             ("new NAME DESCRIPTION", "make a sibling repository; publishes nothing"),
-            ("pack", "make the package for setup"),
+            ("pack [--pair|--tool DIR SHA|--draft|--tool-draft DIR SHA ID]", "stage or verify release assets"),
         ],
     ),
     (
@@ -300,7 +300,7 @@ fn run_tool(args: &[&str], here: &Path) -> Result<Value> {
         ["new", name, description] => ship::new(name, description),
         ["setup"] => setup::setup(),
         ["setup", "--build"] => setup::build(),
-        ["pack"] => setup::pack(),
+        ["pack", args @ ..] => setup::pack(args),
         ["clean"] => setup::clean(),
         ["clean", folder] => builds::manage(&here.join(folder)).and_then(|()| setup::clean()),
         ["worktree", "new", name] => worktree::new(name),
