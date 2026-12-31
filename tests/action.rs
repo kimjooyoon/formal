@@ -52,6 +52,7 @@ impl Place {
         );
         let cargo = format!(
             "[ \"$1\" = metadata ] && echo '{{\"packages\":[{{\"name\":\"here\"}},{{\"name\":\"tools\"}}]}}'\n\
+             [ \"$1\" = tree ] && printf 'here v1.0\\n\\ntools v1.0\\n'\n\
              [ \"$1\" = build ] || exit 0\nmkdir -p target/debug\ncp '{root}/source' target/debug/formal"
         );
         program(&place.0.join("bin/cargo"), &cargo);
@@ -131,6 +132,41 @@ fn only_a_tool_with_the_sum_that_the_caller_pins_is_run() {
     }
     program(&place.0.join("release"), "exit 0");
     assert_eq!(from(&sum), ["built"], "the release was changed");
+}
+
+#[test]
+fn a_pin_matches_only_the_exact_new_or_retained_asset() {
+    let place = Place::new("two-tags");
+    let sum = place.sum();
+    let base = "https://github.com/kimjooyoon/formal/releases/download";
+    let name = format!("formal-{COMMIT}-Linux-X64");
+    let new = format!("{base}/tool-{COMMIT}/{name}");
+    let old = format!("{base}/tools/{name}");
+    for (mode, origin, expected) in [
+        ("new", "downloaded", vec![&new]),
+        ("retained", "downloaded", vec![&new, &old]),
+        ("absent", "built", vec![&new, &old]),
+        ("changed", "built", vec![&new]),
+        ("other", "built", vec![&new, &old]),
+    ] {
+        program(
+            &place.0.join("bin/curl"),
+            &format!(
+                r#"
+          while [ "$1" != -o ]; do shift; done
+          echo "$3" >> "$RUNNER_TEMP/read"
+          case "{mode}:$3" in
+          "new:{new}"|"retained:{old}") cat "$RUNNER_TEMP/release" > "$2";;
+          "changed:{new}"|"other:{old}") echo other > "$2";;
+          *) exit 1;;
+          esac"#
+            ),
+        );
+        fs::write(place.0.join("read"), "").unwrap();
+        assert!(place.run(&sum, &[]).iter().all(|s| s.starts_with(origin)));
+        let read = fs::read_to_string(place.0.join("read")).unwrap();
+        assert_eq!(read.lines().collect::<Vec<_>>(), expected, "{mode}");
+    }
 }
 
 #[test]

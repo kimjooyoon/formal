@@ -10,6 +10,8 @@ use crate::{Result, builds, output, rules, run};
 pub const ANTT: &str = ".tools/antt";
 pub const Z3: &str = ".tools/z3";
 
+mod pair;
+
 const PLATFORMS: [(&str, &str, &str, &str); 2] = [
     ("linux-x86_64", rules::PACKAGE_LINUX, "manylinux_2_27_x86_64", rules::Z3_LINUX),
     ("macos-aarch64", rules::PACKAGE_MACOS, "macosx_13_0_arm64", rules::Z3_MACOS),
@@ -136,7 +138,10 @@ pub fn build() -> Result<Value> {
     Ok(json!({"ok":true}))
 }
 
-pub fn pack() -> Result<Value> {
+pub fn pack(args: &[&str]) -> Result<Value> {
+    if !args.is_empty() {
+        return pair::inspect(args);
+    }
     installed()?;
     let package = Path::new("target").join(format!("{}.tar.gz", platform()?.0));
     run(Command::new("tar").arg("-czf").arg(&package).arg("-C").arg(home()?).arg("."))?;
