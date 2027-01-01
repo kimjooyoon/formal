@@ -135,7 +135,10 @@ const TOOLS: [(&str, &[(&str, &str)]); 6] = [
                 "wait for the CI of HEAD here and in all siblings, in the background; a passed HEAD answers at once",
             ),
             ("new NAME DESCRIPTION", "make a sibling repository; publishes nothing"),
-            ("pack [--pair|--tool DIR SHA|--draft|--tool-draft DIR SHA ID]", "stage or verify release assets"),
+            (
+                "pack [--pair|--tool DIR SHA|--draft|--tool-draft DIR SHA ID [--message-v1 PIN|--ml-dsa-87-v1 PIN SIG]]",
+                "stage or verify assets, or check draft evidence with an external raw public key and signature in lowercase hex",
+            ),
         ],
     ),
     (

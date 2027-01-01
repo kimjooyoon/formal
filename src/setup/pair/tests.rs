@@ -68,7 +68,7 @@ fn readback_binds_each_uploaded_asset_to_the_draft() {
     assets.reverse();
     let draft = json!({"id":7,"tag_name":pair["tag"],"target_commitish":SHA,"assets":assets,
       "draft":true,"prerelease":false,"unrelated":null});
-    let check = |id: &str, input: &str| verify(pair.clone(), id, input.as_bytes());
+    let check = |id: &str, input: &str| verify(pair.clone(), id, input.as_bytes(), &[]);
     let input = draft.to_string();
     let result = check("7", &input).unwrap();
     assert_eq!(result["draft_verified"], true);

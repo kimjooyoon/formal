@@ -7,5 +7,6 @@ publish = false
 description = "Checks formal specifications, and generates documents and code from them"
 
 [dependencies]
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
